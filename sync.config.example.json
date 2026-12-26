@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "audit": {
+    "rules": ".safety-rules.local.json"
+  },
+  "replacements": [
+    {
+      "name": "unix-home-path",
+      "mode": "regex",
+      "pattern": "/home/[^/\\s\"']+/",
+      "replacement": "/home/<user>/",
+      "flags": "g"
+    },
+    {
+      "name": "windows-user-path",
+      "mode": "regex",
+      "pattern": "C:\\\\Users\\\\[^\\\\/\\s\"']+",
+      "replacement": "C:\\\\Users\\\\<WIN_USER>",
+      "flags": "g"
+    },
+    {
+      "name": "internal-host-example",
+      "mode": "literal",
+      "from": "internal.example",
+      "to": "example.invalid"
+    },
+    {
+      "name": "sample-secret-example",
+      "mode": "literal",
+      "from": "REPLACE_ME",
+      "to": "REDACTED"
+    }
+  ],
+  "mappings": [
+    {
+      "name": "relay-source",
+      "source": "~/Workspace/orca-session-relay",
+      "target": "relay",
+      "kind": "dir",
+      "include": ["*.py", "*.md", "tests/**", ".gitignore"],
+      "exclude": [
+        "**/__pycache__/**",
+        "__pycache__",
+        "*.pyc",
+        "*.pyo",
+        ".git/**",
+        "state.json",
+        "state.json.lock",
+        "tokens.json",
+        "*.db",
+        "*.db-wal",
+        "*.db-shm",
+        "*.log",
+        "config.local.json",
+        "*.local.json"
+      ],
+      "replacements": true,
+      "extraReplacements": [
+        {
+          "name": "example-host-placeholder",
+          "mode": "literal",
+          "from": "relay-host-old",
+          "to": "relay-host"
+        }
+      ]
+    },
+    {
+      "name": "quota-hud-script",
+      "source": "/mnt/c/Users/<WIN_USER>/.config/magpie/quota-hud.ps1",
+      "target": "magpie/quota-hud/quota-hud.ps1",
+      "kind": "file",
+      "replacements": true,
+      "extraReplacements": [
+        {
+          "name": "example-provider-label",
+          "mode": "literal",
+          "from": "Provider A",
+          "to": "Primary Provider"
+        }
+      ]
+    },
+    {
+      "name": "provider-plugin-source",
+      "source": "/mnt/c/Users/<WIN_USER>/.config/magpie/plugins/magpie-custom-provider-template",
+      "target": "magpie/provider-plugin-template/magpie-custom-provider-template",
+      "kind": "dir",
+      "include": ["**/*.mjs", "**/*.json", "**/*.md"],
+      "exclude": [
+        "node_modules/**",
+        "config.local.json",
+        "*.local.json",
+        "*.log"
+      ],
+      "replacements": true
+    },
+    {
+      "name": "utility-bot-ops-scripts",
+      "source": "~/.orca/bots/<utility-bot>/scripts",
+      "target": "ops-scripts",
+      "kind": "dir",
+      "include": ["*.py", "*.md"],
+      "exclude": [
+        "**/__pycache__/**",
+        "__pycache__",
+        "*.pyc",
+        ".git/**",
+        "*.local.json"
+      ],
+      "replacements": true
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "magpie-custom-provider-template",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Generic Magpie provider plugin template for OpenAI-compatible and Anthropic-compatible custom providers",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "config.example.json",
+    "README.md"
+  ]
+}

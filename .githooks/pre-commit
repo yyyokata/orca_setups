@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Public-safety gate: block commits that contain secrets, private identifiers,
+# internal hosts, or disallowed git identities.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+python3 scripts/audit-public-safety.py --staged

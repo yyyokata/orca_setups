@@ -1,0 +1,19 @@
+{
+  "baseUrl": "http://127.0.0.1:3425",
+  "pollIntervalSeconds": 15,
+  "quotaProvider": "provider-primary",
+  "title": "Magpie Quota HUD",
+  "quotaSectionTitle": "Quota · Primary Plan",
+  "baseQuotaLabel": "Monthly base",
+  "boosterQuotaLabel": "Booster pack",
+  "usageSectionTitle": "Today's Usage",
+  "accounts": [
+    { "provider": "provider-secondary", "label": "provider-secondary" },
+    { "provider": "provider-primary", "label": "provider-primary" }
+  ],
+  "providerAliases": {
+    "provider-secondary": "proj",
+    "provider-primary": "plan"
+  },
+  "openMagpieCommand": "%LOCALAPPDATA%\\Programs\\magpie\\magpie.com"
+}

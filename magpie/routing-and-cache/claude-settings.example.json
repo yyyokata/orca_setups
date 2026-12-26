@@ -1,0 +1,32 @@
+{
+  "modelPicker": {
+    "options": [
+      {
+        "description": "via local Magpie (provider A)",
+        "label": "Claude Sonnet 4.5 · Provider A",
+        "model": "provider-a/claude-sonnet-4-5"
+      },
+      {
+        "description": "via local Magpie (provider B)",
+        "label": "Claude Opus 4.1 · Provider B",
+        "model": "provider-b/claude-opus-4-1"
+      }
+    ]
+  },
+  "model": "provider-a/claude-sonnet-4-5",
+  "env": {
+    "_comment": "Slot mapping template: replace provider-a/provider-b model IDs with models exposed by your own Magpie providers. ANTHROPIC_BASE_URL must point to your local Magpie gateway; 127.0.0.1:3425 is the default loopback endpoint.",
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+    "ANTHROPIC_AUTH_TOKEN": "YOUR_MAGPIE_TOKEN",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "provider-a/claude-sonnet-4-5:high[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "provider-b/claude-opus-4-1:xhigh[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "provider-a/claude-sonnet-4-5:max[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "provider-a/claude-haiku-4-5:max[1m]",
+    "ANTHROPIC_SMALL_FAST_MODEL": "provider-a/claude-haiku-4-5:max[1m]",
+    "CLAUDE_CODE_MODEL_CAPABILITIES": "provider-a/claude-sonnet-4-5=effort,xhigh_effort,max_effort;provider-b/claude-opus-4-1=effort,xhigh_effort,max_effort",
+    "ENABLE_TOOL_SEARCH": "true",
+    "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "272000",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"
+  }
+}

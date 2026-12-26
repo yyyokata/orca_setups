@@ -1,0 +1,42 @@
+{
+  "providerId": "custom-provider",
+  "providerName": "Custom Provider",
+  "apiBaseUrl": "https://api.example.com/v1",
+  "messagesBaseUrl": "https://api.example.com/v1",
+  "apiKeyEnv": "CUSTOM_PROVIDER_API_KEY",
+  "accountId": "your-account-id",
+  "projectId": "your-project-id",
+  "headerNames": {
+    "account": "X-Account-Id",
+    "project": "X-Project-Id"
+  },
+  "extraHeaders": {
+    "X-Custom-Tenant": "your-tenant"
+  },
+  "models": [
+    {
+      "id": "model-a",
+      "model": "upstream-model-a",
+      "alias": "model-a",
+      "displayName": "Model A",
+      "family": "Custom",
+      "protocols": ["chat", "responses", "messages"],
+      "context": 128000,
+      "output": 16384,
+      "input": ["text", "image"],
+      "reasoning": true
+    },
+    {
+      "id": "model-b",
+      "model": "upstream-model-b",
+      "alias": "model-b",
+      "displayName": "Model B",
+      "family": "Custom",
+      "protocols": ["chat"],
+      "context": 128000,
+      "output": 8192,
+      "input": ["text"],
+      "reasoning": false
+    }
+  ]
+}

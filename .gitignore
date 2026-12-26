@@ -1,0 +1,31 @@
+# Local-only configuration (never commit; may contain real paths, tokens, or private rules)
+sync.config.local.json
+.safety-rules.local.json
+magpie/quota-hud/quota-hud.config.json
+magpie/quota-hud/quota-hud-state.json
+magpie/quota-hud/quota-hud.log
+magpie/provider-plugin-template/magpie-custom-provider-template/config.json
+
+# Secrets / local runtime state
+.env
+.env.local
+relay/tokens.json
+relay/state.json
+relay/state.json.lock
+relay/tunnel.pid
+relay/tunnel.log
+relay/*.db
+relay/*.db-wal
+relay/*.db-shm
+relay/*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Node / editors / OS
+node_modules/
+.DS_Store
+Thumbs.db

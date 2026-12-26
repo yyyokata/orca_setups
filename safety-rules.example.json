@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "description": "Example local private rules for scripts/audit-public-safety.py. Copy to .safety-rules.local.json (gitignored) and replace the placeholders with your own private terms. Never commit real private rules.",
+  "literals": [
+    {
+      "name": "example-internal-platform",
+      "value": "example-internal-platform",
+      "caseSensitive": false,
+      "wordBoundary": false
+    },
+    {
+      "name": "example-internal-host-label",
+      "value": "example-corp-host",
+      "caseSensitive": false,
+      "wordBoundary": false
+    }
+  ],
+  "regexes": [
+    {
+      "name": "example-internal-account",
+      "pattern": "\\bexample\\.user\\b",
+      "flags": "i"
+    },
+    {
+      "name": "example-internal-chat-id",
+      "pattern": "\\b(?:oc|om|cli)_[A-Za-z0-9]{8,}\\b",
+      "flags": ""
+    }
+  ],
+  "git_identity_rules": {
+    "allowed_names": [
+      "your-github-handle"
+    ],
+    "allowed_emails": [
+      "your-public-email@example.com"
+    ],
+    "blocked_name_patterns": [
+      {
+        "name": "example-internal-account-name",
+        "pattern": "\\bexample\\.user\\b"
+      }
+    ],
+    "blocked_email_patterns": [
+      {
+        "name": "example-corporate-email-domain",
+        "pattern": "@(?:[A-Za-z0-9-]+\\.)*example-corp\\.[A-Za-z]{2,}\\b"
+      }
+    ]
+  }
+}
