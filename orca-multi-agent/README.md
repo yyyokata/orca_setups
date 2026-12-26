@@ -12,6 +12,7 @@ A reusable, vendor-neutral operating model for a small team of Orca bots (Planne
 | [`roles/coder.SOUL.md`](roles/coder.SOUL.md) | Role contract template for the Coder bot |
 | [`roles/utility.SOUL.md`](roles/utility.SOUL.md) | Role contract template for the Utility bot |
 | [`model-tier-table.md`](model-tier-table.md) | T0–T4 task × stage × model tier × effort routing matrix, gray-release buckets, Home refresh thresholds, rollover and cleanup rules |
+| [`handoff-protocol.md`](handoff-protocol.md) | Standard `<= 40`-line Handoff Card format for long-session rollover, cross-bot handoffs, and worker stall relays |
 
 The role files are abstracted templates. Replace bot identifiers, repository names, model routes and any local automation names with your own.
 

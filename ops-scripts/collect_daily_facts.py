@@ -16,16 +16,20 @@ Example:
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
+import io
 import json
 import os
 import re
 import statistics
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from pathlib import Path
 
 DEFAULT_USAGE_PATH = "~/.config/magpie/usage.jsonl"
+DEFAULT_CLAUDE_PROJECTS_DIR = "~/.claude/projects"
 DEFAULT_MAGPIE_CLI = "magpie"
 DEFAULT_ORCA_CLI = "orca"
 DEFAULT_BOTS = "planner,lead,coder,utility"
@@ -54,13 +58,62 @@ def _int(value):
         return 0
 
 
-def parse_usage(date_str, usage_path):
-    """Aggregate one day of Magpie usage.jsonl records.
+def _parse_iso_epoch(ts_str):
+    if not ts_str:
+        return 0.0
+    s = str(ts_str).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        return dt.datetime.fromisoformat(s).timestamp()
+    except Exception:  # noqa: BLE001
+        try:
+            return dt.datetime.fromisoformat(s[:19]).timestamp()
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+
+def scan_claude_sessions(projects_dir):
+    """Map session_id -> project/dir label and compact_boundary UTC epochs."""
+    sid_role_map = {}
+    compact_ts_map = defaultdict(list)
+    root = Path(os.path.expanduser(projects_dir))
+    if not root.is_dir():
+        return sid_role_map, dict(compact_ts_map)
+    for jf in root.rglob("*.jsonl"):
+        pk = jf.parent.name
+        if pk == "subagents" and jf.parent.parent.parent:
+            label = f"{jf.parent.parent.parent.name[:28]}/subagent"
+        else:
+            label = pk[:32]
+        sid_role_map[jf.stem] = label
+        try:
+            with jf.open("r", encoding="utf-8", errors="ignore") as fp:
+                for line in fp:
+                    if "compact_boundary" in line and (
+                        '"subtype":"compact_boundary"' in line
+                        or '"subtype": "compact_boundary"' in line
+                    ):
+                        try:
+                            ep = _parse_iso_epoch(json.loads(line).get("timestamp"))
+                            if ep > 0:
+                                compact_ts_map[jf.stem].append(ep)
+                        except Exception:  # noqa: BLE001
+                            pass
+        except OSError:
+            continue
+    return sid_role_map, dict(compact_ts_map)
+
+
+def parse_usage(date_str, usage_path, compact_ts_map=None):
+    """Aggregate one day of Magpie usage.jsonl records + cache_write rebuild root causes.
 
     Cache hit rate = cache_read / (input + cache_read + cache_write).
     Cost uses per-record ``cost`` / ``cost_usd`` / ``usd`` when present; the
     official Magpie CLI summary remains authoritative for total billing.
     """
+    compact_ts_map = compact_ts_map or {}
     by_me = defaultdict(lambda: {
         "calls": 0, "err": 0, "in": 0, "cw": 0, "cr": 0,
         "out": 0, "reas": 0, "cost": 0.0, "ttft": [], "ms": [], "sessions": set(),
@@ -70,9 +123,18 @@ def parse_usage(date_str, usage_path):
         "calls": 0, "err": 0, "in": 0, "cw": 0, "cr": 0,
         "out": 0, "reas": 0, "cost": 0.0, "sessions": set(),
     }
+    sess_events = defaultdict(list)
+    sess_fallback = defaultdict(lambda: {"calls": 0, "cost": 0.0, "models": Counter()})
+    cw_split = {
+        "turn1": 0, "append": 0, "rebuild": 0,
+        "rebuild_cnt": 0, "rebuild_cr_drop": 0, "rebuild_huge_new": 0,
+        "rebuild_by_model": Counter(), "max_rebuild": (0, "", 0),
+        "drop_causes": Counter(), "drop_cause_tokens": Counter(),
+        "drop_cause_models": Counter(), "drop_cause_model_tokens": Counter(),
+    }
 
     if not os.path.exists(usage_path):
-        return total, by_me, by_hour
+        return total, by_me, by_hour, cw_split, sess_fallback
 
     with open(usage_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -98,7 +160,13 @@ def parse_usage(date_str, usage_path):
             v_out = _int(d.get("out"))
             v_reas = _int(d.get("reasoning"))
             v_cost = _float(d.get("cost") or d.get("cost_usd") or d.get("usd"))
-            sid = d.get("session") or d.get("native_session")
+            sid = d.get("session") or d.get("native_session") or "(no-session)"
+
+            sess_events[sid].append((ts, v_cw, v_cr, v_in, served))
+            sf = sess_fallback[sid]
+            sf["calls"] += 1
+            sf["cost"] += v_cost
+            sf["models"][served] += v_cost if v_cost > 0 else 1e-9
 
             for target in (st, total):
                 target["calls"] += 1
@@ -110,7 +178,7 @@ def parse_usage(date_str, usage_path):
                 target["out"] += v_out
                 target["reas"] += v_reas
                 target["cost"] += v_cost
-                if sid:
+                if sid != "(no-session)":
                     target["sessions"].add(sid)
 
             ttft = d.get("ttft_ms")
@@ -127,7 +195,104 @@ def parse_usage(date_str, usage_path):
             h["out"] += v_out
             h["cost"] += v_cost
 
-    return total, by_me, by_hour
+    for sid, evs in sess_events.items():
+        evs.sort(key=lambda x: x[0])
+        c_epochs = compact_ts_map.get(sid) or []
+        for i, (ts, cw, cr, _vin, mod) in enumerate(evs):
+            if i == 0:
+                cw_split["turn1"] += cw
+            elif cw >= 15000:
+                cw_split["rebuild"] += cw
+                cw_split["rebuild_cnt"] += 1
+                cw_split["rebuild_by_model"][mod] += cw
+                p_ts, _, p_cr, _, _ = evs[i - 1]
+                ce = _parse_iso_epoch(ts)
+                pe = _parse_iso_epoch(p_ts)
+                gap_s = max(0, int(ce - pe))
+                if cr == 0 or (p_cr > 0 and cr < p_cr * 0.8):
+                    cw_split["rebuild_cr_drop"] += 1
+                    compact_hit = any((pe - 30.0) <= ct <= (ce + 120.0) for ct in c_epochs)
+                    if compact_hit:
+                        cause = "COMPACT_REBUILD"
+                    elif gap_s > 300:
+                        cause = "TTL_EXPIRED"
+                    else:
+                        cause = "PREFIX_MUTATED"
+                    cw_split["drop_causes"][cause] += 1
+                    cw_split["drop_cause_tokens"][cause] += cw
+                    cw_split["drop_cause_models"][(cause, mod)] += 1
+                    cw_split["drop_cause_model_tokens"][(cause, mod)] += cw
+                else:
+                    cw_split["rebuild_huge_new"] += 1
+                if cw > cw_split["max_rebuild"][0]:
+                    cw_split["max_rebuild"] = (cw, mod, gap_s)
+            else:
+                cw_split["append"] += cw
+
+    return total, by_me, by_hour, cw_split, sess_fallback
+
+
+def collect_cost_top10(date_str, magpie_cli, sid_role_map, sess_fallback, skip_cli=False):
+    """Aggregate daily Top 10 sessions by USD via `magpie usage --csv` (or usage.jsonl fallback)."""
+    sessions = defaultdict(lambda: {"calls": 0, "cost": 0.0, "models": Counter(), "agent": ""})
+    total_cost = 0.0
+    used_csv = False
+
+    if not skip_cli:
+        today_str = dt.datetime.now().strftime("%Y-%m-%d")
+        if date_str == today_str:
+            cmd = [magpie_cli, "usage", "--csv", "today"]
+        else:
+            try:
+                delta = (dt.date.fromisoformat(today_str) - dt.date.fromisoformat(date_str)).days
+                days_arg = str(max(2, min(30, delta + 1)))
+            except Exception:  # noqa: BLE001
+                days_arg = "7"
+            cmd = [magpie_cli, "usage", "--csv", "--days", days_arg]
+        rc, out, _ = run_cmd(cmd, timeout=30)
+        if rc == 0 and out:
+            for row in csv.DictReader(io.StringIO(out)):
+                if not (row.get("time") or "").startswith(date_str):
+                    continue
+                sid = (row.get("session") or "").strip() or "(no-session)"
+                cost = _float(row.get("cost_usd"))
+                prov = (row.get("provider") or "").strip()
+                mod = (row.get("model") or row.get("served_model") or "unknown").strip()
+                m_key = f"{prov}/{mod}" if prov else mod
+                s = sessions[sid]
+                s["calls"] += 1
+                s["cost"] += cost
+                s["models"][m_key] += cost if cost > 0 else 1e-9
+                if not s["agent"]:
+                    s["agent"] = (row.get("agent") or "").strip()
+                total_cost += cost
+            used_csv = total_cost > 0 or bool(sessions)
+
+    if not used_csv:
+        for sid, info in sess_fallback.items():
+            sessions[sid] = {
+                "calls": info["calls"],
+                "cost": info["cost"],
+                "models": info["models"],
+                "agent": "",
+            }
+            total_cost += info["cost"]
+
+    ranked = sorted(sessions.items(), key=lambda kv: (-kv[1]["cost"], -kv[1]["calls"]))
+    top10 = []
+    for sid, info in ranked[:10]:
+        role = sid_role_map.get(sid) or (f"{info['agent'] or 'other'}/ephemeral" if sid != "(no-session)" else "(no-session)")
+        primary_model = info["models"].most_common(1)[0][0] if info["models"] else "unknown"
+        share = (info["cost"] * 100.0 / total_cost) if total_cost > 0 else 0.0
+        top10.append({
+            "sid": sid[:12] if sid != "(no-session)" else sid,
+            "role": role,
+            "model": primary_model,
+            "calls": info["calls"],
+            "cost": info["cost"],
+            "share": share,
+        })
+    return total_cost, top10
 
 
 def fmt_hit(st):
@@ -198,6 +363,8 @@ def parse_args(argv=None):
                         help="optional Markdown ledger file to append as yesterday's improvements")
     parser.add_argument("--canary-log", default=os.environ.get("CANARY_LOG_PATH", ""),
                         help="optional JSONL file containing gray-release routing tags")
+    parser.add_argument("--claude-projects-dir", default=os.environ.get("CLAUDE_PROJECTS_DIR", DEFAULT_CLAUDE_PROJECTS_DIR),
+                        help=f"Claude Code projects directory for session/compaction attribution (default: {DEFAULT_CLAUDE_PROJECTS_DIR})")
     parser.add_argument("--skip-orca", action="store_true",
                         help="skip Orca CLI state collection (useful for offline/usage-only runs)")
     return parser.parse_args(argv)
@@ -208,7 +375,10 @@ def main(argv=None):
     usage_path = os.path.expanduser(args.usage_path)
     bots = [b.strip() for b in args.bots.split(",") if b.strip()]
 
-    total, by_me, by_hour = parse_usage(args.date, usage_path)
+    sid_role_map, compact_ts_map = scan_claude_sessions(args.claude_projects_dir)
+    total, by_me, by_hour, cw_split, sess_fallback = parse_usage(
+        args.date, usage_path, compact_ts_map=compact_ts_map,
+    )
 
     if args.skip_orca:
         magpie_today, magpie_quotas = "", ""
@@ -219,6 +389,9 @@ def main(argv=None):
         bot_states, wt_txt, work_txt, tags_found = collect_orca_state(
             args.orca_cli, bots, os.path.expanduser(args.canary_log) if args.canary_log else "",
         )
+    cost_total_usd, cost_top10 = collect_cost_top10(
+        args.date, args.magpie_cli, sid_role_map, sess_fallback, skip_cli=args.skip_orca,
+    )
 
     lines = [
         f"# Daily Stage 1 Fact Pack ({args.date})",
@@ -255,6 +428,53 @@ def main(argv=None):
             f"| `{m}` | `{e}` | {st['calls']} | {st['err']} | {len(st['sessions'])} | "
             f"{fmt_hit(st)} | {out_c} | {reas_pct} | {p50} | {p90} | {st['cost']:.4f} |"
         )
+
+    lines.extend([
+        "",
+        f"### 3.2 Daily Cost Top 10 Attribution (Session x Project/Role, total ~ `${cost_total_usd:.2f}`)",
+        "| # | Session | Project / Role | Primary model | calls | Est. USD | Share |",
+        "|---:|---|---|---|---:|---:|---:|",
+    ])
+    if cost_top10:
+        for idx, row in enumerate(cost_top10, 1):
+            lines.append(
+                f"| {idx} | `{row['sid']}` | {row['role']} | `{row['model']}` | {row['calls']} | ${row['cost']:.2f} | {row['share']:.1f}% |"
+            )
+    else:
+        lines.append("| - | (none) | - | - | 0 | $0.00 | 0.0% |")
+
+    cw_tot = cw_split["turn1"] + cw_split["append"] + cw_split["rebuild"]
+    lines.extend(["", "### 3.3 `cache_write` Decomposition & Rebuild Root-Cause Attribution"])
+    if cw_tot > 0:
+        t1, ap, rb = cw_split["turn1"], cw_split["append"], cw_split["rebuild"]
+        drop_tot = cw_split["rebuild_cr_drop"]
+        mx_cw, mx_mod, mx_gap = cw_split["max_rebuild"]
+        lines.extend([
+            f"- Total `cache_write`: **{cw_tot/1e6:.2f}M tok** (Turn-1 cold start `{t1/1e6:.2f}M` / {t1*100/cw_tot:.1f}% · normal append `{ap/1e6:.2f}M` / {ap*100/cw_tot:.1f}% · **mid-session rebuild `{rb/1e6:.2f}M` / {rb*100/cw_tot:.1f}%**)",
+            f"- Mid-session rebuilds (`>=15k`): **{cw_split['rebuild_cnt']}** (cache-read drop `{drop_tot}` · huge single-turn append `{cw_split['rebuild_huge_new']}`)",
+            f"- Largest single rebuild: **{mx_cw:,} tok** (`{mx_mod}`, gap `{mx_gap}s`)" if mx_cw else "- Largest single rebuild: 0",
+        ])
+        if drop_tot > 0:
+            dc = cw_split["drop_causes"]
+            dct = cw_split["drop_cause_tokens"]
+            dcm = cw_split["drop_cause_models"]
+            dcmt = cw_split["drop_cause_model_tokens"]
+            lines.append("- `rebuild_cr_drop` root causes:")
+            for cause, desc in (
+                ("TTL_EXPIRED", "inter-turn gap >300s"),
+                ("COMPACT_REBUILD", "matched session .jsonl compact_boundary"),
+                ("PREFIX_MUTATED", "gap <=300s and non-compaction"),
+            ):
+                cnt = dc.get(cause, 0)
+                tok = dct.get(cause, 0)
+                pct = cnt * 100.0 / drop_tot
+                mods = ", ".join(
+                    f"`{m}`x{c}({dcmt[(k, m)]/1e3:.0f}k)"
+                    for (k, m), c in dcm.most_common() if k == cause
+                ) or "none"
+                lines.append(f"  - `{cause}` ({desc}): **{cnt}** ({pct:.1f}%), `{tok/1e6:.2f}M tok`; models: {mods}")
+    else:
+        lines.append("- No `cache_write` records found.")
 
     lines.extend(["", "## 4. Bot activity and gray-release routing tag counts"])
     if tags_found:

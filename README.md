@@ -131,6 +131,7 @@ orca_setups/
 ├── scripts/
 │   ├── audit-public-safety.py         # Built-in generic rules + local private rules + git identity checks
 │   └── sync-from-local.py             # Copy/sanitize local sources into this repo, then audit
+├── claude-hooks/                      # Claude Code context-noise hooks (Bash spooler, Read >30KB guard, post-compact pointer)
 ├── magpie/
 │   ├── quota-hud/                     # Windows quota HUD (PowerShell + VBS + icon + config example)
 │   ├── provider-plugin-template/      # Generic Magpie custom provider plugin template
@@ -138,11 +139,14 @@ orca_setups/
 ├── orca-multi-agent/
 │   ├── README.md                      # Team structure, isolation, refresh thresholds, rollover, comms
 │   ├── roles/                         # Planner / Lead / Coder / Utility role contracts
+│   ├── handoff-protocol.md            # Standard <=40-line Handoff Card protocol (rollover / cross-bot / worker relay)
 │   └── model-tier-table.md            # T0–T4 matrix, gray releases, cleanup, rollover
 ├── relay/                             # Sanitized Session Relay hub/bridge/tunnel + tests + examples
 └── ops-scripts/
-    ├── collect_daily_facts.py         # Daily usage/cost/cache KPI fact pack
+    ├── collect_daily_facts.py         # Daily usage/cost Top 10/cache-rebuild attribution fact pack
     ├── calibrate_canary.py            # Periodic health/cache calibration (silent when healthy)
+    ├── extract_handoff_card.py        # Zero-token <=40-line Handoff Card extractor from .jsonl
+    ├── repomap.py                     # Zero-LLM pure-stdlib repository symbol map (--budget-tokens)
     └── README.md
 ```
 

@@ -6,8 +6,10 @@ Zero-token local operation and reporting scripts for the Orca + Magpie workflow.
 
 | File | Purpose |
 | --- | --- |
-| `collect_daily_facts.py` | Daily Stage 1 fact pack: parses Magpie `usage.jsonl`, aggregates token / cache / cost KPI by `(served, effort)` and by hour, optionally collects Orca bot / worktree state and gray-release routing tags |
+| `collect_daily_facts.py` | Daily Stage 1 fact pack: parses Magpie `usage.jsonl`, aggregates token / cache / cost KPI by `(served, effort)` and by hour, splits `cache_write` rebuild drops into `TTL_EXPIRED` / `COMPACT_REBUILD` / `PREFIX_MUTATED`, computes Daily Cost Top 10 by Session × Project/Role, and optionally collects Orca bot / worktree state plus gray-release routing tags |
 | `calibrate_canary.py` | Periodic canary health calibration for gray-release routing: alerts on low cache-hit rate, high error rate, or expired observation window; stays quiet (`STATUS=OK` + `NO_REPLY`) when healthy |
+| `extract_handoff_card.py` | Zero-token Handoff Card extractor from a Claude Code `.jsonl` transcript (`<= 40` lines: goal, modified files, commits, passed/failed checks, key decisions, next step, raw transcript pointer) |
+| `repomap.py` | Zero-LLM repository symbol map generator (pure stdlib: Python `ast` + lightweight regex for C++/Go/TS/JS/Markdown, strict `--budget-tokens` control) |
 
 ## Common configuration
 
