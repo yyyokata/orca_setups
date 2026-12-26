@@ -37,6 +37,7 @@
       "source": "~/Workspace/orca-session-relay",
       "target": "relay",
       "kind": "dir",
+      "mode": "sync",
       "include": ["*.py", "*.md", "tests/**", ".gitignore"],
       "exclude": [
         "**/__pycache__/**",
@@ -69,6 +70,7 @@
       "source": "/mnt/c/Users/<WIN_USER>/.config/magpie/quota-hud.ps1",
       "target": "magpie/quota-hud/quota-hud.ps1",
       "kind": "file",
+      "mode": "diff-only",
       "replacements": true,
       "extraReplacements": [
         {
@@ -98,6 +100,7 @@
       "source": "~/.orca/bots/<utility-bot>/scripts",
       "target": "ops-scripts",
       "kind": "dir",
+      "mode": "diff-only",
       "include": ["*.py", "*.md"],
       "exclude": [
         "**/__pycache__/**",

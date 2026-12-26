@@ -267,25 +267,30 @@ The pre-commit hook runs the staged audit automatically. Do not bypass it with `
 
 `sync.config.example.json` shows the mapping schema:
 
-- `mappings[]` with `source`, `target`, `kind` (`file` or `dir`), optional `include` / `exclude` globs, optional per-mapping `replacements` and `extraReplacements`.
+- `mappings[]` with `source`, `target`, `kind` (`file` or `dir`), optional `mode` (`sync` default, or `diff-only`), optional `include` / `exclude` globs, optional per-mapping `replacements` and `extraReplacements`.
+  - `mode: "sync"` redacts and writes matching files into the repository (use for directly mirrorable sources such as code or binary assets that only need redaction).
+  - `mode: "diff-only"` (alias `compare-only`) redacts and reports differences for comparison only; it never writes to the worktree. Use it for hand-abstracted or template-parameterized files (for example `quota-hud.ps1` or `ops-scripts/*.py`) so a raw local mirror cannot overwrite repository-side generalizations.
 - `replacements[]`: `{ "mode": "literal" | "regex", "find": "...", "replace": "...", "flags": "..." }` applied to copied text; replacement statistics are reported.
 - `audit.rules`: path to local rules file (default `.safety-rules.local.json`).
 
 Commands:
 
 ```bash
-# Dry run: copy to a temporary directory, apply redactions, audit, show diff preview;
-# does not touch the worktree or git index.
+# Dry run: copy sync-mode mappings to a temporary directory, apply redactions,
+# audit, and show diff previews (including diff-only mappings); does not touch
+# the worktree or git index.
 python3 scripts/sync-from-local.py --config sync.config.local.json --dry-run
 
-# Real sync: copy/redact into the repository, then force the public-safety audit.
-# Non-zero audit blocks and prompts for confirmation; then prints git status/diff stats.
+# Real sync: write only mode="sync" mappings, skip diff-only mappings with a
+# report, then force the public-safety audit. Non-zero audit blocks; then prints
+# git status/diff stats.
 python3 scripts/sync-from-local.py --config sync.config.local.json
 ```
 
 Safety properties:
 
-- Dry run never modifies the repository worktree.
+- Dry run never modifies the repository worktree; its temporary audit covers the repository plus only mappings that would actually be written (diff-only mappings are skipped).
+- Real sync writes only `mode: "sync"` mappings; `mode: "diff-only"` mappings are reported and skipped so hand-maintained files cannot regress.
 - Real sync audits the resulting files and refuses to leave unsafe content silently; it never creates commits and never pushes.
 - Always review `git diff` and the audit output before committing.
 - `.safety-rules.local.json`, `sync.config.local.json`, runtime state, logs, databases, `.env` files, local plugin/HUD configs and Python caches are ignored by `.gitignore` and must never be force-added.

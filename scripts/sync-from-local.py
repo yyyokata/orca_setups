@@ -7,6 +7,12 @@ source paths into repository target paths, applies configured literal/regex
 redaction rules to text files, and validates the result with
 `scripts/audit-public-safety.py`.
 
+Each mapping has a `mode`:
+  * `sync` (default): redact and write the target file(s) into the repository;
+  * `diff-only`: compare/redact for diff preview and reporting only; never
+    write to the repository, so hand-abstracted or template-parameterized files
+    are not regressed by a raw local mirror.
+
 Safety properties:
   * never runs `git commit`, `git push`, or any network operation;
   * `--dry-run` never writes to the repository working tree; it validates the
@@ -91,6 +97,7 @@ class Mapping:
     exclude: list[str]
     use_global_replacements: bool
     extra_replacements: list[ReplacementRule]
+    mode: str = "sync"
 
 
 @dataclass
@@ -105,6 +112,7 @@ class PlannedFile:
     added: int = 0
     removed: int = 0
     diff_lines: list[str] = field(default_factory=list)
+    diff_only: bool = False
 
 
 def parse_flags(value: str) -> int:
@@ -247,6 +255,11 @@ def load_config(config_path: Path):
         kind = str(entry.get("kind") or "auto").lower()
         if kind not in ("auto", "file", "dir"):
             raise SyncError(f"mapping {name!r} has unsupported kind {kind!r}")
+        mode = str(entry.get("mode") or "sync").lower()
+        if mode == "compare-only":
+            mode = "diff-only"
+        if mode not in ("sync", "diff-only"):
+            raise SyncError(f"mapping {name!r} has unsupported mode {mode!r} (use 'sync' or 'diff-only')")
         include = entry.get("include") or []
         exclude = entry.get("exclude") or []
         if not isinstance(include, list) or not isinstance(exclude, list):
@@ -261,6 +274,7 @@ def load_config(config_path: Path):
             exclude=[str(v) for v in exclude],
             use_global_replacements=bool(entry.get("replacements", True)),
             extra_replacements=extra,
+            mode=mode,
         ))
     if not mappings:
         raise SyncError("all mappings are disabled; nothing to sync")
@@ -347,6 +361,7 @@ def build_plan(config):
             planned = PlannedFile(
                 target_rel=target_rel, source_abs=source_abs, data=data,
                 binary=binary, text_changed=text_changed, stats=stats,
+                diff_only=(mapping.mode == "diff-only"),
             )
             target_abs = REPO_ROOT / target_rel
             if not target_abs.exists():
@@ -377,7 +392,9 @@ def build_plan(config):
 
 def format_plan(plan: dict[str, PlannedFile], *, show_diff: bool):
     statuses = Counter(pf.status for pf in plan.values())
-    print(f"Planned files: {len(plan)} (new={statuses['new']}, modified={statuses['modified']}, unchanged={statuses['unchanged']})")
+    diff_only_count = sum(1 for pf in plan.values() if pf.diff_only)
+    diff_only_note = f", diff-only={diff_only_count}" if diff_only_count else ""
+    print(f"Planned files: {len(plan)} (new={statuses['new']}, modified={statuses['modified']}, unchanged={statuses['unchanged']}{diff_only_note})")
     for rel in sorted(plan):
         pf = plan[rel]
         rule_note = ""
@@ -385,7 +402,9 @@ def format_plan(plan: dict[str, PlannedFile], *, show_diff: bool):
             rule_note = " rules=" + ",".join(f"{k}:{v}" for k, v in sorted(pf.stats.items()))
         size_note = f" (+{pf.added}/-{pf.removed})" if pf.status == "modified" and not pf.binary else ""
         kind_note = " [binary]" if pf.binary else ""
-        print(f"  {pf.status.upper():9s} {rel}{size_note}{kind_note}{rule_note}")
+        scope_note = " [diff-only: not written]" if pf.diff_only else ""
+        label = "DIFF-ONLY" if pf.diff_only else pf.status.upper()
+        print(f"  {label:9s} {rel}{size_note}{kind_note}{scope_note}{rule_note}")
         print(f"            <- {pf.source_abs}")
     if show_diff:
         for rel in sorted(plan):
@@ -445,6 +464,8 @@ def run_audit_on_temp(plan: dict[str, PlannedFile], raw_config):
     try:
         temp_repo = copy_repo_to_temp(temp_root)
         for rel, pf in plan.items():
+            if pf.diff_only:
+                continue
             dest = temp_repo / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(pf.data)
@@ -486,6 +507,8 @@ def audit_untracked_targets(plan: dict[str, PlannedFile]):
         tracked = {p for p in tracked_proc.stdout.decode("utf-8", "replace").split("\0") if p}
     rc = 0
     for rel, pf in plan.items():
+        if pf.diff_only:
+            continue
         if pf.status == "new" and rel not in tracked:
             cmd = [sys.executable, str(AUDIT_SCRIPT), "--path", str(REPO_ROOT / rel)]
             proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -538,8 +561,12 @@ def main(argv=None):
         return 0
 
     written = []
+    skipped_diff_only = []
     for rel in sorted(plan):
         pf = plan[rel]
+        if pf.diff_only:
+            skipped_diff_only.append(rel)
+            continue
         if pf.status == "unchanged":
             continue
         dest = REPO_ROOT / rel
@@ -549,6 +576,12 @@ def main(argv=None):
     print(f"\nWritten files: {len(written)}")
     for rel in written:
         print(f"  {rel}")
+    if skipped_diff_only:
+        print(f"\nDiff-only files skipped (compare only, not written): {len(skipped_diff_only)}")
+        for rel in skipped_diff_only:
+            pf = plan[rel]
+            note = "diff detected" if pf.status != "unchanged" else "matches tracked file"
+            print(f"  {rel} ({note})")
 
     audit_rc = run_audit_in_repo()
     if audit_rc == 0:
