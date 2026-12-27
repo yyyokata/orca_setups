@@ -114,8 +114,19 @@ FIELD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)")
 TRANSCRIPT_TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
 DAILY_FACTS_RE = re.compile(r"^daily-facts-(\d{4}-\d{2}-\d{2})\.md$")
 USD_RE = re.compile(r"\$\s*([0-9]+(?:\.[0-9]+)?)")
+SYNC_LOG_TAG_PREFIXES = ("[cron-sync-setups]", "[cron_sync_setups]")
+SYNC_DRY_RUN_RE = re.compile(r"(?:\[dry-run\]|mode=dry-run)", re.IGNORECASE)
+SYNC_LOCK_SKIP_RE = re.compile(r"another instance holds", re.IGNORECASE)
+SYNC_RUN_RE = re.compile(
+    r"(?:pushed \S+ to origin/main|no changes detected|manual-review handoff sent|"
+    r"FAILED at |ok=False reason=|sync produced no actual git diff|"
+    r"push verification failed|failed to send manual-review handoff|"
+    r"cannot (?:open|acquire) lock)",
+    re.IGNORECASE,
+)
 SYNC_FAILURE_RE = re.compile(
-    r"(?:rollback|回滚|推送失败|校验失败|push[^\n]*(?:fail|mismatch|失败)|ERROR:|ok=False)",
+    r"(?:rollback|回滚|推送失败|校验失败|FAILED at|push[^\n]*(?:fail|mismatch|失败)|"
+    r"ERROR:|ok=False|drift_check_failed|failed to send|cannot (?:open|acquire) lock)",
     re.IGNORECASE,
 )
 CI_POLL_CMD_RE = re.compile(r"ci_watch(?:\.py)?\s+poll\b|ci[-_]watch[^\n]*--once\b", re.IGNORECASE)
@@ -3228,21 +3239,33 @@ def probe_sync_setups(
     issues: list[str] = []
     samples: list[dict[str, Any]] = []
     log_entries = [
-        e for e in parse_log_entries(spec.get("log_file", "")) if "cron_sync_setups" in e["head"]
+        e
+        for e in parse_log_entries(spec.get("log_file", ""))
+        if e["head"].startswith(SYNC_LOG_TAG_PREFIXES)
     ]
-    recent = [e for e in log_entries if e["ts"] >= now_ts - 86400] or log_entries[-5:]
+    # Dry-run lines are not live log evidence; drop them for health/log presence.
+    non_dry_entries = [e for e in log_entries if not SYNC_DRY_RUN_RE.search(e["head"])]
+    # Primary outcome lines: one per live run (lock-contention skips are not runs).
+    run_entries = [
+        e
+        for e in non_dry_entries
+        if not SYNC_LOCK_SKIP_RE.search(e["head"])
+        and ("mode=live" in e["head"] or SYNC_RUN_RE.search(e["head"]))
+    ]
+    recent_runs = [e for e in run_entries if e["ts"] >= now_ts - 86400] or run_entries[-5:]
+    recent_logs = [e for e in non_dry_entries if e["ts"] >= now_ts - 86400] or non_dry_entries[-5:]
     failure_entries: list[dict[str, Any]] = []
     ok_count = 0
-    for e in recent:
-        text = "\n".join(e["lines"])
-        if SYNC_FAILURE_RE.search(text):
-            failure_entries.append({"type": "sync_failure", "ts": e["ts_str"], "line": e["head"][:200]})
-        else:
+    for e in recent_runs:
+        if not SYNC_FAILURE_RE.search("\n".join(e["lines"])):
             ok_count += 1
-    run_ok_rate = (ok_count / len(recent)) if recent else 1.0
-    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
-    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
-    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+    # Failure scan covers effective live log lines (including rollback/alert follow-ups).
+    for e in recent_logs:
+        if SYNC_FAILURE_RE.search("\n".join(e["lines"])):
+            failure_entries.append({"type": "sync_failure", "ts": e["ts_str"], "line": e["head"][:200]})
+    run_ok_rate = (ok_count / len(recent_runs)) if recent_runs else 0.0
+    latest_log_ts = max((e["ts"] for e in non_dry_entries), default=None)
+    live_runs_new = sum(1 for e in run_entries if e["ts"] > since_ts) if since_ts else 0
 
     drift_checked = False
     untracked = 0
@@ -3295,7 +3318,7 @@ def probe_sync_setups(
         issue_codes.append("rollback_or_push_failure")
         issues.append(f"{len(failure_entries)} rollback/push failure record(s) in sync log")
         samples.extend(failure_entries[:5])
-    if not log_entries:
+    if not non_dry_entries:
         samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
 
     if drift_checked:
@@ -3320,7 +3343,7 @@ def probe_sync_setups(
         status = "PASS"
     metric = (
         f"untracked={untracked} missing={missing} changed={changed} "
-        f"log_failures={len(failure_entries)} log={'present' if log_entries else 'missing'}"
+        f"log_failures={len(failure_entries)} log={'present' if non_dry_entries else 'missing'}"
     )
     return _result(
         status=status,
@@ -3339,7 +3362,7 @@ def probe_sync_setups(
             "missing": missing,
             "changed": changed,
             "log_failures": len(failure_entries),
-            "log_present": bool(log_entries),
+            "log_present": bool(non_dry_entries),
         },
     )
 

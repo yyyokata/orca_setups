@@ -52,9 +52,10 @@ TEST_DIRS = (
 )
 
 
-def _log(message: str) -> None:
+def _log(message: str, *, dry_run: bool = False) -> None:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{stamp}] [{SOURCE_TAG}] {message}", flush=True)
+    prefix = "[dry-run] " if dry_run else ""
+    print(f"[{stamp}] [{SOURCE_TAG}] {prefix}{message}", flush=True)
 
 
 def _profile_path() -> Path:
@@ -182,12 +183,12 @@ def _resolve_orca_bin(profile: dict, env: dict) -> str:
     return found or str(candidate)
 
 
-def acquire_lock(lock_path: Path):
+def acquire_lock(lock_path: Path, dry_run: bool = False):
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(lock_path, "a+", encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
-        _log(f"cannot open lock file {lock_path}: {exc}")
+        _log(f"cannot open lock file {lock_path}: {exc}", dry_run=dry_run)
         return None
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -195,7 +196,7 @@ def acquire_lock(lock_path: Path):
         handle.close()
         return False
     except Exception as exc:  # noqa: BLE001
-        _log(f"cannot acquire lock {lock_path}: {exc}")
+        _log(f"cannot acquire lock {lock_path}: {exc}", dry_run=dry_run)
         handle.close()
         return None
     try:
@@ -564,9 +565,9 @@ def main(argv=None) -> int:
         args.notify_on_push or _sync_cfg(profile).get("notify_on_push", False)
     )
 
-    lock_handle = acquire_lock(lock_path)
+    lock_handle = acquire_lock(lock_path, dry_run=dry_run)
     if lock_handle is False:
-        _log(f"another instance holds lock {lock_path}; skipping")
+        _log(f"another instance holds lock {lock_path}; skipping", dry_run=dry_run)
         return 0
     if lock_handle is None:
         return 1
@@ -578,7 +579,7 @@ def main(argv=None) -> int:
         else:
             ready, reason = check_repo_ready(repo, env)
         if not ready:
-            _log(f"ok=False reason=repo_not_ready detail={reason}")
+            _log(f"ok=False reason=repo_not_ready detail={reason}", dry_run=dry_run)
             fingerprint = f"repo_not_ready:{reason}"
             if dry_run:
                 _log(
@@ -613,7 +614,7 @@ def main(argv=None) -> int:
 
         report, error = run_drift_check(repo, config_path, env)
         if report is None:
-            _log(f"ok=False reason=drift_check_failed detail={error}")
+            _log(f"ok=False reason=drift_check_failed detail={error}", dry_run=dry_run)
             if not dry_run:
                 body = (
                     "orca_setups --check-drift 非预期失败，未执行同步或推送。\n"
@@ -667,7 +668,7 @@ def main(argv=None) -> int:
             return 0
 
         if changed_count == 0:
-            _log("no changes detected; exiting silently")
+            _log("no changes detected; exiting silently", dry_run=dry_run)
             return 0
 
         if dry_run:

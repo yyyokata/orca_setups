@@ -19,6 +19,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import audit_cron_effectiveness as audit  # noqa: E402
+import cron_sync_setups  # noqa: E402
 
 CST = dt.timezone(dt.timedelta(hours=8))
 NOW_CST = dt.datetime(2026, 12, 27, 14, 0, 0, tzinfo=CST)
@@ -2097,12 +2098,17 @@ class AuditHardeningTests(unittest.TestCase):
     def tearDown(self):
         self.td.cleanup()
 
-    def _sync_spec(self):
+    def _sync_spec(self, lines=None, *, write_log=True):
         log_path = os.path.join(self.tmp, "cron-sync.log")
-        Path(log_path).write_text(
-            "[2026-12-27 13:00:00] [cron_sync_setups] mode=live ok=True reason=clean\n",
-            encoding="utf-8",
-        )
+        if write_log:
+            if lines is None:
+                lines = [
+                    f"[2026-12-27 13:00:00] [{cron_sync_setups.SOURCE_TAG}] "
+                    f"pushed {'a' * 40} to origin/main"
+                ]
+            Path(log_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        elif os.path.exists(log_path):
+            os.unlink(log_path)
         return {
             "name": "cron_sync_setups",
             "probe": "sync_setups",
@@ -2113,6 +2119,129 @@ class AuditHardeningTests(unittest.TestCase):
             "policy": {},
             "schedule": None,
         }
+
+    def _run_sync_probe(self, lines=None, *, write_log=True):
+        runtime = make_min_runtime(self.tmp)
+        sync_script = os.path.join(self.tmp, "sync-from-local.py")
+        Path(sync_script).write_text("# stub\n", encoding="utf-8")
+        settings = dict(runtime["settings"])
+        settings.update(
+            {
+                "sync_repo": self.tmp,
+                "sync_config": os.path.join(self.tmp, "sync.config.local.json"),
+                "sync_script": sync_script,
+            }
+        )
+        drift = json.dumps({"summary": {"untracked": 0, "missing": 0, "changed": 0}})
+        return audit.probe_sync_setups(
+            runtime,
+            self._sync_spec(lines, write_log=write_log),
+            settings,
+            NOW_TS,
+            NOW_TS - 7200,
+            lambda cmd, timeout=60, env=None: (0, drift, ""),
+            {},
+        )
+
+    def test_sync_probe_real_log_contract(self):
+        tag = cron_sync_setups.SOURCE_TAG
+        self.assertEqual(tag, "cron-sync-setups")
+
+        def line(message, source_tag=tag):
+            return f"[2026-12-27 13:00:00] [{source_tag}] {message}"
+
+        cases = [
+            ("pushed", [line(f"pushed {'a' * 40} to origin/main")], "PASS", 1, 1.0, 0, "present"),
+            ("no_changes", [line("no changes detected; exiting silently")], "PASS", 1, 1.0, 0, "present"),
+            (
+                "manual_review_handoff",
+                [line("manual-review handoff sent to bot:Utility (untracked=3 diff_only_changed=0 missing=0)")],
+                "PASS", 1, 1.0, 0, "present",
+            ),
+            (
+                "failed_at_rollback",
+                [
+                    line("FAILED at tests: unittest discover failed"),
+                    line("rollback reset failed: boom"),
+                ],
+                "FAIL", 1, 0.0, 2, "present",
+            ),
+            (
+                "repo_not_ready_multiline",
+                [
+                    line("ok=False reason=repo_not_ready detail=worktree is not clean; skipping"),
+                    line("repo-not-ready alert sent to bot:utility (worktree is not clean; skipping)"),
+                ],
+                "FAIL", 1, 0.0, 1, "present",
+            ),
+            (
+                "success_plus_multiline_failure",
+                [
+                    line(f"pushed {'c' * 40} to origin/main"),
+                    line("ok=False reason=repo_not_ready detail=worktree is not clean; skipping"),
+                    line("repo-not-ready alert suppressed by 24h dedupe"),
+                ],
+                "FAIL", 2, 0.5, 1, "present",
+            ),
+            (
+                "failure_variants",
+                [
+                    line("ok=False reason=drift_check_failed detail=boom"),
+                    line("rollback reset failed: boom"),
+                    line("push verification failed: local=x remote=y"),
+                    line("failed to send manual-review handoff: boom"),
+                    line("cannot open lock file /tmp/x.lock: denied"),
+                ],
+                "FAIL", 4, 0.0, 5, "present",
+            ),
+            (
+                "dry_run_only",
+                [
+                    line("[dry-run] would wake bot:Utility with repo-not-ready alert (worktree is not clean; skipping)"),
+                    line("[dry-run] ok=False reason=drift_check_failed detail=boom"),
+                    line("[dry-run] no changes detected; exiting silently"),
+                ],
+                "PASS", 0, 0.0, 0, "missing",
+            ),
+            (
+                "dry_run_mixed_with_live",
+                [
+                    line(f"pushed {'b' * 40} to origin/main"),
+                    line("[dry-run] ok=False reason=drift_check_failed detail=boom"),
+                ],
+                "PASS", 1, 1.0, 0, "present",
+            ),
+            (
+                "legacy_underscore_tag",
+                [line("mode=live ok=True reason=clean", source_tag="cron_sync_setups")],
+                "PASS", 1, 1.0, 0, "present",
+            ),
+            (
+                "lock_skip",
+                [line("another instance holds lock /tmp/cron-sync.lock; skipping")],
+                "PASS", 0, 0.0, 0, "present",
+            ),
+            ("log_missing", None, "PASS", 0, 0.0, 0, "missing"),
+        ]
+        for label, lines, status, live_runs, ok_rate, failures, log_state in cases:
+            with self.subTest(case=label):
+                res = self._run_sync_probe(lines, write_log=lines is not None)
+                self.assertEqual(res["status"], status, label)
+                self.assertEqual(res["live_runs_new"], live_runs, label)
+                self.assertEqual(res["run_ok_rate"], ok_rate, label)
+                self.assertEqual(res["details"]["log_failures"], failures, label)
+                self.assertIn(f"log={log_state}", res["effectiveness_metric"], label)
+                sample_types = [s.get("type") for s in res["samples"]]
+                self.assertEqual("log_missing" in sample_types, log_state == "missing", label)
+                if log_state == "present":
+                    self.assertIsNotNone(res["last_log_ts"], label)
+                if failures:
+                    self.assertIn("rollback_or_push_failure", res["issue_codes"], label)
+                    self.assertEqual(
+                        sum(1 for s in res["samples"] if s.get("type") == "sync_failure"),
+                        failures,
+                        label,
+                    )
 
     def test_canary_live_probe_failures_degrade_and_recall_none(self):
         runtime = make_min_runtime(self.tmp)
