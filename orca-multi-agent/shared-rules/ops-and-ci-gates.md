@@ -12,6 +12,7 @@
 6. **门禁脚本上线前干跑、强模型过审 & 双层 Item 结案口径**：凡涉及脚本/工具/同步代码改动（含 `Utility` 负责的 A0 巡检、监控、`ci_watch` 与脱敏同步脚本），一律按 `code-review-protocol.md` 走独立强模型 A3/A4 审阅（小修 L1 ≥1 席强模型，守护脚本/状态机/同步架构 L2 异构双强）+ 正反样例异常态干跑，清零 P0/P1 后方可挂入 `crontab` 或推送 `orca_setups`；**Item 结案按角色分层**：① **`Planner` 端到端主 Item** 保持双条件结案（关联 MR 已合入目标主干或 Owner 明确关闭/取消，且后续阶段已有独立活跃 Item 承接方可标 `Done`）；② **`Lead` 执行侧 Item 实行「交割即 `Done`」**（Owner 2026-12-27 拍板）：Lead完成代码/L2 审查/原生 CI 并将结果交割回 `Planner` 且无在途 Worker/CI 等待后，Lead侧执行 Item **直接标 `Done`**（不再保留 `Waiting` 直到最终合入，以免永久锁死子对话）；MR 最终合入跟踪统一由 `Planner` 主 Item 承接，后续若有新评审意见由 `Planner` 重新派单。
 7. **严禁 LLM 当并发交警（消灭跨会话授位死锁）**：任何 Bot（含Planner与Lead）**严禁**在派单 Prompt 中要求多个独立子对话互相发邮件“错峰 / 授位 / 等释放回证”，也严禁靠 LLM 手动调 `acquire/release` 锁实现限流。团队池并发保护统一由基础设施层负责（如 Magpie 网关 `caps` 自动溢出，或基于 OS 真实存活进程数的无状态 A0 队列），绝不由 LLM 充当交通警察。
 8. **主线单一对口升级（Lead先问Planner，禁直弹 Owner 待决卡）**：凡由 `Planner` 派发的主线项目与 MR 专项，`Lead` 遇到任何范围疑问、目标分支不符、超界授权、线上画像缺口或阻塞，**一律先发 `question` 回问 `Planner`，严禁直接在 `Lead` 事项上切 `Needs you` 卡片打扰 Owner**；`Planner` 能在既有授权内核实解锁的当场解决，确需 Owner 拍板的由 `Planner` 补齐完整主线背景后统一向 Owner 提问。仅 Owner 本人直接发给 `Lead` 的独立小活，才允许 `Lead` 直接向 Owner 发起 `Needs you`。
+9. **`org-a/shared-skills` 禁设 CI（本地极轻量验证例外）**：Owner 明确不在 `org-a/shared-skills` 仓库设置 CI；**严禁在该仓任何分支或 MR 中新增、修改或保留 `.ci-platform/pipelines/` 流水线配置**，严禁挂 `ci_watch`，也严禁把平台默认检查项（Work Item / 隐私安全 / pipeline Analysis / AI Code Review）笼统报作「原生 CI 通过」。该仓验证一律只做**本地隔离极轻量验证**（如从 `/tmp` 跑只读 `stdlib unittest`，不写 `.pyc`/缓存、不碰 tracked 文件），严禁为此提交多余配置或测试代码。
 
 ## 二、外部写操作授权边界表（消除跨文档口径冲突）
 
