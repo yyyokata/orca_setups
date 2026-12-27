@@ -38,6 +38,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -63,6 +64,15 @@ DEFAULT_CI_LOG_STALE_MINUTES = 30.0
 DEFAULT_CANARY_WINDOWS = [10, 14, 18, 22]
 DEFAULT_CANARY_GRACE_MINUTES = 30.0
 DEFAULT_CANARY_MAX_USD = 15.0
+DEFAULT_CANARY_LIVE_COMPARE_MAX_AGE_MINUTES = 60.0
+STAGNANT_ROUNDING_TOLERANCE_H = 0.05
+STALLED_THRESHOLD_RULE_DEFAULTS_H = {
+    "stagnant_untagged_waiting": 2.0,
+    "stagnant_planned": 2.0,
+    "zombie_in_progress": 2.0,
+}
+STALE_UPSTREAM_DEFAULT_THRESHOLD_H = 4.0
+EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H = 3.0
 DEFAULT_HISTORY_LIMIT = 48
 DEFAULT_MAX_ALERT_SAMPLES = 12
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000
@@ -653,6 +663,13 @@ def resolve_runtime(
         "canary_max_usd": _parse_float(
             audit_cfg.get("canary_max_usd"),
             _parse_float(canary_cfg.get("max_usd"), DEFAULT_CANARY_MAX_USD),
+        ),
+        "canary_live_compare_max_age_minutes": max(
+            0.0,
+            _parse_float(
+                audit_cfg.get("canary_live_compare_max_age_minutes"),
+                DEFAULT_CANARY_LIVE_COMPARE_MAX_AGE_MINUTES,
+            ),
         ),
         "canary_magpie": _str(
             audit_cfg.get("magpie_cli"),
@@ -2241,6 +2258,110 @@ def _parse_magpie_account_usd(stdout: str, primary_match: str) -> float | None:
     return None
 
 
+_STALLED_THRESHOLD_RE = re.compile(r"阈值\s*([0-9]+(?:\.[0-9]+)?)h")
+_OVER_THRESHOLD_RE = re.compile(r"超过\s*([0-9]+(?:\.[0-9]+)?)h")
+_ISO_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?"
+)
+
+
+def _nonneg_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
+
+
+def _workday_hours_between(start_ts: float, end_ts: float) -> float:
+    """Elapsed Mon-Fri CST hours, matching detect_stalled_loops.workday_hours_elapsed."""
+    start = dt.datetime.fromtimestamp(start_ts, tz=CST)
+    end = dt.datetime.fromtimestamp(end_ts, tz=CST)
+    if end <= start:
+        return 0.0
+    total_s = 0.0
+    day = start.date()
+    while day <= end.date():
+        if day.weekday() < 5:
+            day_start = dt.datetime(day.year, day.month, day.day, tzinfo=CST)
+            lo = max(start, day_start)
+            hi = min(end, day_start + dt.timedelta(days=1))
+            if hi > lo:
+                total_s += (hi - lo).total_seconds()
+        day += dt.timedelta(days=1)
+    return total_s / 3600.0
+
+
+def _stalled_finding_due_at_last_run(
+    finding: dict[str, Any], last_ts: float, now_ts: float, compare_max_age_s: float
+) -> bool:
+    """Whether a live stall finding was already provable at the latest canary run."""
+    age_s = max(0.0, now_ts - last_ts)
+    age_h = age_s / 3600.0
+    rule = str(finding.get("rule") or "")
+    reason = str(finding.get("reason") or "")
+    # detect_stalled_loops rounds stagnant_hours to 0.1h (max 0.05h error).
+    stagnant_hours = _nonneg_float(finding.get("stagnant_hours"))
+
+    if rule == "wait_tag_expired":
+        for raw_ts in reversed(_ISO_TS_RE.findall(reason)):
+            until_ts = parse_iso_ts(raw_ts)
+            if until_ts is not None:
+                return until_ts <= last_ts
+        return age_s <= compare_max_age_s
+
+    if rule == "external_approval_sla_exceeded":
+        if dt.datetime.fromtimestamp(last_ts, tz=CST).weekday() >= 5:
+            return False
+        threshold_match = _OVER_THRESHOLD_RE.search(reason)
+        threshold_h = (
+            float(threshold_match.group(1))
+            if threshold_match
+            else EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H
+        )
+        delta_wd_h = _workday_hours_between(last_ts, now_ts)
+        workday_hours = _nonneg_float(finding.get("workday_hours"))
+        workday_since_update = _nonneg_float(finding.get("workday_since_update"))
+        if workday_hours is not None and workday_since_update is not None:
+            return (
+                workday_hours - delta_wd_h > threshold_h + STAGNANT_ROUNDING_TOLERANCE_H
+                and workday_since_update - delta_wd_h
+                > threshold_h + STAGNANT_ROUNDING_TOLERANCE_H
+            )
+        present = [v for v in (workday_hours, workday_since_update) if v is not None]
+        if any(
+            v - delta_wd_h <= threshold_h + STAGNANT_ROUNDING_TOLERANCE_H
+            for v in present
+        ):
+            return False
+        return age_s <= compare_max_age_s
+
+    if rule == "stale_waiting_on_ready_upstream":
+        threshold_match = _OVER_THRESHOLD_RE.search(reason)
+        threshold_h = (
+            float(threshold_match.group(1))
+            if threshold_match
+            else STALE_UPSTREAM_DEFAULT_THRESHOLD_H
+        )
+        if stagnant_hours is not None:
+            return (stagnant_hours - age_h) > threshold_h + STAGNANT_ROUNDING_TOLERANCE_H
+        return age_s <= compare_max_age_s
+
+    if rule in STALLED_THRESHOLD_RULE_DEFAULTS_H:
+        threshold_match = _STALLED_THRESHOLD_RE.search(reason)
+        threshold_h = (
+            float(threshold_match.group(1))
+            if threshold_match
+            else STALLED_THRESHOLD_RULE_DEFAULTS_H[rule]
+        )
+        if stagnant_hours is not None:
+            return (stagnant_hours - age_h) > threshold_h + STAGNANT_ROUNDING_TOLERANCE_H
+        return age_s <= compare_max_age_s
+
+    return age_s <= compare_max_age_s
+
+
 def probe_canary(
     runtime: dict[str, Any],
     spec: dict[str, Any],
@@ -2256,7 +2377,8 @@ def probe_canary(
     log_entries = [
         e for e in parse_log_entries(spec.get("log_file", "")) if e["head"].startswith("[cron_canary_gate]")
     ]
-    recent = [e for e in log_entries if e["ts"] >= now_ts - 86400] or log_entries[-10:]
+    effective_entries = [e for e in log_entries if "mode=dry-run" not in e["head"]]
+    recent = [e for e in effective_entries if e["ts"] >= now_ts - 86400] or effective_entries[-10:]
     ok_count = 0
     error_entries: list[dict[str, Any]] = []
     for e in recent:
@@ -2267,23 +2389,23 @@ def probe_canary(
         else:
             error_entries.append({"type": "log_error", "ts": e["ts_str"], "line": e["head"][:200]})
     run_ok_rate = (ok_count / len(recent)) if recent else 0.0
-    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
+    latest_log_ts = max((e["ts"] for e in effective_entries), default=None)
     live_entries = [e for e in log_entries if "mode=live" in e["head"]]
     live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
-    last = log_entries[-1] if log_entries else None
+    last = effective_entries[-1] if effective_entries else None
     last_fields = parse_fields(last["head"]) if last else {}
 
     consecutive_errors = 0
-    for e in reversed(recent or log_entries):
+    for e in reversed(recent or effective_entries):
         fields = parse_fields(e["head"])
         has_err = any(line.strip().startswith("ERROR:") for line in e["lines"])
         if _parse_bool(fields.get("ok")) and not has_err:
             break
         consecutive_errors += 1
 
-    if not log_entries:
+    if not effective_entries:
         issue_codes.append("log_missing")
-        issues.append("canary log missing or empty")
+        issues.append("canary log missing or has no non-dry-run entries")
         samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
 
     schedule = {
@@ -2292,20 +2414,20 @@ def probe_canary(
         "grace_minutes": settings["canary_grace_minutes"],
         "interval_hours": settings["canary_window_hours"],
     }
-    sched = _evaluate_schedule(log_entries, schedule, now_ts)
+    sched = _evaluate_schedule(effective_entries, schedule, now_ts)
     for item in sched["missed"]:
         samples.append(item)
     if sched["missed"]:
         issue_codes.append("missed_run")
         issues.append(f"{len(sched['missed'])} scheduled canary window(s) missed")
-    if log_entries and not sched["fresh"]:
+    if effective_entries and not sched["fresh"]:
         issue_codes.append("missed_run")
         issues.append("latest scheduled canary window has no fresh run")
 
     latest_ok = bool(last and _parse_bool(last_fields.get("ok")) and not any(
         line.strip().startswith("ERROR:") for line in last["lines"]
     ))
-    if log_entries and not latest_ok:
+    if effective_entries and not latest_ok:
         issue_codes.append("last_run_not_ok")
         issues.append("latest canary run ok=False or contains errors")
         samples.append({"type": "last_run_not_ok", "ts": last["ts_str"], "line": last["head"][:200]})
@@ -2317,8 +2439,27 @@ def probe_canary(
         issues.append(f"{consecutive_errors} consecutive canary runs failed")
 
     anomalies: list[dict[str, Any]] = []
+    compare_max_age_s = (
+        max(
+            0.0,
+            float(
+                settings.get(
+                    "canary_live_compare_max_age_minutes",
+                    DEFAULT_CANARY_LIVE_COMPARE_MAX_AGE_MINUTES,
+                )
+            ),
+        )
+        * 60.0
+    )
+    last_log_age_s = max(0.0, now_ts - last["ts"]) if last else 0.0
+    last_log_age_minutes = round(last_log_age_s / 60.0, 1) if last else None
+    live_compare_fresh = bool(last is not None and last_log_age_s <= compare_max_age_s)
     latest_stalled = _parse_int(last_fields.get("stalled")) if last_fields else 0
     latest_stalled_alert = _parse_bool(last_fields.get("stalled_alert_sent")) if last_fields else False
+    latest_stalled_deduped = (
+        _parse_bool(last_fields.get("stalled_alert_deduped")) if last_fields else False
+    )
+    latest_stalled_handled = latest_stalled_alert or latest_stalled_deduped
     latest_triggers = _parse_int(last_fields.get("triggers")) if last_fields else 0
     latest_alert_sent = _parse_bool(last_fields.get("canary_alert_sent")) if last_fields else False
     latest_spend = None
@@ -2329,6 +2470,7 @@ def probe_canary(
 
     stall_script = settings.get("canary_stall_script") or ""
     stalled_live: int | None = None
+    stalled_findings: list[Any] = []
     live_probe_errors: list[str] = []
     if stall_script:
         if not os.path.isfile(stall_script):
@@ -2348,7 +2490,8 @@ def probe_canary(
                 try:
                     payload = json.loads(out)
                     if isinstance(payload, dict) and payload.get("ok") is True:
-                        stalled_live = len(_list(payload.get("findings")))
+                        stalled_findings = _list(payload.get("findings"))
+                        stalled_live = len(stalled_findings)
                     else:
                         detail = "stall detector returned ok!=true"
                         live_probe_errors.append(detail)
@@ -2357,16 +2500,62 @@ def probe_canary(
                     detail = f"invalid JSON: {exc}"
                     live_probe_errors.append(f"stall detector invalid JSON: {exc}")
                     samples.append({"type": "live_stalled_probe_error", "detail": detail})
-    if stalled_live is not None and stalled_live > 0:
-        if not last or latest_stalled == 0 or not latest_stalled_alert:
+    due_stalled = 0
+    deferred_stalled = 0
+    log_stalled_unhandled = bool(last and latest_stalled > 0 and not latest_stalled_handled)
+    if log_stalled_unhandled:
+        item = {
+            "type": "unreported_stalled",
+            "reason": "log_stalled_unhandled",
+            "live_stalled": stalled_live,
+            "last_log_stalled": latest_stalled,
+            "last_log_alert_sent": latest_stalled_alert,
+            "last_log_alert_deduped": latest_stalled_deduped,
+            "last_log_age_minutes": last_log_age_minutes,
+        }
+        anomalies.append(item)
+        samples.append(item)
+    elif stalled_live is not None and stalled_live > 0:
+        if not last:
+            due_stalled = stalled_live
             item = {
                 "type": "unreported_stalled",
+                "reason": "no_last_log",
                 "live_stalled": stalled_live,
+                "due_stalled": due_stalled,
                 "last_log_stalled": latest_stalled,
                 "last_log_alert_sent": latest_stalled_alert,
+                "last_log_alert_deduped": latest_stalled_deduped,
+                "last_log_age_minutes": None,
             }
             anomalies.append(item)
             samples.append(item)
+        elif latest_stalled > 0 and latest_stalled_handled:
+            pass
+        else:
+            due_findings = [
+                f
+                for f in stalled_findings
+                if isinstance(f, dict)
+                and _stalled_finding_due_at_last_run(f, last["ts"], now_ts, compare_max_age_s)
+            ]
+            if last_log_age_s <= compare_max_age_s:
+                due_findings.extend(f for f in stalled_findings if not isinstance(f, dict))
+            due_stalled = len(due_findings)
+            deferred_stalled = max(0, stalled_live - due_stalled)
+            if due_stalled > 0:
+                item = {
+                    "type": "unreported_stalled",
+                    "reason": "live_stalled_unreported",
+                    "live_stalled": stalled_live,
+                    "due_stalled": due_stalled,
+                    "last_log_stalled": latest_stalled,
+                    "last_log_alert_sent": latest_stalled_alert,
+                    "last_log_alert_deduped": latest_stalled_deduped,
+                    "last_log_age_minutes": last_log_age_minutes,
+                }
+                anomalies.append(item)
+                samples.append(item)
 
     magpie_cli = settings.get("canary_magpie") or ""
     spend_live: float | None = None
@@ -2387,19 +2576,55 @@ def probe_canary(
                 spend_probe_error = "primary account spend not found in usage output"
                 live_probe_errors.append(f"usage parse failed: {spend_probe_error}")
                 samples.append({"type": "spend_probe_error", "detail": spend_probe_error})
-    if spend_live is not None and spend_live > float(settings["canary_max_usd"]):
-        reported = latest_triggers > 0 and latest_alert_sent
-        if not reported:
+    max_usd = float(settings["canary_max_usd"])
+    spend_reported = latest_triggers > 0 and latest_alert_sent
+    deferred_spend_usd: float | None = None
+    log_spend_unreported = bool(
+        last and latest_spend is not None and latest_spend > max_usd and not spend_reported
+    )
+    if log_spend_unreported:
+        item = {
+            "type": "unreported_spend",
+            "reason": "log_spend_unreported",
+            "live_spend_usd": spend_live,
+            "max_usd": max_usd,
+            "last_log_spend_usd": latest_spend,
+            "last_log_triggers": latest_triggers,
+            "last_log_alert_sent": latest_alert_sent,
+            "last_log_age_minutes": last_log_age_minutes,
+        }
+        anomalies.append(item)
+        samples.append(item)
+    elif spend_live is not None and spend_live > max_usd:
+        if not last:
             item = {
                 "type": "unreported_spend",
+                "reason": "no_last_log",
                 "live_spend_usd": spend_live,
-                "max_usd": settings["canary_max_usd"],
+                "max_usd": max_usd,
                 "last_log_spend_usd": latest_spend,
                 "last_log_triggers": latest_triggers,
                 "last_log_alert_sent": latest_alert_sent,
+                "last_log_age_minutes": None,
             }
             anomalies.append(item)
             samples.append(item)
+        elif not spend_reported:
+            if last_log_age_s <= compare_max_age_s:
+                item = {
+                    "type": "unreported_spend",
+                    "reason": "live_spend_unreported",
+                    "live_spend_usd": spend_live,
+                    "max_usd": max_usd,
+                    "last_log_spend_usd": latest_spend,
+                    "last_log_triggers": latest_triggers,
+                    "last_log_alert_sent": latest_alert_sent,
+                    "last_log_age_minutes": last_log_age_minutes,
+                }
+                anomalies.append(item)
+                samples.append(item)
+            else:
+                deferred_spend_usd = spend_live
     if anomalies:
         issue_codes.append("unreported_anomaly")
         issues.append(f"{len(anomalies)} live anomaly(ies) not reported by latest canary run")
@@ -2408,14 +2633,14 @@ def probe_canary(
         issues.append(f"live canary probe failed: {'; '.join(live_probe_errors[:3])}")
 
     covered = sched["covered"]
-    if sched["expected"] == 0 and sched["fresh"] and log_entries:
+    if sched["expected"] == 0 and sched["fresh"] and effective_entries:
         covered = 1
-    missed_slots = len(sched["missed"]) + (1 if log_entries and not sched["fresh"] else 0)
-    miss_count = missed_slots + len(anomalies) + (1 if log_entries and not latest_ok else 0)
+    missed_slots = len(sched["missed"]) + (1 if effective_entries and not sched["fresh"] else 0)
+    miss_count = missed_slots + len(anomalies) + (1 if effective_entries and not latest_ok else 0)
     if live_probe_errors:
         recall_pct = None
     elif covered + miss_count == 0:
-        recall_pct = 100.0 if log_entries else 0.0
+        recall_pct = 100.0 if effective_entries else 0.0
     else:
         recall_pct = round(100.0 * covered / (covered + miss_count), 1)
 
@@ -2451,6 +2676,11 @@ def probe_canary(
             "latest_log_ts": last["ts_str"] if last else None,
             "consecutive_errors": consecutive_errors,
             "live_probe_errors": live_probe_errors,
+            "due_stalled": due_stalled,
+            "deferred_stalled": deferred_stalled,
+            "last_log_age_minutes": last_log_age_minutes,
+            "live_compare_fresh": live_compare_fresh,
+            "deferred_spend_usd": deferred_spend_usd,
         },
     )
 

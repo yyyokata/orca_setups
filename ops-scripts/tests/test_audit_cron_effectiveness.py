@@ -2551,5 +2551,271 @@ class AuditHardeningTests(unittest.TestCase):
         self.assertEqual(non_local["status"], "PASS")
 
 
+class CanaryWindowAnchorTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = self.td.name
+        self.runtime = make_min_runtime(self.tmp)
+        self.log_path = os.path.join(self.tmp, "cron-canary.log")
+        self.stall_script = os.path.join(self.tmp, "detect_stalled_loops.py")
+        Path(self.stall_script).write_text("print('{}')\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    @staticmethod
+    def _ts(text: str) -> float:
+        return dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST).timestamp()
+
+    @staticmethod
+    def _line(
+        ts_text: str,
+        *,
+        mode: str = "live",
+        ok: bool = True,
+        stalled: int = 0,
+        alert_sent: bool = False,
+        deduped: bool | None = None,
+        triggers: int = 0,
+        canary_alert_sent: bool = False,
+        spend: float = 0.20,
+    ) -> str:
+        dedup = "" if deduped is None else f" stalled_alert_deduped={deduped}"
+        return (
+            f"[{ts_text}] [cron_canary_gate] mode={mode} ok={ok} calls=100 hit=95.0% "
+            f"provider=${spend:.2f} buckets=(G1=1) triggers={triggers} "
+            f"canary_alert_sent={canary_alert_sent} stalled={stalled} "
+            f"stalled_alert_sent={alert_sent}{dedup}"
+        )
+
+    def _probe(
+        self,
+        lines: list[str],
+        now_text: str,
+        *,
+        findings: list | None = None,
+        spend_live: float | None = None,
+        settings_extra: dict | None = None,
+    ) -> dict:
+        Path(self.log_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        settings = dict(self.runtime["settings"])
+        settings.update(
+            {
+                "canary_stall_script": self.stall_script if findings is not None else "",
+                "canary_magpie": "magpie-cli" if spend_live is not None else "",
+                "canary_primary_pool_match": "primary",
+            }
+        )
+        if settings_extra:
+            settings.update(settings_extra)
+
+        def runner(cmd, timeout=60, env=None):
+            if "magpie-cli" in cmd:
+                return 0, f"accounts\nprimary ${spend_live:.2f}\nmodels\n", ""
+            return 0, json.dumps({"ok": True, "findings": findings or []}), ""
+
+        now_ts = self._ts(now_text)
+        spec = {"name": "cron_canary_gate", "probe": "canary", "log_file": self.log_path}
+        return audit.probe_canary(self.runtime, spec, settings, now_ts, now_ts - 3600, runner, {})
+
+    def test_stalled_finding_due_at_last_run_rule_boundaries(self):
+        last = "2026-12-27 10:00:01"
+        fresh_now, stale_now = "2026-12-27 10:35:01", "2026-12-27 11:35:01"
+        mon_last, mon_now = "2026-12-28 10:00:01", "2026-12-28 11:35:01"
+        expired = "结构化等待标签 `[wait:x until={0}]` 的 until 已到期（{0}），需重新确认/推进。"
+        external = "外部审批等待标签已有效打标，但工作日累计等待 {0}h / 距上次跟进 {1}h 超过 3.0h SLA，建议催审或切串栈。"
+        ready = "下游等待上游 MR 合入后动作，但关联本方上游 MR 已 Ready 且无冲突超过 4.0h（org-a/x!1）；Item 已滞留 {0}h，疑似假阻塞，需拆解推进。"
+        rows = [
+            ("fresh_window_just_crossed_deferred", last, fresh_now, {
+                "rule": "stagnant_untagged_waiting", "stagnant_hours": 2.2,
+                "reason": "已滞留 2.2h（阈值 2.0h）",
+            }, False),
+            ("stale_window_real_miss_due_warn", last, stale_now, {
+                "rule": "stagnant_untagged_waiting", "stagnant_hours": 16.6,
+                "reason": "已滞留 16.6h（阈值 2.0h）",
+            }, True),
+            ("repeated_poll_low_age_due_warn", last, fresh_now, {
+                "rule": "repeated_poll_loop", "stagnant_hours": 0.3,
+                "reason": "Linked 4 timers.",
+            }, True),
+            ("repeated_poll_stale_window_deferred_pass", last, stale_now, {
+                "rule": "repeated_poll_loop", "stagnant_hours": 0.3,
+                "reason": "Linked 4 timers.",
+            }, False),
+            ("wait_tag_expired_before_last_due_warn", last, fresh_now, {
+                "rule": "wait_tag_expired", "stagnant_hours": 0.3,
+                "reason": expired.format("2026-12-27T09:50:00+08:00"),
+            }, True),
+            ("wait_tag_expired_after_last_deferred_pass", last, fresh_now, {
+                "rule": "wait_tag_expired", "stagnant_hours": 0.3,
+                "reason": expired.format("2026-12-27T10:20:00+08:00"),
+            }, False),
+            ("external_approval_both_anchors_due_warn", mon_last, mon_now, {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 5.0,
+                "workday_hours": 5.0, "workday_since_update": 5.0,
+                "reason": external.format("5.0", "5.0"),
+            }, True),
+            ("external_approval_single_anchor_not_over_pass", mon_last, mon_now, {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 5.0,
+                "workday_hours": 4.0, "workday_since_update": 5.0,
+                "reason": external.format("4.0", "5.0"),
+            }, False),
+            ("external_approval_weekend_last_pass", "2026-12-27 10:00:01", fresh_now, {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 5.0,
+                "workday_hours": 5.0, "workday_since_update": 5.0,
+                "reason": external.format("5.0", "5.0"),
+            }, False),
+            ("ready_upstream_stale_due_warn", mon_last, mon_now, {
+                "rule": "stale_waiting_on_ready_upstream", "stagnant_hours": 6.0,
+                "reason": ready.format("6.0"),
+            }, True),
+            ("ready_upstream_below_threshold_pass", mon_last, mon_now, {
+                "rule": "stale_waiting_on_ready_upstream", "stagnant_hours": 4.5,
+                "reason": ready.format("4.5"),
+            }, False),
+        ]
+        for label, last_text, now_text, finding, expected in rows:
+            with self.subTest(label=label):
+                self.assertEqual(
+                    audit._stalled_finding_due_at_last_run(
+                        finding, self._ts(last_text), self._ts(now_text), 3600.0
+                    ),
+                    expected,
+                )
+
+    def test_canary_public_contracts_are_anchored_and_filtered(self):
+        def row(label, lines, now, status, details, **extra):
+            base = {
+                "label": label, "lines": lines, "now": now,
+                "status": status, "details": details,
+            }
+            base.update(extra)
+            return base
+
+        night_lines = [self._line("2026-12-27 22:00:01", stalled=0, spend=9.6)]
+        night_finding = [{
+            "rule": "stagnant_untagged_waiting", "stagnant_hours": 2.0,
+            "reason": "已滞留 2.0h（阈值 2.0h）",
+        }]
+        rows = [
+            row("night_quiet_window_deferred", night_lines, "2026-12-28 01:35:01", "PASS", {
+                "anomalies": 0, "due_stalled": 0, "deferred_stalled": 1,
+                "last_log_age_minutes": 215.0, "live_compare_fresh": False,
+            }, findings=night_finding),
+            row("live_stalled_low_age_polling_due_warn",
+                [self._line("2026-12-27 10:00:01", stalled=0)],
+                "2026-12-27 10:35:01", "WARN", {
+                    "anomalies": 1, "due_stalled": 1, "deferred_stalled": 0,
+                    "last_log_age_minutes": 35.0, "live_compare_fresh": True,
+                }, findings=[{
+                    "rule": "repeated_poll_loop", "stagnant_hours": 0.3,
+                    "reason": "Linked 4 timers.",
+                }], issue="unreported_anomaly", reason="live_stalled_unreported"),
+            row("log_internal_stalled_unhandled_legacy",
+                [self._line("2026-12-27 22:00:01", stalled=1, alert_sent=False)],
+                "2026-12-28 01:35:01", "WARN", {
+                    "anomalies": 1, "due_stalled": 0, "deferred_stalled": 0,
+                }, issue="unreported_anomaly", reason="log_stalled_unhandled"),
+            row("legit_dedupe_handled",
+                [self._line("2026-12-27 10:05:00", stalled=1, alert_sent=False, deduped=True)],
+                "2026-12-27 10:35:01", "PASS", {
+                    "anomalies": 0, "due_stalled": 0, "deferred_stalled": 0,
+                    "last_log_age_minutes": 30.0, "live_compare_fresh": True,
+                }, findings=night_finding),
+            row("spend_cross_window_drift_deferred", night_lines, "2026-12-28 01:35:01",
+                "PASS", {
+                    "anomalies": 0, "deferred_spend_usd": 16.5,
+                    "last_log_age_minutes": 215.0, "live_compare_fresh": False,
+                }, spend_live=16.5),
+            row("spend_fresh_window_unreported_due",
+                [self._line("2026-12-27 22:00:01", triggers=0, canary_alert_sent=False, spend=9.6)],
+                "2026-12-27 22:35:01", "WARN", {
+                    "anomalies": 1, "deferred_spend_usd": None,
+                    "last_log_age_minutes": 35.0, "live_compare_fresh": True,
+                }, issue="unreported_anomaly", reason="live_spend_unreported",
+                sample_type="unreported_spend", spend_live=16.5),
+            row("spend_log_internal_unreported",
+                [self._line("2026-12-27 22:00:01", triggers=0, canary_alert_sent=False, spend=18.0)],
+                "2026-12-28 01:35:01", "WARN", {
+                    "anomalies": 1, "deferred_spend_usd": None,
+                }, issue="unreported_anomaly", reason="log_spend_unreported",
+                sample_type="unreported_spend"),
+            row("spend_reported_suppressed",
+                [self._line("2026-12-27 22:00:01", triggers=1, canary_alert_sent=True, spend=18.0)],
+                "2026-12-28 01:35:01", "PASS", {
+                    "anomalies": 0, "deferred_spend_usd": None,
+                }, spend_live=16.5),
+            row("dry_run_does_not_pollute_last_or_recent", [
+                self._line("2026-12-27 10:00:01", stalled=0),
+                self._line("2026-12-27 11:00:00", mode="dry-run", ok=False, stalled=1,
+                           spend=18.0, triggers=1, canary_alert_sent=True),
+            ], "2026-12-27 11:35:01", "PASS", {
+                "anomalies": 0, "latest_log_ts": "2026-12-27 10:00:01",
+                "last_log_age_minutes": 95.0, "live_compare_fresh": False,
+            }, run_ok_rate=1.0, last_log_ts=self._ts("2026-12-27 10:00:01")),
+            row("dry_run_does_not_cover_schedule_slot", [
+                self._line("2026-12-27 10:00:01", stalled=0),
+                self._line("2026-12-27 14:00:00", mode="dry-run", stalled=0),
+            ], "2026-12-27 14:35:01", "WARN", {
+                "anomalies": 0, "latest_log_ts": "2026-12-27 10:00:01",
+            }, issue="missed_run"),
+            row("dry_run_only_log_is_missing",
+                [self._line("2026-12-27 10:00:00", mode="dry-run", stalled=0)],
+                "2026-12-27 10:35:01", "WARN", {
+                    "anomalies": 0, "latest_log_ts": None,
+                    "last_log_age_minutes": None, "live_compare_fresh": False,
+                }, issue="log_missing", last_log_ts=None),
+            row("stale_log_missed_run_never_silently_passed",
+                [self._line("2026-12-27 22:00:01", stalled=0)],
+                "2026-12-28 14:35:01", "WARN", {
+                    "anomalies": 0, "last_log_age_minutes": 995.0,
+                    "live_compare_fresh": False,
+                }, details_min={"missed_slots": 1}, issue="missed_run"),
+        ]
+        for item in rows:
+            with self.subTest(label=item["label"]):
+                res = self._probe(
+                    item["lines"], item["now"],
+                    findings=item.get("findings"), spend_live=item.get("spend_live"),
+                )
+                self.assertEqual(res["status"], item["status"])
+                if item.get("issue"):
+                    self.assertIn(item["issue"], res["issue_codes"])
+                else:
+                    self.assertEqual(res["issue_codes"], [])
+                for key, value in item["details"].items():
+                    self.assertEqual(res["details"][key], value, key)
+                for key, minimum in item.get("details_min", {}).items():
+                    self.assertGreaterEqual(res["details"][key], minimum, key)
+                if item.get("reason"):
+                    sample_type = item.get("sample_type", "unreported_stalled")
+                    reasons = [
+                        s.get("reason") for s in res["samples"]
+                        if s.get("type") == sample_type
+                    ]
+                    self.assertIn(item["reason"], reasons)
+                if "run_ok_rate" in item:
+                    self.assertEqual(res["run_ok_rate"], item["run_ok_rate"])
+                if "last_log_ts" in item:
+                    self.assertEqual(res["last_log_ts"], item["last_log_ts"])
+
+    def test_canary_live_compare_max_age_setting_default_and_override(self):
+        profile = {
+            "home": self.tmp,
+            "effectiveness_audit": {
+                "state_file": os.path.join(self.tmp, "state.json"),
+                "log_file": os.path.join(self.tmp, "effectiveness.log"),
+                "lock_file": os.path.join(self.tmp, "lock"),
+            },
+        }
+        rt = audit.resolve_runtime(profile, None)
+        self.assertEqual(rt["settings"]["canary_live_compare_max_age_minutes"], 60.0)
+        profile["effectiveness_audit"]["canary_live_compare_max_age_minutes"] = 15
+        rt = audit.resolve_runtime(profile, None)
+        self.assertEqual(rt["settings"]["canary_live_compare_max_age_minutes"], 15.0)
+        profile["effectiveness_audit"]["canary_live_compare_max_age_minutes"] = -5
+        rt = audit.resolve_runtime(profile, None)
+        self.assertEqual(rt["settings"]["canary_live_compare_max_age_minutes"], 0.0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

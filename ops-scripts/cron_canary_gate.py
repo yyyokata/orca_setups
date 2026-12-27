@@ -693,7 +693,8 @@ def format_log_entry(summary: dict[str, Any]) -> str:
         f"calls={m.get('windowCalls', 'N/A')} hit={m.get('overallHitPct', 'N/A')}% "
         f"{LOG_METRIC_LABEL}={primary_s} buckets=({bucket_s}) "
         f"triggers={len(summary.get('canaryTriggers') or [])} canary_alert_sent={summary['canaryAlertSent']} "
-        f"stalled={summary['stalledFindings']} stalled_alert_sent={summary['stalledAlertSent']}"
+        f"stalled={summary['stalledFindings']} stalled_alert_sent={summary['stalledAlertSent']} "
+        f"stalled_alert_deduped={summary['stalledAlertDeduped']}"
     ]
     for t in summary.get("canaryTriggers") or []:
         lines.append(f"  TRIGGER [{t['category']}]: {t['detail']}")
