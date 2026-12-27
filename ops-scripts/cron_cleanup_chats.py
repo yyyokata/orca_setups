@@ -8,8 +8,8 @@ Features:
   - Runs detect_stalled_loops.py; alerts planner (--chat new --type handoff) when findingCount >= 1
     and automatically protects all chats referenced in findings
   - Enforces 5 hard protection redlines with strict fail-safe on CLI/JSON parse errors
-  - Enforces 3 cleanup rules (periodic run groups, bot completed collab >=15m, idle >24h)
-  - Batch closes <=100 chat IDs per call in --live mode only
+  - Enforces cleanup rules (periodic/one-shot runs, bot notify/cron >=30m, collab/sync >=15m, idle >24h)
+  - Batch closes <=100 chat IDs per call in --live mode only and aggregates refused reasons
   - Writes structured logs to memory/archive/cron-cleanup.log (0 Token when no alert)
 """
 
@@ -74,7 +74,9 @@ SAFE_PATH_DIRS = [
 ]
 
 ACTIVE_WINDOW_MS = 5 * 60 * 1000         # Redline 3: active within 5 minutes
-BOT_COLLAB_IDLE_MS = 15 * 60 * 1000      # Rule 2: idle >= 15 minutes
+BOT_COLLAB_IDLE_MS = 15 * 60 * 1000      # Rule 2a: internal collab / sync / tmp idle >= 15 minutes
+ONE_SHOT_RUN_IDLE_MS = 30 * 60 * 1000    # Rule 1b: inactive/disabled/one-shot/shell run idle >= 30 minutes
+FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron self-heal idle >= 30 minutes
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
 CLOSE_BATCH_SIZE = 100
 
@@ -83,9 +85,26 @@ CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
 
 RUN_SUFFIX_RE = re.compile(r"^(?P<base>.+?)\s+run\s+(?P<num>\d+)\s*$", re.IGNORECASE)
 HOURLY_BROADCAST_RE = re.compile(r"^\d{2}:00\s+全队事务播报")
+ONE_SHOT_OR_SHELL_RUN_RE = re.compile(
+    r"(?:SLA|\bDEV\b|复检|复查|回查|回读|检查点|触发壳|单次|一次性|播报|\b(?:Item|MR|PR|Issue)\s*[:#!]?\s*\d+\b)",
+    re.IGNORECASE,
+)
 TIER_TAG_RE = re.compile(r"\[(?:tier|review):[^\]]+\]", re.IGNORECASE)
 _BOT_PREFIX_NAMES = [str(x) for x in (_CFG.get("bot_prefix_names") or ["utility", "planner", "lead", "worker", "your owner's agent"])]
 BOT_PREFIX_RE = re.compile(r"^(?:" + "|".join(re.escape(x) for x in _BOT_PREFIX_NAMES) + r")\s*:\s*", re.IGNORECASE)
+_UTILITY_BOT_NAME = str(_BOTS_MAP.get("utility") or "utility")
+_NOTIFY_PREFIX_NAMES = [
+    str(x)
+    for x in (
+        _CFG.get("notify_prefix_names")
+        or [_UTILITY_BOT_NAME, "cron-health-patrol", "cron-canary-gate", "cron-cleanup-gate", "ci-watcher"]
+    )
+    if x
+]
+FAST_NOTIFY_PREFIX_RE = re.compile(
+    r"^(?:(?:" + "|".join(re.escape(x) for x in _NOTIFY_PREFIX_NAMES) + r")|cron-[a-z0-9_-]+)\s*:\s*",
+    re.IGNORECASE,
+)
 ITEM_REF_RE = re.compile(r"\bitem\s*[:#]?\s*(\d+)\b", re.IGNORECASE)
 MR_BANG_RE = re.compile(r"(?:^|[^\w])!(\d{2,6})\b")
 MR_WORD_RE = re.compile(r"\bMR\s*#?\s*(\d{2,6})\b", re.IGNORECASE)
@@ -248,17 +267,63 @@ def extract_worktree_sessions(
     return working_ids, person_ids, automation_ids
 
 
+def normalize_auto_base(name: str) -> str:
+    s = TIER_TAG_RE.sub("", name or "").strip()
+    return re.sub(r"\s+", " ", s)
+
+
 def extract_targeted_automation_chats(auto_result: dict[str, Any]) -> set[str]:
     targeted: set[str] = set()
     for a in auto_result.get("automations") or []:
         if not isinstance(a, dict) or not a.get("enabled"):
             continue
-        runs_in = str((a.get("bot") or {}).get("runsIn") or "")
+        bot_obj = a.get("bot") or {}
+        if not isinstance(bot_obj, dict):
+            continue
+        runs_in = str(bot_obj.get("runsIn") or "")
         if runs_in.startswith("chat:"):
             cid = runs_in.split(":", 1)[1].strip()
             if cid:
                 targeted.add(cid)
+        elif runs_in == "chat":
+            chat_obj = bot_obj.get("chat") or {}
+            if isinstance(chat_obj, dict):
+                cid = str(chat_obj.get("sessionId") or chat_obj.get("id") or "").strip()
+                if cid:
+                    targeted.add(cid)
     return targeted
+
+
+def extract_enabled_recurring_automation_bases(auto_result: dict[str, Any]) -> set[str]:
+    """Return normalized names of enabled, non-once (recurring) automations."""
+    bases: set[str] = set()
+    for a in auto_result.get("automations") or []:
+        if not isinstance(a, dict) or not a.get("enabled"):
+            continue
+        if a.get("once"):
+            continue
+        base = normalize_auto_base(str(a.get("name") or ""))
+        if base:
+            bases.add(base)
+    return bases
+
+
+def is_active_recurring_run_base(
+    base: str,
+    enabled_recurring_auto_bases: set[str] | None,
+) -> bool:
+    """Return True only when a `run N` base is a real active recurring automation (not one-shot/shell/disabled)."""
+    if ONE_SHOT_OR_SHELL_RUN_RE.search(base or ""):
+        return False
+    if enabled_recurring_auto_bases is None:
+        return True
+    if base in enabled_recurring_auto_bases:
+        return True
+    if base.endswith("…"):
+        prefix = base[:-1].strip()
+        if len(prefix) >= 8 and any(b.startswith(prefix) for b in enabled_recurring_auto_bases):
+            return True
+    return False
 
 
 def normalize_text(text: str) -> str:
@@ -303,10 +368,28 @@ def periodic_group_key(title: str) -> tuple[str | None, int]:
         return "__hourly_broadcast__", 0
     m = RUN_SUFFIX_RE.match(t)
     if m:
-        base = TIER_TAG_RE.sub("", m.group("base")).strip()
-        base = re.sub(r"\s+", " ", base)
+        base = normalize_auto_base(m.group("base"))
         return f"run:{base}", int(m.group("num"))
     return None, 0
+
+
+def is_fast_notify_chat(title: str) -> bool:
+    return bool(FAST_NOTIFY_PREFIX_RE.match((title or "").strip()))
+
+
+def is_excluded_from_text_item_protection(title: str) -> bool:
+    """Periodic/one-shot runs, one-way bot/cron notifications, sync & tmp chats never get text-based item protection."""
+    t = (title or "").strip()
+    grp, _ = periodic_group_key(t)
+    if grp is not None:
+        return True
+    if FAST_NOTIFY_PREFIX_RE.match(t):
+        return True
+    if t.lower().startswith("tmp-"):
+        return True
+    if any(kw in t for kw in BOT_SYNC_KEYWORDS):
+        return True
+    return False
 
 
 def is_owner_participated_chat(
@@ -326,7 +409,7 @@ def is_owner_participated_chat(
     grp, _ = periodic_group_key(title)
     if grp is not None:
         return False
-    if BOT_PREFIX_RE.match(title):
+    if BOT_PREFIX_RE.match(title) or FAST_NOTIFY_PREFIX_RE.match(title):
         return False
     if title.lower().startswith("tmp-"):
         return False
@@ -373,12 +456,14 @@ def build_open_item_index(
         for lk in it.get("links") or []:
             if isinstance(lk, dict) and lk.get("kind") == "url":
                 mrs |= extract_mr_numbers(str(lk.get("ref") or ""))
-        item_chat_act = int((chats_by_id.get(cid) or {}).get("lastActivityAt") or 0)
+        direct_chat = chats_by_id.get(cid)
+        item_chat_act = int((direct_chat or {}).get("lastActivityAt") or 0)
         open_items_meta.append(
             {
                 "number": num,
                 "chatId": cid,
                 "isHome": is_home_item,
+                "directChatOpen": bool(direct_chat is not None),
                 "chatLastActivityAt": item_chat_act,
                 "title": title,
                 "normTitle": norm_title,
@@ -399,45 +484,57 @@ def match_open_item_reason(
     bot: str,
     chat: dict[str, Any],
     item_index: dict[str, Any],
+    *,
+    age_ms: int | None = None,
 ) -> str | None:
     cid = str(chat.get("id") or "")
     if cid in item_index["directChatIds"]:
         return "open_item_direct_chat"
 
     title = str(chat.get("title") or "")
+    # Never let periodic/one-shot run chats, one-way notifications, cron self-heal, sync or tmp chats
+    # inherit permanent protection merely by mentioning an Item or MR number in prose.
+    if is_excluded_from_text_item_protection(title):
+        return None
+
     last_asked = str(chat.get("lastAsked") or "")
     chat_act = int(chat.get("lastActivityAt") or 0)
     norm_chat_title = normalize_text(title)
+    is_stale = age_ms is not None and age_ms > GENERAL_IDLE_MS
 
-    # Check explicit Item N references in title or lastAsked
-    ref_nums = extract_item_numbers(title) | extract_item_numbers(last_asked)
-    # On planner/utility/lead, an explicit reference to an open item of this bot (or global open item for planner/utility)
-    # protects active sub-chats (e.g. "Item 151 ... run 1", "Item 9 ...", "item:39", "Item 153").
-    # Note: a worker with zero open items does not own another bot's referenced item.
-    relevant_open_nums = (
-        item_index["allOpenNumbers"] if bot in OWNER_BOTS else item_index["botOpenNumbers"]
-    )
-    matched_nums = ref_nums & relevant_open_nums
-    if matched_nums:
-        return f"open_item_ref:{sorted(matched_nums)[0]}"
-
-    # Same-bot open item title overlap or active rollover match
+    # Only match open items owned by THIS bot (never cross-protect another bot's unrelated sub-chat).
     chat_mrs = extract_mr_numbers(title)
+    ref_nums = extract_item_numbers(title) | extract_item_numbers(last_asked)
+
     for meta in item_index["items"]:
+        it_num = meta["number"]
         it_norm = meta["normTitle"]
-        # Direct title substring match (e.g. rolled-over chat keeping the same title with [tier:...] suffix)
+        missing_or_home = meta["isHome"] or (not meta["directChatOpen"])
+        is_newer_rollover = (not is_stale) and (chat_act >= meta["chatLastActivityAt"])
+
+        # Direct title overlap for an active dedicated project main chat / rolled-over item chat
         if len(it_norm) >= 10 and len(norm_chat_title) >= 10:
-            if it_norm in norm_chat_title or norm_chat_title in it_norm:
-                return f"open_item_title:#{meta['number']}"
-        # Active rollover or Home-owned item sub-chat matching prefix / MR number
-        is_newer_or_home = meta["isHome"] or (chat_act >= meta["chatLastActivityAt"])
-        if is_newer_or_home:
+            if (missing_or_home or is_newer_rollover) and (
+                it_norm in norm_chat_title or norm_chat_title in it_norm
+            ):
+                return f"open_item_title:#{it_num}"
+
+        # Text-based ref / MR / rollover heuristics apply only while chat is active (<= 24h idle)
+        if is_stale:
+            continue
+
+        # Explicit Item #N reference protects only when the item has no separate open direct chat (Home or rolled-over)
+        if isinstance(it_num, int) and it_num in ref_nums and missing_or_home:
+            return f"open_item_ref:{it_num}"
+
+        # Active rollover or Home-owned item dedicated project sub-chat matching MR or title prefix
+        if missing_or_home or is_newer_rollover:
             if chat_mrs and (chat_mrs & meta["mrs"]):
-                return f"open_item_mr:#{meta['number']}"
-            # Match leading 6+ char prefix of normalized title
+                return f"open_item_mr:#{it_num}"
             prefix_len = min(10, len(it_norm))
             if prefix_len >= 6 and it_norm[:prefix_len] in norm_chat_title:
-                return f"open_item_rollover:#{meta['number']}"
+                if missing_or_home or not BOT_PREFIX_RE.match(title):
+                    return f"open_item_rollover:#{it_num}"
     return None
 
 
@@ -453,6 +550,7 @@ def classify_bot_chats(
     targeted_auto_chat_ids: set[str],
     stalled_chat_ids: set[str],
     all_open_item_numbers: set[int],
+    enabled_recurring_auto_bases: set[str] | None = None,
     self_session_id: str = "",
 ) -> dict[str, Any]:
     """Classify all non-closed chats of a bot into protected / kept / close candidates."""
@@ -469,11 +567,22 @@ def classify_bot_chats(
             act = int(c.get("lastActivityAt") or 0) if isinstance(c.get("lastActivityAt"), (int, float)) else 0
             periodic_groups.setdefault(grp, []).append((act, run_num, cid))
 
-    latest_periodic_ids: set[str] = set()
+    active_latest_periodic_ids: set[str] = set()
+    inactive_or_oneshot_run_ids: set[str] = set()
     old_periodic_ids: set[str] = set()
     for grp, entries in periodic_groups.items():
         entries.sort(reverse=True)
-        latest_periodic_ids.add(entries[0][2])
+        latest_cid = entries[0][2]
+        if grp == "__hourly_broadcast__":
+            active_latest_periodic_ids.add(latest_cid)
+        elif grp.startswith("run:"):
+            base = grp.split(":", 1)[1]
+            if is_active_recurring_run_base(base, enabled_recurring_auto_bases):
+                active_latest_periodic_ids.add(latest_cid)
+            else:
+                inactive_or_oneshot_run_ids.add(latest_cid)
+        else:
+            active_latest_periodic_ids.add(latest_cid)
         for _, _, old_cid in entries[1:]:
             old_periodic_ids.add(old_cid)
 
@@ -510,7 +619,7 @@ def classify_bot_chats(
         # Redline 4: Stalled alert or open Item
         if cid in stalled_chat_ids:
             reasons.append("stalled_alert")
-        item_reason = match_open_item_reason(bot, c, item_index)
+        item_reason = match_open_item_reason(bot, c, item_index, age_ms=age_ms)
         if item_reason:
             reasons.append(item_reason)
         # Redline 5: Owner participated
@@ -528,16 +637,23 @@ def classify_bot_chats(
             )
             continue
 
-        # Not protected -> evaluate the 3 cleanup rules
+        # Not protected -> evaluate cleanup rules
+        is_fast_notify = is_fast_notify_chat(title)
+        is_sync_or_tmp = title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS)
         close_rule: str | None = None
         if cid in old_periodic_ids:
             close_rule = "rule1_old_periodic_run"
-        elif cid not in latest_periodic_ids and age_ms >= BOT_COLLAB_IDLE_MS:
-            if bot in INTERNAL_COLLAB_BOTS:
+        elif cid in inactive_or_oneshot_run_ids:
+            if age_ms >= ONE_SHOT_RUN_IDLE_MS:
+                close_rule = "rule1_inactive_or_oneshot_run_30m"
+        elif cid not in active_latest_periodic_ids:
+            if is_sync_or_tmp and age_ms >= BOT_COLLAB_IDLE_MS:
+                close_rule = "rule2_bot_sync_or_tmp_15m"
+            elif is_fast_notify:
+                if age_ms >= FAST_NOTIFY_IDLE_MS:
+                    close_rule = "rule2_bot_notify_or_cron_30m"
+            elif bot in INTERNAL_COLLAB_BOTS and age_ms >= BOT_COLLAB_IDLE_MS:
                 close_rule = "rule2_bot_internal_collab_15m"
-            else:
-                if title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS):
-                    close_rule = "rule2_bot_sync_or_tmp_15m"
 
         if close_rule is None and age_ms > GENERAL_IDLE_MS:
             close_rule = "rule3_idle_over_24h"
@@ -552,12 +668,20 @@ def classify_bot_chats(
                 }
             )
         else:
+            if cid in active_latest_periodic_ids:
+                kept_reason = "latest_periodic_run"
+            elif cid in inactive_or_oneshot_run_ids:
+                kept_reason = "oneshot_run_under_30m"
+            elif is_fast_notify:
+                kept_reason = "notify_under_30m"
+            else:
+                kept_reason = "under_24h"
             kept.append(
                 {
                     "id": cid,
                     "title": title,
                     "ageHours": round(age_ms / 3600000.0, 2),
-                    "reason": "latest_periodic_run" if cid in latest_periodic_ids else "under_24h",
+                    "reason": kept_reason,
                 }
             )
 
@@ -686,6 +810,8 @@ def close_chats_batched(
             ok = False
         closed_count = 0
         refused_count = 0
+        refused_by_reason: dict[str, int] = {}
+        refused_chats: list[dict[str, str]] = []
         if ok:
             res_chats = (parsed.get("result") or {}).get("chats") or []
             if isinstance(res_chats, list):
@@ -697,12 +823,23 @@ def close_chats_batched(
                         closed_count += 1
                     elif st == "refused":
                         refused_count += 1
+                        reason = str(entry.get("reason") or "unknown").strip() or "unknown"
+                        refused_by_reason[reason] = refused_by_reason.get(reason, 0) + 1
+                        refused_chats.append(
+                            {
+                                "id": str(entry.get("chatId") or ""),
+                                "reason": reason,
+                                "title": str(entry.get("title") or ""),
+                            }
+                        )
         results.append(
             {
                 "bot": bot,
                 "requested": len(batch),
                 "closed": closed_count,
                 "refused": refused_count,
+                "refusedByReason": refused_by_reason,
+                "refusedChats": refused_chats,
                 "ids": batch,
                 "ok": ok,
                 "error": "" if ok else (err or out).strip()[:300],
@@ -841,12 +978,14 @@ def execute_cleanup(
         summary["errors"].append(f"worktree_ps: {exc}")
         return summary
 
-    # 2b. Fetch enabled automations targeting specific chats (extra safety net)
+    # 2b. Fetch enabled automations targeting specific chats & recurring automation bases (extra safety net)
     targeted_auto_chat_ids: set[str] = set()
+    enabled_recurring_auto_bases: set[str] = set()
     rc, out, err = cmd_runner([orca_bin, "automations", "list", "--json"], timeout=30, env=run_env)
     try:
         auto_res = parse_orca_json_output(rc, out, err, "orca automations list")
         targeted_auto_chat_ids = extract_targeted_automation_chats(auto_res)
+        enabled_recurring_auto_bases = extract_enabled_recurring_automation_bases(auto_res)
     except Exception as exc:
         # Fail-safe: abort cleanup if automations list fails so we never close a chat with an active automation
         summary["ok"] = False
@@ -906,6 +1045,7 @@ def execute_cleanup(
             targeted_auto_chat_ids=targeted_auto_chat_ids,
             stalled_chat_ids=stalled_chat_ids,
             all_open_item_numbers=all_open_item_numbers,
+            enabled_recurring_auto_bases=enabled_recurring_auto_bases,
             self_session_id=self_sid,
         )
         candidate_ids = [c["id"] for c in plan["candidates"]]
@@ -953,6 +1093,22 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
             parts.append(
                 f"      CLOSE [{c['rule']}] {c['id'][:8]} ({c['ageHours']}h) {c['title']}"
             )
+        if refused_n > 0:
+            reason_ids: dict[str, list[str]] = {}
+            reason_counts: dict[str, int] = {}
+            for r in crs:
+                for reason, cnt in (r.get("refusedByReason") or {}).items():
+                    reason_counts[reason] = reason_counts.get(reason, 0) + int(cnt)
+                for rc_entry in r.get("refusedChats") or []:
+                    reason = str(rc_entry.get("reason") or "unknown")
+                    cid_short = str(rc_entry.get("id") or "")[:8]
+                    if cid_short:
+                        reason_ids.setdefault(reason, []).append(cid_short)
+            for reason, cnt in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                ids_list = reason_ids.get(reason) or []
+                shown = ", ".join(ids_list[:8]) + (f", +{len(ids_list) - 8}" if len(ids_list) > 8 else "")
+                id_note = f" (ids: {shown})" if shown else ""
+                parts.append(f"      REFUSED_SUMMARY: [x{cnt}] {reason}{id_note}")
         if verbose:
             for p in prot:
                 parts.append(

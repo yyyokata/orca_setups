@@ -1,0 +1,3146 @@
+#!/usr/bin/env python3
+"""Zero-token hourly effectiveness audit + stable-graduation observer.
+
+Turns cron quality evaluation from "run success (ok=True)" into real
+effectiveness: recall / miss rate / escaped samples / mis-kill checks.
+
+Managed scripts and their probes:
+  - cron_cleanup_chats       : live stale sub-chat false negatives + recall + mis-kill check
+  - ci_watch                 : stale watches, log errors, escaped CI polling automations
+  - cron_canary_gate         : schedule freshness, ok/errors, live stalled/spend unreported anomalies
+  - cron_health_patrol       : 24h ok rate, wake vs silent-skip, errors, missed schedule slots
+  - cron_patrol_gate         : per-kind 24h ok rate, dispatch vs skip, errors, missed slots
+  - claude_hooks             : recent transcript tool_result > threshold escape rate + Top 5 samples
+  - cron_daily_stage1        : latest daily facts, receipt completeness, collection failures
+  - cron_sync_setups         : drift check (untracked/missing) + rollback/push failure scan
+
+State machine (per script, state file default ~/.orca/state/cron-effectiveness-state.json):
+  - observing: hourly full probe; consecutive_pass_hours and observed_live_runs grow on PASS.
+  - graduated: hourly probe skipped (only sha256 verified, zero overhead); daily review keeps
+    sampling it. Any source sha256 change re-enters observing with counters reset.
+  - Graduation defaults: hourly scripts >=24 consecutive PASS hours AND >=2 observed live
+    runs; daily scripts >=3 observed live runs. Manual --observe / --graduate overrides.
+
+Alerting (live only):
+  - All observing scripts PASS and no new graduation -> write ledger log only, silent exit.
+  - Any observing WARN/FAIL or new graduation -> handoff to the utility bot with a 2h
+    per-alert-signature cooldown. Dry-run is side-effect free.
+
+Default mode is --dry-run (read-only); --live enables state/log writes and handoffs.
+All machine-specific paths and bot names come from ~/.orca/local-profile.json
+(override ORCA_LOCAL_PROFILE); the public copy stays byte-identical and generic.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+CST = dt.timezone(dt.timedelta(hours=8))
+SOURCE_TAG = "cron-effectiveness-audit"
+ORCA_FROM_HANDLE = "cron-effectiveness-audit"
+STATE_VERSION = 1
+DEFAULT_ALERT_COOLDOWN_HOURS = 2.0
+DEFAULT_CLEANUP_IDLE_HOURS = 6.0
+DEFAULT_HOOK_WINDOW_HOURS = 1.0
+DEFAULT_HOOK_THRESHOLD_BYTES = 20480
+DEFAULT_HOOK_WARN_PCT = 5.0
+DEFAULT_HOOK_FAIL_PCT = 20.0
+DEFAULT_CI_STALE_HOURS = 2.0
+DEFAULT_CI_LOG_STALE_MINUTES = 30.0
+DEFAULT_CANARY_WINDOWS = [10, 14, 18, 22]
+DEFAULT_CANARY_GRACE_MINUTES = 30.0
+DEFAULT_CANARY_MAX_USD = 15.0
+DEFAULT_HISTORY_LIMIT = 48
+DEFAULT_MAX_ALERT_SAMPLES = 12
+
+CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
+WORKING_STATES = {"working", "running", "busy", "active"}
+RUN_SUFFIX_RE = re.compile(r"^(?P<base>.+?)\s+run\s+(?P<num>\d+)\s*$", re.IGNORECASE)
+HOURLY_BROADCAST_RE = re.compile(r"^\d{2}:00\s+\S+")
+ONE_SHOT_OR_SHELL_RUN_RE = re.compile(
+    r"(?:SLA|\bDEV\b|复检|复查|回查|回读|检查点|触发壳|单次|一次性|播报|\b(?:Item|MR|PR|Issue)\s*[:#!]?\s*\d+\b)",
+    re.IGNORECASE,
+)
+TIER_TAG_RE = re.compile(r"\[(?:tier|review):[^\]]+\]", re.IGNORECASE)
+ITEM_REF_RE = re.compile(r"\bitem\s*[:#]?\s*(\d+)\b", re.IGNORECASE)
+MR_BANG_RE = re.compile(r"(?:^|[^\w])!(\d{2,6})\b")
+MR_WORD_RE = re.compile(r"\bMR\s*#?\s*(\d{2,6})\b", re.IGNORECASE)
+MR_URL_RE = re.compile(r"/merge_requests/(\d+)")
+BOT_SYNC_KEYWORDS = (
+    "规范同步",
+    "规则同步",
+    "规则扩展",
+    "补充指令",
+    "索引化瘦身",
+    "复盘自省",
+    "复盘征集",
+    "复盘事实征集",
+    "轻量同步",
+)
+OWNER_PROSE_HINTS = ("我", "你", "一下", "么", "吗", "？", "?", "吧", "说来", "好奇", "刚才", "咱们")
+CLOSE_LINE_RE = re.compile(r"^\s+CLOSE\s+\[([^\]]+)\]\s+(\S+)\s+\(([^)]*)\)\s*(.*)$")
+REFUSED_SUMMARY_RE = re.compile(r"^\s*REFUSED_SUMMARY:\s*\[x(\d+)\]\s*(.*)$")
+PARENT_SESSION_RE = re.compile(r"structured-agent-session-([0-9a-f-]{36})", re.IGNORECASE)
+TS_LINE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(.*)$")
+FIELD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)")
+TRANSCRIPT_TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
+DAILY_FACTS_RE = re.compile(r"^daily-facts-(\d{4}-\d{2}-\d{2})\.md$")
+USD_RE = re.compile(r"\$\s*([0-9]+(?:\.[0-9]+)?)")
+SYNC_FAILURE_RE = re.compile(
+    r"(?:rollback|回滚|推送失败|校验失败|push[^\n]*(?:fail|mismatch|失败)|ERROR:|ok=False)",
+    re.IGNORECASE,
+)
+CI_POLL_CMD_RE = re.compile(r"ci_watch(?:\.py)?\s+poll\b|ci[-_]watch[^\n]*--once\b", re.IGNORECASE)
+CI_POLL_NAME_RE = re.compile(r"ci[-_]?watch|CI\s*观察|CI\s*轮询", re.IGNORECASE)
+CI_POLL_NEGATION_RE = re.compile(r"(?:不是|非)\s*CI\s*轮询", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _str(value: Any, default: str = "") -> str:
+    return str(value) if value not in (None, "") else default
+
+
+def _parse_bool(value: Any) -> bool:
+    return str(value).strip().lower() in ("true", "1", "yes", "y")
+
+
+def _parse_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _now_iso(ts: float | None = None) -> str:
+    val = ts if ts is not None else time.time()
+    return dt.datetime.fromtimestamp(val, tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_cst_ts(text: str) -> float | None:
+    try:
+        return dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_iso_ts(value: Any) -> float | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=CST)
+        return parsed.timestamp()
+    except ValueError:
+        return _parse_cst_ts(text[:19])
+
+
+def parse_fields(text: str) -> dict[str, str]:
+    return {m.group(1): m.group(2) for m in FIELD_RE.finditer(text or "")}
+
+
+def parse_log_entries(path: str) -> list[dict[str, Any]]:
+    """Parse `[YYYY-MM-DD HH:MM:SS] ...` log entries (continuation lines attached)."""
+    if not path or not os.path.isfile(path):
+        return []
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                m = TS_LINE_RE.match(line)
+                if m:
+                    ts = _parse_cst_ts(m.group(1))
+                    if ts is None:
+                        continue
+                    current = {"ts": ts, "ts_str": m.group(1), "head": m.group(2), "lines": [line]}
+                    entries.append(current)
+                elif current is not None:
+                    current["lines"].append(line)
+    except OSError:
+        return []
+    return entries
+
+
+def run_cmd_default(
+    cmd: list[str], timeout: int = 60, env: dict[str, str] | None = None
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            [str(c) for c in cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:  # noqa: BLE001 - structured failure
+        return -1, "", str(exc)
+
+
+class ProbeError(RuntimeError):
+    pass
+
+
+def run_orca_json(
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str] | None,
+    orca_bin: str,
+    args: list[str],
+    label: str,
+    timeout: int = 45,
+) -> dict[str, Any]:
+    rc, out, err = runner([orca_bin, *args], timeout=timeout, env=env)
+    if rc != 0:
+        raise ProbeError(f"{label} rc={rc}: {(err or out).strip()[:240]}")
+    if not out or not out.strip():
+        raise ProbeError(f"{label} returned empty stdout")
+    try:
+        data = json.loads(out)
+    except Exception as exc:  # noqa: BLE001
+        raise ProbeError(f"{label} returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        raise ProbeError(f"{label} returned non-ok payload")
+    result = data.get("result")
+    if not isinstance(result, dict):
+        raise ProbeError(f"{label} missing result object")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Profile / runtime configuration
+# ---------------------------------------------------------------------------
+
+
+def profile_path() -> Path:
+    raw = os.environ.get("ORCA_LOCAL_PROFILE")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".orca" / "local-profile.json"
+
+
+def load_profile() -> dict[str, Any]:
+    path = profile_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _resolve_bot_dir(profile: dict[str, Any], role: str, orca_root: str) -> str:
+    bots = _dict(profile.get("bots"))
+    target = str(bots.get(role) or role)
+    for section in ("stage1", "collect"):
+        for row in _list(_dict(profile.get(section)).get("bot_dirs")):
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                if str(row[0]) in (target, role):
+                    return os.path.expanduser(str(row[1]))
+    return os.path.join(orca_root, "bots", role)
+
+
+def _expand(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(str(path)))
+
+
+def resolve_runtime(
+    profile: dict[str, Any], args: argparse.Namespace | None = None
+) -> dict[str, Any]:
+    audit_cfg = _dict(profile.get("effectiveness_audit"))
+    home = _str(profile.get("home"), os.path.expanduser("~"))
+    orca_root = _expand(_str(os.environ.get("ORCA_ROOT"), _str(profile.get("orca_root"), os.path.join(home, ".orca"))))
+    utility_bot_dir = _expand(
+        _str(
+            os.environ.get("ORCA_UTILITY_BOT_DIR"),
+            _str(profile.get("utility_bot_dir"), os.path.join(orca_root, "bots", "utility")),
+        )
+    )
+    planner_bot_dir = _resolve_bot_dir(profile, "planner", orca_root)
+    bots_map = _dict(profile.get("bots"))
+    utility_bot = _str(bots_map.get("utility"), "utility")
+    archive_dir = _expand(
+        _str(
+            audit_cfg.get("archive_dir"),
+            _str(
+                _dict(profile.get("stage1")).get("archive_dir"),
+                _str(_dict(profile.get("collect")).get("archive_dir"), os.path.join(utility_bot_dir, "memory", "archive")),
+            ),
+        )
+    )
+    claude_projects_dir = _expand(
+        _str(
+            audit_cfg.get("claude_projects_dir"),
+            _str(_dict(profile.get("collect")).get("claude_projects_dir"), os.path.join(home, ".claude", "projects")),
+        )
+    )
+    hooks_dir = _expand(_str(audit_cfg.get("hooks_dir"), os.path.join(home, ".claude", "hooks")))
+    shared_rules_dir = _expand(
+        _str(
+            audit_cfg.get("shared_rules_dir"),
+            _str(_dict(profile.get("collect")).get("shared_rules_dir"), os.path.join(orca_root, "bots", "shared-rules")),
+        )
+    )
+    cleanup_cfg = _dict(profile.get("cleanup"))
+    canary_cfg = _dict(profile.get("canary"))
+    stage1_cfg = _dict(profile.get("stage1"))
+    ci_cfg = _dict(profile.get("ci_watch"))
+    sync_cfg = _dict(profile.get("sync_setups"))
+    calibrate_cfg = _dict(profile.get("calibrate"))
+
+    state_raw = (
+        getattr(args, "state_file", None)
+        or os.environ.get("ORCA_EFFECTIVENESS_STATE")
+        or audit_cfg.get("state_file")
+        or os.path.join(orca_root, "state", "cron-effectiveness-state.json")
+    )
+    log_raw = (
+        getattr(args, "log_file", None)
+        or os.environ.get("ORCA_EFFECTIVENESS_LOG")
+        or audit_cfg.get("log_file")
+        or os.path.join(archive_dir, "cron-effectiveness.log")
+    )
+    lock_raw = (
+        getattr(args, "lock_file", None)
+        or os.environ.get("ORCA_EFFECTIVENESS_LOCK")
+        or audit_cfg.get("lock_file")
+        or "/tmp/orca-cron-effectiveness-audit.lock"
+    )
+    state_file = _expand(_str(state_raw))
+    log_file = _expand(_str(log_raw))
+    lock_file = _expand(_str(lock_raw))
+
+    orca_bin = _str(audit_cfg.get("orca_bin"), "")
+    if not orca_bin:
+        candidate = os.path.join(orca_root, "cli", "bin", "orca")
+        orca_bin = candidate if os.path.exists(candidate) else (shutil.which("orca") or "orca")
+
+    cleanup_bots = [str(x) for x in (_list(cleanup_cfg.get("default_bots")) or list(bots_map.values()) or ["utility", "planner", "lead"]) if x]
+    patrol_logs = _dict(audit_cfg.get("patrol_logs"))
+    script_overrides = _dict(audit_cfg.get("scripts"))
+    graduation_cfg = _dict(audit_cfg.get("graduation_policies"))
+    stage1_archive = _expand(_str(stage1_cfg.get("archive_dir"), archive_dir))
+    sync_repo = _expand(_str(sync_cfg.get("repo"), "")) if sync_cfg.get("repo") else ""
+
+    def _policy_for(kind: str) -> dict[str, Any]:
+        if kind == "daily":
+            policy = {"min_pass_hours": 0, "min_live_runs": 3}
+        else:
+            policy = {"min_pass_hours": 24, "min_live_runs": 2}
+        policy.update(_dict(graduation_cfg.get(kind)))
+        return policy
+
+    def _apply_override(base: dict[str, Any]) -> dict[str, Any] | None:
+        key = base["key"]
+        ov = _dict(script_overrides.get(key))
+        if ov.get("enabled") is False:
+            return None
+        paths = list(base["paths"])
+        if ov.get("paths"):
+            paths = [_expand(p) for p in _list(ov.get("paths")) if p]
+        elif ov.get("path"):
+            paths = [_expand(ov["path"])]
+        name = _str(ov.get("name"), base["name"])
+        if not ov.get("name") and ov.get("path") and base["probe"] == "patrol_gate":
+            name = Path(paths[0]).stem
+        log_file_spec = ov.get("log_file") or base.get("log_file")
+        if not ov.get("log_file") and base["probe"] in ("patrol_health", "patrol_gate"):
+            log_file_spec = patrol_logs.get(name) or patrol_logs.get(key) or log_file_spec
+        state_file_spec = ov.get("state_file") or base.get("state_file")
+        policy = _policy_for(base["kind"])
+        policy.update(_dict(ov.get("policy")))
+        schedule = ov.get("schedule") if ov.get("schedule") is not None else base.get("schedule")
+        spec = dict(base)
+        spec.update(
+            {
+                "name": name,
+                "paths": paths,
+                "log_file": _expand(log_file_spec) if log_file_spec else "",
+                "state_file": _expand(state_file_spec) if state_file_spec else "",
+                "policy": policy,
+                "schedule": schedule,
+            }
+        )
+        return spec
+
+    base_specs = [
+        {
+            "key": "cron_cleanup_chats",
+            "name": "cron_cleanup_chats",
+            "probe": "cleanup",
+            "kind": "hourly",
+            "paths": [os.path.join(utility_bot_dir, "scripts", "cron_cleanup_chats.py")],
+            "log_file": _str(cleanup_cfg.get("log_file"), os.path.join(archive_dir, "cron-cleanup.log")),
+            "state_file": "",
+        },
+        {
+            "key": "ci_watch",
+            "name": "ci_watch",
+            "probe": "ci_watch",
+            "kind": "hourly",
+            "paths": [os.path.join(shared_rules_dir, "ci_watch.py")],
+            "log_file": _str(ci_cfg.get("log_file"), os.path.join(orca_root, "state", "ci-watch.log")),
+            "state_file": _str(ci_cfg.get("state_file"), os.path.join(orca_root, "state", "ci-watch.json")),
+        },
+        {
+            "key": "cron_canary_gate",
+            "name": "cron_canary_gate",
+            "probe": "canary",
+            "kind": "hourly",
+            "paths": [os.path.join(utility_bot_dir, "scripts", "cron_canary_gate.py")],
+            "log_file": _str(canary_cfg.get("log_file"), os.path.join(archive_dir, "cron-canary.log")),
+            "state_file": "",
+        },
+        {
+            "key": "cron_health_patrol",
+            "name": "cron_health_patrol",
+            "probe": "patrol_health",
+            "kind": "hourly",
+            "paths": [os.path.join(planner_bot_dir, "patrol", "scripts", "cron_health_patrol.py")],
+            "log_file": os.path.join(planner_bot_dir, "patrol", "cron-health.log"),
+            "state_file": "",
+        },
+        {
+            "key": "cron_patrol_gate",
+            "name": "cron_patrol_gate",
+            "probe": "patrol_gate",
+            "kind": "hourly",
+            "paths": [os.path.join(planner_bot_dir, "patrol", "scripts", "cron_patrol_gate.py")],
+            "log_file": os.path.join(planner_bot_dir, "patrol", "cron-patrol.log"),
+            "state_file": "",
+        },
+        {
+            "key": "claude_hooks",
+            "name": "claude_hooks",
+            "probe": "hooks",
+            "kind": "hourly",
+            "paths": [
+                os.path.join(hooks_dir, "pre_read_guard.py"),
+                os.path.join(hooks_dir, "pre_bash_guard.py"),
+            ],
+            "log_file": "",
+            "state_file": "",
+        },
+        {
+            "key": "cron_daily_stage1",
+            "name": "cron_daily_stage1",
+            "probe": "daily_stage1",
+            "kind": "daily",
+            "paths": [os.path.join(utility_bot_dir, "scripts", "cron_daily_stage1.py")],
+            "log_file": _str(stage1_cfg.get("log_file"), os.path.join(archive_dir, "cron-stage1.log")),
+            "state_file": "",
+        },
+        {
+            "key": "cron_sync_setups",
+            "name": "cron_sync_setups",
+            "probe": "sync_setups",
+            "kind": "daily",
+            "paths": [os.path.join(utility_bot_dir, "scripts", "cron_sync_setups.py")],
+            "log_file": _str(audit_cfg.get("sync_log_file"), os.path.join(archive_dir, "cron-sync-setups.log")),
+            "state_file": "",
+        },
+    ]
+    specs: list[dict[str, Any]] = []
+    for base in base_specs:
+        spec = _apply_override(base)
+        if spec is not None:
+            if spec["probe"] == "daily_stage1":
+                spec["archive_dir"] = stage1_archive
+            specs.append(spec)
+
+    stage1_receipt_bots = [
+        str(x)
+        for x in (
+            _list(audit_cfg.get("stage1_receipt_bots"))
+            or _list(_dict(profile.get("collect")).get("bots"))
+            or list(bots_map.values())
+            or ["planner", "lead", "utility"]
+        )
+        if x
+    ]
+    stage1_schedule = _dict(audit_cfg.get("stage1_schedule"))
+    sync_script = os.path.join(sync_repo, "scripts", "sync-from-local.py") if sync_repo else ""
+    sync_config = _str(sync_cfg.get("config"), "sync.config.local.json")
+    if sync_repo and sync_config and not os.path.isabs(sync_config):
+        sync_config = os.path.join(sync_repo, sync_config)
+
+    settings: dict[str, Any] = {
+        "home": home,
+        "orca_root": orca_root,
+        "utility_bot_dir": utility_bot_dir,
+        "planner_bot_dir": planner_bot_dir,
+        "archive_dir": archive_dir,
+        "claude_projects_dir": claude_projects_dir,
+        "hooks_dir": hooks_dir,
+        "shared_rules_dir": shared_rules_dir,
+        "utility_bot": utility_bot,
+        "alert_target": f"bot:{utility_bot}",
+        "orca_bin": orca_bin,
+        "cleanup_bots": cleanup_bots,
+        "cleanup_cfg": cleanup_cfg,
+        "cleanup_idle_hours": _parse_float(
+            getattr(args, "cleanup_idle_hours", None) if args is not None else None,
+            _parse_float(audit_cfg.get("cleanup_idle_hours"), DEFAULT_CLEANUP_IDLE_HOURS),
+        ),
+        "hook_window_hours": _parse_float(
+            getattr(args, "window_hours", None) if args is not None else None,
+            _parse_float(audit_cfg.get("hook_window_hours"), DEFAULT_HOOK_WINDOW_HOURS),
+        ),
+        "hook_threshold_bytes": _parse_int(
+            getattr(args, "hook_threshold_bytes", None) if args is not None else None,
+            _parse_int(audit_cfg.get("hook_output_threshold_bytes"), DEFAULT_HOOK_THRESHOLD_BYTES),
+        ),
+        "hook_warn_pct": _parse_float(audit_cfg.get("hook_escape_rate_warn_pct"), DEFAULT_HOOK_WARN_PCT),
+        "hook_fail_pct": _parse_float(audit_cfg.get("hook_escape_rate_fail_pct"), DEFAULT_HOOK_FAIL_PCT),
+        "ci_watch_stale_hours": _parse_float(audit_cfg.get("ci_watch_stale_hours"), DEFAULT_CI_STALE_HOURS),
+        "ci_watch_log_stale_minutes": _parse_float(
+            audit_cfg.get("ci_watch_log_stale_minutes"), DEFAULT_CI_LOG_STALE_MINUTES
+        ),
+        "canary_windows": [int(x) for x in (_list(audit_cfg.get("canary_windows")) or DEFAULT_CANARY_WINDOWS)],
+        "canary_grace_minutes": _parse_float(
+            audit_cfg.get("canary_grace_minutes"), DEFAULT_CANARY_GRACE_MINUTES
+        ),
+        "canary_window_hours": _parse_float(audit_cfg.get("canary_window_hours"), 4.0),
+        "canary_max_usd": _parse_float(
+            audit_cfg.get("canary_max_usd"),
+            _parse_float(canary_cfg.get("max_usd"), DEFAULT_CANARY_MAX_USD),
+        ),
+        "canary_magpie": _str(
+            audit_cfg.get("magpie_cli"),
+            _str(canary_cfg.get("magpie"), _str(calibrate_cfg.get("magpie"), "magpie")),
+        ),
+        "canary_stall_script": _expand(
+            _str(
+                canary_cfg.get("stall_script"),
+                _str(audit_cfg.get("stall_script"), ""),
+            )
+        )
+        if (canary_cfg.get("stall_script") or audit_cfg.get("stall_script"))
+        else "",
+        "canary_primary_pool_match": _str(canary_cfg.get("primary_pool_match"), "primary-pool"),
+        "patrol_schedules": _dict(audit_cfg.get("patrol_schedules")),
+        "stage1_receipt_bots": stage1_receipt_bots,
+        "stage1_schedule_hour": _parse_int(stage1_schedule.get("hour"), 23),
+        "stage1_schedule_minute": _parse_int(stage1_schedule.get("minute"), 20),
+        "stage1_grace_minutes": _parse_float(stage1_schedule.get("grace_minutes"), 30.0),
+        "sync_repo": sync_repo,
+        "sync_config": sync_config,
+        "sync_script": sync_script,
+        "alert_cooldown_hours": _parse_float(
+            audit_cfg.get("alert_cooldown_hours"), DEFAULT_ALERT_COOLDOWN_HOURS
+        ),
+        "max_alert_samples": _parse_int(audit_cfg.get("max_alert_samples"), DEFAULT_MAX_ALERT_SAMPLES),
+        "state_file": state_file,
+        "log_file": log_file,
+        "lock_file": lock_file,
+    }
+    return {"settings": settings, "scripts": specs, "profile": profile}
+
+
+def build_cron_env(runtime: dict[str, Any]) -> dict[str, str]:
+    settings = runtime["settings"]
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ORCA_") and not k.startswith("CLAUDE_CODE_")
+    }
+    env.setdefault("HOME", settings["home"])
+    env.setdefault("TZ", "Asia/Shanghai")
+    env["PYTHONIOENCODING"] = "utf-8"
+    safe_dirs = [
+        os.path.join(settings["orca_root"], "cli", "bin"),
+        os.path.join(settings["home"], ".local", "bin"),
+        os.path.join(settings["home"], ".local", "lib", "node", "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    merged: list[str] = []
+    for d in safe_dirs + [p for p in env.get("PATH", "").split(":") if p]:
+        if d not in merged:
+            merged.append(d)
+    env["PATH"] = ":".join(merged)
+    env["ORCA_CLI_COMMAND"] = settings["orca_bin"]
+    return env
+
+
+# ---------------------------------------------------------------------------
+# Shared classification helpers (mirror the cleanup gate's public rules)
+# ---------------------------------------------------------------------------
+
+
+def _bot_prefix_re(settings: dict[str, Any]) -> re.Pattern[str]:
+    cfg = settings["cleanup_cfg"]
+    names = [str(x) for x in (_list(cfg.get("bot_prefix_names")) or ["utility", "planner", "lead", "worker", "your owner's agent"])]
+    return re.compile(r"^(?:" + "|".join(re.escape(x) for x in names) + r")\s*:\s*", re.IGNORECASE)
+
+
+def _notify_prefix_re(settings: dict[str, Any]) -> re.Pattern[str]:
+    cfg = settings["cleanup_cfg"]
+    names = [
+        str(x)
+        for x in (
+            _list(cfg.get("notify_prefix_names"))
+            or [settings["utility_bot"], "cron-health-patrol", "cron-canary-gate", "cron-cleanup-gate", "ci-watcher"]
+        )
+        if x
+    ]
+    return re.compile(
+        r"^(?:(?:" + "|".join(re.escape(x) for x in names) + r")|cron-[a-z0-9_-]+)\s*:\s*",
+        re.IGNORECASE,
+    )
+
+
+def _normalize_auto_base(name: str) -> str:
+    return re.sub(r"\s+", " ", TIER_TAG_RE.sub("", name or "").strip())
+
+
+def _periodic_group_key(title: str) -> tuple[str | None, int]:
+    t = (title or "").strip()
+    if HOURLY_BROADCAST_RE.match(t):
+        return "__hourly_broadcast__", 0
+    m = RUN_SUFFIX_RE.match(t)
+    if m:
+        return f"run:{_normalize_auto_base(m.group('base'))}", int(m.group("num"))
+    return None, 0
+
+
+def _normalize_text(text: str, settings: dict[str, Any]) -> str:
+    s = _bot_prefix_re(settings).sub("", text or "")
+    s = TIER_TAG_RE.sub("", s)
+    return re.sub(r"\s+", "", s).lower()
+
+
+def _extract_mr_numbers(text: str) -> set[str]:
+    nums: set[str] = set()
+    if not text:
+        return nums
+    for pat in (MR_BANG_RE, MR_WORD_RE, MR_URL_RE):
+        for m in pat.finditer(text):
+            nums.add(m.group(1))
+    return nums
+
+
+def _extract_item_numbers(text: str) -> set[int]:
+    nums: set[int] = set()
+    if not text:
+        return nums
+    for m in ITEM_REF_RE.finditer(text):
+        try:
+            nums.add(int(m.group(1)))
+        except ValueError:
+            continue
+    return nums
+
+
+def _is_open_item(item: dict[str, Any]) -> bool:
+    return str(item.get("status") or "").strip().lower() not in CLOSED_ITEM_STATUSES
+
+
+def _is_fast_notify_chat(title: str, settings: dict[str, Any]) -> bool:
+    return bool(_notify_prefix_re(settings).match((title or "").strip()))
+
+
+def _is_excluded_from_text_item_protection(title: str, settings: dict[str, Any]) -> bool:
+    t = (title or "").strip()
+    grp, _ = _periodic_group_key(t)
+    if grp is not None:
+        return True
+    if _is_fast_notify_chat(t, settings):
+        return True
+    if t.lower().startswith("tmp-"):
+        return True
+    if any(kw in t for kw in BOT_SYNC_KEYWORDS):
+        return True
+    return False
+
+
+def _is_owner_participated_chat(
+    bot: str,
+    chat: dict[str, Any],
+    person_session_ids: set[str],
+    automation_session_ids: set[str],
+    settings: dict[str, Any],
+) -> bool:
+    cid = str(chat.get("id") or "")
+    if cid in person_session_ids:
+        return True
+    cfg = settings["cleanup_cfg"]
+    owner_bots = set(str(x) for x in (_list(cfg.get("owner_bots")) or ["utility", "planner"]))
+    if bot not in owner_bots:
+        return False
+    title = str(chat.get("title") or "").strip()
+    last_asked = str(chat.get("lastAsked") or "").strip()
+    grp, _ = _periodic_group_key(title)
+    if grp is not None:
+        return False
+    if _bot_prefix_re(settings).match(title) or _is_fast_notify_chat(title, settings):
+        return False
+    if title.lower().startswith("tmp-"):
+        return False
+    if any(kw in title for kw in BOT_SYNC_KEYWORDS):
+        return False
+    if cid in automation_session_ids:
+        return False
+    if last_asked and not last_asked.startswith("──── From:"):
+        if not re.match(r"^(?:执行|每\s*\d+|初期|单次|跟进|检查|读取执行卡|\[tier:)", last_asked):
+            return True
+    if any(h in title for h in OWNER_PROSE_HINTS):
+        return True
+    return False
+
+
+def _build_open_item_context(
+    bot: str,
+    items: list[dict[str, Any]],
+    chats_by_id: dict[str, dict[str, Any]],
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    direct_ids: set[str] = set()
+    bot_open_numbers: set[int] = set()
+    meta: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict) or not _is_open_item(it):
+            continue
+        num = it.get("number")
+        if isinstance(num, int):
+            bot_open_numbers.add(num)
+        chat_obj = _dict(it.get("chat"))
+        cid = str(chat_obj.get("id") or "").strip()
+        is_home = str(chat_obj.get("kind") or "").lower() == "home"
+        if cid:
+            direct_ids.add(cid)
+        title = str(it.get("title") or "")
+        norm_title = _normalize_text(title, settings)
+        mrs = _extract_mr_numbers(title)
+        for lk in _list(it.get("links")):
+            if isinstance(lk, dict) and lk.get("kind") == "url":
+                mrs |= _extract_mr_numbers(str(lk.get("ref") or ""))
+        direct_chat = chats_by_id.get(cid)
+        item_chat_act = int((direct_chat or {}).get("lastActivityAt") or 0) if isinstance((direct_chat or {}).get("lastActivityAt"), (int, float)) else 0
+        meta.append(
+            {
+                "number": num,
+                "chatId": cid,
+                "isHome": is_home,
+                "directChatOpen": direct_chat is not None,
+                "chatLastActivityAt": item_chat_act,
+                "title": title,
+                "normTitle": norm_title,
+                "mrs": mrs,
+            }
+        )
+    return {
+        "bot": bot,
+        "directChatIds": direct_ids,
+        "botOpenNumbers": bot_open_numbers,
+        "items": meta,
+    }
+
+
+def _match_open_item_reason(
+    bot: str,
+    chat: dict[str, Any],
+    item_index: dict[str, Any],
+    *,
+    age_ms: int | None,
+    settings: dict[str, Any],
+) -> str | None:
+    cid = str(chat.get("id") or "")
+    if cid in item_index["directChatIds"]:
+        return "open_item_direct_chat"
+    title = str(chat.get("title") or "")
+    if _is_excluded_from_text_item_protection(title, settings):
+        return None
+    last_asked = str(chat.get("lastAsked") or "")
+    chat_act = int(chat.get("lastActivityAt") or 0) if isinstance(chat.get("lastActivityAt"), (int, float)) else 0
+    norm_chat_title = _normalize_text(title, settings)
+    is_stale = age_ms is not None and age_ms > 24 * 3600 * 1000
+    chat_mrs = _extract_mr_numbers(title)
+    ref_nums = _extract_item_numbers(title) | _extract_item_numbers(last_asked)
+    for meta in item_index["items"]:
+        it_num = meta["number"]
+        it_norm = meta["normTitle"]
+        missing_or_home = meta["isHome"] or (not meta["directChatOpen"])
+        is_newer_rollover = (not is_stale) and (chat_act >= meta["chatLastActivityAt"])
+        if len(it_norm) >= 10 and len(norm_chat_title) >= 10:
+            if (missing_or_home or is_newer_rollover) and (
+                it_norm in norm_chat_title or norm_chat_title in it_norm
+            ):
+                return f"open_item_title:#{it_num}"
+        if is_stale:
+            continue
+        if isinstance(it_num, int) and it_num in ref_nums and missing_or_home:
+            return f"open_item_ref:{it_num}"
+        if missing_or_home or is_newer_rollover:
+            if chat_mrs and (chat_mrs & meta["mrs"]):
+                return f"open_item_mr:#{it_num}"
+            prefix_len = min(10, len(it_norm))
+            if prefix_len >= 6 and it_norm[:prefix_len] in norm_chat_title:
+                if missing_or_home or not _bot_prefix_re(settings).match(title):
+                    return f"open_item_rollover:#{it_num}"
+    return None
+
+
+def _extract_worktree_sessions(wt_result: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
+    worktrees = wt_result.get("worktrees")
+    if not isinstance(worktrees, list):
+        raise ProbeError("worktree ps result missing worktrees list")
+    working_ids: set[str] = set()
+    person_ids: set[str] = set()
+    automation_ids: set[str] = set()
+    for wt in worktrees:
+        if not isinstance(wt, dict):
+            continue
+        origin_chat_id = str(_dict(wt.get("botOwner")).get("originChatSessionId") or "").strip()
+        wt_has_working_agent = False
+        for ag in _list(wt.get("agents")):
+            if not isinstance(ag, dict):
+                continue
+            sid = str(ag.get("orcaSessionId") or "").strip()
+            state = str(ag.get("state") or "").lower()
+            act_state = str(_dict(ag.get("activity")).get("status") or "").lower()
+            main_state = str(_dict(ag.get("mainAgent")).get("state") or "").lower()
+            is_working = state in WORKING_STATES or act_state in WORKING_STATES or main_state in WORKING_STATES
+            if is_working:
+                wt_has_working_agent = True
+                if sid:
+                    working_ids.add(sid)
+                m_parent = PARENT_SESSION_RE.search(str(ag.get("parentPaneKey") or ""))
+                if m_parent:
+                    working_ids.add(m_parent.group(1))
+            if not sid:
+                continue
+            blr = _dict(ag.get("botLatestRequest"))
+            if blr:
+                src = str(blr.get("from") or "").lower()
+                if src == "person":
+                    person_ids.add(sid)
+                elif src == "automation":
+                    automation_ids.add(sid)
+        if wt_has_working_agent and origin_chat_id:
+            working_ids.add(origin_chat_id)
+    return working_ids, person_ids, automation_ids
+
+
+def _extract_automations(
+    auto_result: dict[str, Any],
+) -> tuple[set[str], set[str], list[dict[str, Any]]]:
+    automations = auto_result.get("automations")
+    if not isinstance(automations, list):
+        raise ProbeError("automations list result missing automations list")
+    targeted: set[str] = set()
+    recurring_bases: set[str] = set()
+    for a in automations:
+        if not isinstance(a, dict) or not a.get("enabled"):
+            continue
+        bot_obj = _dict(a.get("bot"))
+        if bot_obj:
+            runs_in = str(bot_obj.get("runsIn") or "")
+            if runs_in.startswith("chat:"):
+                cid = runs_in.split(":", 1)[1].strip()
+                if cid:
+                    targeted.add(cid)
+            elif runs_in == "chat":
+                chat_obj = _dict(bot_obj.get("chat"))
+                cid = str(chat_obj.get("sessionId") or chat_obj.get("id") or "").strip()
+                if cid:
+                    targeted.add(cid)
+        if not a.get("once"):
+            base = _normalize_auto_base(str(a.get("name") or ""))
+            if base:
+                recurring_bases.add(base)
+    return targeted, recurring_bases, [a for a in automations if isinstance(a, dict)]
+
+
+def _is_active_recurring_base(base: str, recurring_bases: set[str]) -> bool:
+    if ONE_SHOT_OR_SHELL_RUN_RE.search(base or ""):
+        return False
+    if base in recurring_bases:
+        return True
+    if base.endswith("…"):
+        prefix = base[:-1].strip()
+        if len(prefix) >= 8 and any(b.startswith(prefix) for b in recurring_bases):
+            return True
+    return False
+
+
+def detect_ci_poll_automations(automations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return enabled recurring automations that still run banned CI --once polling."""
+    found: list[dict[str, Any]] = []
+    for a in automations:
+        if not isinstance(a, dict) or not a.get("enabled") or a.get("once"):
+            continue
+        name = str(a.get("name") or "")
+        prompt = str(a.get("prompt") or "")
+        name_hit = bool(CI_POLL_NAME_RE.search(name))
+        prompt_hit = bool(CI_POLL_CMD_RE.search(prompt))
+        once_hit = "--once" in prompt and bool(re.search(r"ci[-_ ]?(?:watch|轮询|观察)", prompt, re.IGNORECASE))
+        if not (name_hit or prompt_hit or once_hit):
+            continue
+        if CI_POLL_NEGATION_RE.search(prompt) and not prompt_hit:
+            continue
+        found.append(
+            {
+                "id": str(a.get("id") or ""),
+                "name": name[:160],
+                "reason": "enabled_recurring_ci_poll_automation",
+                "rrule": str(a.get("rrule") or ""),
+            }
+        )
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Probes
+# ---------------------------------------------------------------------------
+
+
+def _result(
+    *,
+    status: str,
+    recall_pct: float | None,
+    miss_count: int,
+    samples: list[dict[str, Any]],
+    effectiveness_metric: str,
+    run_ok_rate: float,
+    issue_codes: list[str],
+    issues: list[str],
+    live_runs_new: int = 0,
+    last_log_ts: float | None = None,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "recall_pct": recall_pct,
+        "miss_count": int(miss_count),
+        "samples": samples,
+        "effectiveness_metric": effectiveness_metric,
+        "run_ok_rate": round(max(0.0, min(1.0, float(run_ok_rate))), 4),
+        "issue_codes": sorted(set(issue_codes)),
+        "issues": issues,
+        "live_runs_new": int(live_runs_new),
+        "last_log_ts": last_log_ts,
+        "details": details or {},
+    }
+
+
+def _probe_error_result(exc: Exception) -> dict[str, Any]:
+    return _result(
+        status="WARN",
+        recall_pct=None,
+        miss_count=0,
+        samples=[{"type": "probe_error", "detail": str(exc)[:300]}],
+        effectiveness_metric=f"probe error: {str(exc)[:160]}",
+        run_ok_rate=0.0,
+        issue_codes=["probe_error"],
+        issues=[f"probe failed: {str(exc)[:240]}"],
+    )
+
+
+def probe_cleanup(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+) -> dict[str, Any]:
+    log_entries = [
+        e for e in parse_log_entries(spec.get("log_file", "")) if e["head"].startswith("[cron_cleanup_chats]")
+    ]
+    now24 = now_ts - 86400
+    recent_rounds = [e for e in log_entries if e["ts"] >= now24] or log_entries[-10:]
+    ok_rounds = sum(1 for e in recent_rounds if _parse_bool(parse_fields(e["head"]).get("ok")))
+    run_ok_rate = (ok_rounds / len(recent_rounds)) if recent_rounds else 0.0
+    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
+    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+    last_log_ts = max((e["ts"] for e in log_entries), default=None)
+
+    last_round = log_entries[-1] if log_entries else None
+    closed_total = 0
+    refused_map: dict[str, str] = {}
+    last_round_ok = False
+    if last_round is not None:
+        for line in last_round["lines"]:
+            for m in re.finditer(r"\bclosed=(\d+)", line):
+                closed_total += int(m.group(1))
+            mr = REFUSED_SUMMARY_RE.match(line)
+            if mr:
+                reason = mr.group(2)
+                ids_part = ""
+                m_ids = re.search(r"\(ids:\s*([^)]*)\)", reason)
+                if m_ids:
+                    ids_part = m_ids.group(1)
+                    reason = reason[: m_ids.start()].strip()
+                for cid in ids_part.split(","):
+                    cid = cid.strip()
+                    if not cid or cid.startswith("+"):
+                        continue
+                    refused_map[cid[:8]] = reason[:160]
+        last_round_ok = _parse_bool(parse_fields(last_round["head"]).get("ok")) and not any(
+            line.strip().startswith("ERROR:") for line in last_round["lines"]
+        )
+
+    orca_bin = settings["orca_bin"]
+    try:
+        wt_res = run_orca_json(runner, env, orca_bin, ["worktree", "ps", "--since", "24h", "--json"], "worktree ps")
+        working_ids, person_ids, automation_ids = _extract_worktree_sessions(wt_res)
+        auto_res = run_orca_json(runner, env, orca_bin, ["automations", "list", "--json"], "automations list")
+        targeted_ids, recurring_bases, _ = _extract_automations(auto_res)
+        bot_chats: dict[str, list[dict[str, Any]]] = {}
+        bot_items: dict[str, list[dict[str, Any]]] = {}
+        for bot in settings["cleanup_bots"]:
+            chats_res = run_orca_json(
+                runner, env, orca_bin, ["bot", "chats", "--bot", bot, "--json"], f"bot chats({bot})"
+            )
+            items_res = run_orca_json(
+                runner, env, orca_bin, ["bot", "item", "list", "--bot", bot, "--json"], f"bot item list({bot})"
+            )
+            chats = chats_res.get("chats")
+            items = items_res.get("items")
+            if not isinstance(chats, list) or not isinstance(items, list):
+                raise ProbeError(f"bot({bot}) returned non-list chats/items")
+            bot_chats[bot] = chats
+            bot_items[bot] = items
+    except Exception as exc:  # noqa: BLE001
+        res = _probe_error_result(exc)
+        res["live_runs_new"] = live_runs_new
+        res["last_log_ts"] = last_log_ts
+        res["run_ok_rate"] = round(run_ok_rate, 4)
+        return res
+
+    now_dt = dt.datetime.fromtimestamp(now_ts, tz=CST)
+    now_ms = int(now_ts * 1000)
+    idle_hours = float(settings["cleanup_idle_hours"])
+    cfg = settings["cleanup_cfg"]
+    internal_bots = set(str(x) for x in (_list(cfg.get("internal_collab_bots")) or ["lead", "worker"]))
+    home_ids: set[str] = set()
+    all_direct_item_ids: set[str] = set()
+    residual_samples: list[dict[str, Any]] = []
+    total_open = 0
+    total_open_items = 0
+
+    for bot in settings["cleanup_bots"]:
+        chats = bot_chats[bot]
+        items = bot_items[bot]
+        open_chats = [c for c in chats if isinstance(c, dict) and not c.get("closed")]
+        open_items = [it for it in items if isinstance(it, dict) and _is_open_item(it)]
+        total_open += len(open_chats)
+        total_open_items += len(open_items)
+        chats_by_id = {str(c.get("id") or ""): c for c in open_chats if c.get("id")}
+        for c in open_chats:
+            if c.get("home") is True:
+                cid = str(c.get("id") or "")
+                if cid:
+                    home_ids.add(cid)
+        item_ctx = _build_open_item_context(bot, items, chats_by_id, settings)
+        all_direct_item_ids |= item_ctx["directChatIds"]
+
+        periodic_groups: dict[str, list[tuple[int, int, str]]] = {}
+        for c in open_chats:
+            cid = str(c.get("id") or "")
+            grp, run_num = _periodic_group_key(str(c.get("title") or ""))
+            if grp and cid:
+                raw_act = c.get("lastActivityAt")
+                act = int(raw_act) if isinstance(raw_act, (int, float)) else 0
+                periodic_groups.setdefault(grp, []).append((act, run_num, cid))
+        active_latest_periodic: set[str] = set()
+        old_periodic: set[str] = set()
+        inactive_or_oneshot: set[str] = set()
+        for grp, entries in periodic_groups.items():
+            entries.sort(reverse=True)
+            latest_cid = entries[0][2]
+            if grp == "__hourly_broadcast__":
+                active_latest_periodic.add(latest_cid)
+            elif grp.startswith("run:"):
+                base = grp.split(":", 1)[1]
+                if _is_active_recurring_base(base, recurring_bases):
+                    active_latest_periodic.add(latest_cid)
+                else:
+                    inactive_or_oneshot.add(latest_cid)
+            else:
+                active_latest_periodic.add(latest_cid)
+            for _, _, old_cid in entries[1:]:
+                old_periodic.add(old_cid)
+
+        for c in open_chats:
+            cid = str(c.get("id") or "").strip()
+            title = str(c.get("title") or "")
+            raw_act = c.get("lastActivityAt")
+            if not cid or not isinstance(raw_act, (int, float)) or raw_act <= 0:
+                continue
+            if c.get("home") is True or c.get("self") is True:
+                continue
+            if cid in working_ids:
+                continue
+            if cid in item_ctx["directChatIds"]:
+                continue
+            age_ms = now_ms - int(raw_act)
+            age_hours = age_ms / 3600000.0
+            last_dt = dt.datetime.fromtimestamp(int(raw_act) / 1000.0, tz=CST)
+            cross_day = last_dt.date() < now_dt.date()
+            grp, _ = _periodic_group_key(title)
+            is_run = bool(grp and grp.startswith("run:"))
+            is_notify = _is_fast_notify_chat(title, settings)
+            stale = age_hours > idle_hours or ((is_run or is_notify) and cross_day)
+            if not stale:
+                continue
+            reasons: list[str] = []
+            item_reason = _match_open_item_reason(bot, c, item_ctx, age_ms=age_ms, settings=settings)
+            if item_reason:
+                reasons.append(item_reason)
+            if _is_owner_participated_chat(bot, c, person_ids, automation_ids, settings):
+                reasons.append("owner_participated")
+            if cid in targeted_ids:
+                reasons.append("automation_target")
+            if cid in active_latest_periodic:
+                reasons.append("latest_periodic_run")
+            if cid in old_periodic:
+                reasons.append("old_periodic_run")
+            if cid in inactive_or_oneshot:
+                reasons.append("inactive_or_oneshot_run")
+            if cid[:8] in refused_map:
+                reasons.append("orca_refused:" + refused_map[cid[:8]])
+            if not reasons and age_hours <= 24 and not is_run and not is_notify:
+                reasons.append("general_idle_under_24h_rule")
+            if not reasons:
+                reasons.append("no_known_protection")
+            residual_samples.append(
+                {
+                    "type": "stale_residual",
+                    "bot": bot,
+                    "chat_id": cid,
+                    "idle_hours": round(age_hours, 2),
+                    "title": title[:160],
+                    "suspected_protection": ",".join(reasons),
+                }
+            )
+    residual_samples.sort(key=lambda s: -float(s.get("idle_hours") or 0))
+    stale_count = len(residual_samples)
+
+    # Mis-kill check across recent rounds: closed records matching Home or open-item chats.
+    miskill_samples: list[dict[str, Any]] = []
+    seen_miskill: set[tuple[str, str]] = set()
+    for rnd in (recent_rounds or log_entries)[-5:]:
+        for line in rnd["lines"]:
+            mc = CLOSE_LINE_RE.match(line)
+            if not mc:
+                continue
+            short_id = mc.group(2).strip()
+            title = mc.group(4).strip()
+            reason = ""
+            if title.strip().lower() == "home":
+                reason = "closed_home_title"
+            elif any(h.startswith(short_id) for h in home_ids):
+                reason = "closed_home_chat"
+            elif any(d.startswith(short_id) for d in all_direct_item_ids):
+                reason = "closed_open_item_chat"
+            if reason and (short_id, reason) not in seen_miskill:
+                seen_miskill.add((short_id, reason))
+                miskill_samples.append(
+                    {
+                        "type": "mis_kill",
+                        "round_ts": rnd["ts_str"],
+                        "chat_id_prefix": short_id,
+                        "title": title[:160],
+                        "reason": reason,
+                    }
+                )
+
+    if closed_total == 0 and stale_count == 0:
+        recall_pct = 100.0
+    else:
+        recall_pct = round(100.0 * closed_total / (closed_total + stale_count), 1)
+
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    if not log_entries:
+        issue_codes.append("log_missing")
+        issues.append("cleanup log missing or has no parseable rounds")
+    if miskill_samples:
+        issue_codes.append("mis_kill")
+        issues.append(f"mis-kill risk: {len(miskill_samples)} recent closed record(s) match Home or open-item chats")
+    if stale_count > 0:
+        issue_codes.append("stale_residual")
+        issues.append(f"{stale_count} stale residual chat(s) not cleaned (recall {recall_pct:.1f}%)")
+    if last_round is not None and not last_round_ok:
+        issue_codes.append("last_round_not_ok")
+        issues.append("latest cleanup round ok=False or contains errors")
+
+    if miskill_samples:
+        status = "FAIL"
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    metric = f"recall={recall_pct:.1f}% (closed={closed_total}, stale={stale_count}, mis_kill={len(miskill_samples)})"
+    return _result(
+        status=status,
+        recall_pct=recall_pct,
+        miss_count=stale_count + len(miskill_samples),
+        samples=miskill_samples + residual_samples,
+        effectiveness_metric=metric,
+        run_ok_rate=run_ok_rate,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=live_runs_new,
+        last_log_ts=last_log_ts,
+        details={
+            "closed": closed_total,
+            "stale_residual": stale_count,
+            "mis_kill": len(miskill_samples),
+            "total_open_chats": total_open,
+            "total_open_items": total_open_items,
+            "last_round_ok": last_round_ok,
+            "last_round_ts": last_round["ts_str"] if last_round else None,
+            "refused_count": len(refused_map),
+            "internal_bots": sorted(internal_bots),
+        },
+    )
+
+
+def probe_ci_watch(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+) -> dict[str, Any]:
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    samples: list[dict[str, Any]] = []
+
+    watches: dict[str, Any] = {}
+    state_exists = bool(spec.get("state_file")) and os.path.isfile(spec["state_file"])
+    if state_exists:
+        try:
+            data = json.loads(Path(spec["state_file"]).read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("watches"), dict):
+                watches = data["watches"]
+            else:
+                issue_codes.append("state_invalid")
+                issues.append("ci-watch state file missing watches object")
+                samples.append({"type": "state_invalid", "path": spec["state_file"]})
+        except Exception as exc:  # noqa: BLE001
+            issue_codes.append("state_invalid")
+            issues.append(f"ci-watch state unreadable: {exc}")
+            samples.append({"type": "state_invalid", "path": spec["state_file"], "detail": str(exc)[:200]})
+    else:
+        issue_codes.append("state_missing")
+        issues.append("ci-watch state file missing")
+        samples.append({"type": "state_missing", "path": spec.get("state_file", "")})
+
+    stale_watches: list[dict[str, Any]] = []
+    stale_hours = float(settings["ci_watch_stale_hours"])
+    running_re = re.compile(r"running|pending|queued|in_progress|in progress", re.IGNORECASE)
+    for key, watch in watches.items():
+        if not isinstance(watch, dict):
+            continue
+        summary = str(watch.get("last_status_summary") or "")
+        if summary and not running_re.search(summary):
+            continue
+        ref_ts = (
+            parse_iso_ts(watch.get("last_change_at"))
+            or parse_iso_ts(watch.get("last_polled_at"))
+            or parse_iso_ts(watch.get("created_at"))
+        )
+        if ref_ts is None:
+            continue
+        age_hours = (now_ts - ref_ts) / 3600.0
+        alerted = bool(watch.get("error_alerted"))
+        if age_hours > stale_hours and not alerted:
+            item = {
+                "type": "stale_watch",
+                "watch": str(key),
+                "age_hours": round(age_hours, 2),
+                "last_status_summary": summary[:160],
+                "last_change_at": str(watch.get("last_change_at") or ""),
+                "consecutive_errors": _parse_int(watch.get("consecutive_errors")),
+            }
+            stale_watches.append(item)
+            samples.append(item)
+
+    log_entries = parse_log_entries(spec.get("log_file", ""))
+    log_entries = [e for e in log_entries if "ci_watch" in e["head"]]
+    recent = [e for e in log_entries if e["ts"] >= now_ts - 86400] or log_entries[-24:]
+    error_entries: list[dict[str, Any]] = []
+    errors_total = 0
+    ok_count = 0
+    for e in recent:
+        fields = parse_fields(e["head"])
+        errs = _parse_int(fields.get("errors"))
+        errors_total += errs
+        if errs > 0:
+            error_entries.append(
+                {
+                    "type": "log_error",
+                    "ts": e["ts_str"],
+                    "errors": errs,
+                    "line": e["head"][:200],
+                }
+            )
+            samples.append(error_entries[-1])
+        else:
+            ok_count += 1
+    run_ok_rate = (ok_count / len(recent)) if recent else 0.0
+    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
+    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
+    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+    if not log_entries:
+        issue_codes.append("log_missing")
+        issues.append("ci-watch log missing or empty")
+        samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
+    elif latest_log_ts is not None and (now_ts - latest_log_ts) > float(settings["ci_watch_log_stale_minutes"]) * 60:
+        issue_codes.append("log_stale")
+        issues.append(
+            f"ci-watch poll log stale for {round((now_ts - latest_log_ts) / 60.0, 1)}m"
+        )
+        samples.append(
+            {
+                "type": "log_stale",
+                "last_log_ts": _now_iso(latest_log_ts),
+                "age_minutes": round((now_ts - latest_log_ts) / 60.0, 1),
+            }
+        )
+
+    escape_automations: list[dict[str, Any]] = []
+    try:
+        auto_res = run_orca_json(
+            runner, env, settings["orca_bin"], ["automations", "list", "--json"], "automations list"
+        )
+        _, _, automations = _extract_automations(auto_res)
+        escape_automations = detect_ci_poll_automations(automations)
+        for item in escape_automations:
+            samples.append({"type": "escape_automation", **item})
+    except Exception as exc:  # noqa: BLE001
+        issue_codes.append("probe_error")
+        issues.append(f"cannot inspect enabled automations: {str(exc)[:200]}")
+        samples.append({"type": "probe_error", "detail": str(exc)[:240]})
+
+    if stale_watches:
+        issue_codes.append("stale_watch")
+        issues.append(f"{len(stale_watches)} stale running watch(es) over {stale_hours:g}h without alert")
+    if errors_total > 0 or error_entries:
+        issue_codes.append("log_errors")
+        issues.append(f"ci-watch log reports errors={errors_total} in {len(error_entries)} recent poll(s)")
+    if escape_automations:
+        issue_codes.append("escape_automation")
+        issues.append(f"{len(escape_automations)} enabled recurring CI polling automation(s) escaped")
+
+    total_watches = len(watches)
+    escape_count = len(escape_automations)
+    misses = len(stale_watches) + escape_count
+    denom = total_watches + escape_count
+    if misses == 0:
+        recall_pct = 100.0
+    else:
+        recall_pct = round(100.0 * (1.0 - misses / max(1, denom)), 1)
+
+    if escape_automations:
+        status = "FAIL"
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+    metric = (
+        f"watches={total_watches}, stale={len(stale_watches)}, "
+        f"log_errors={errors_total}, escape_automations={escape_count}"
+    )
+    return _result(
+        status=status,
+        recall_pct=recall_pct,
+        miss_count=misses + errors_total,
+        samples=samples,
+        effectiveness_metric=metric,
+        run_ok_rate=run_ok_rate,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=live_runs_new,
+        last_log_ts=latest_log_ts,
+        details={
+            "watches": total_watches,
+            "stale_watches": len(stale_watches),
+            "log_errors": errors_total,
+            "escape_automations": escape_count,
+            "recent_polls": len(recent),
+        },
+    )
+
+
+def _scheduled_slots(
+    windows: list[int], minute: int, now_ts: float, lookback_hours: float = 48.0
+) -> list[float]:
+    now_dt = dt.datetime.fromtimestamp(now_ts, tz=CST)
+    start = now_dt - dt.timedelta(hours=lookback_hours)
+    day = start.date()
+    end_day = now_dt.date()
+    slots: list[float] = []
+    while day <= end_day:
+        for hour in sorted(set(windows)):
+            if 0 <= hour <= 23:
+                slot = dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=CST)
+                if start <= slot <= now_dt + dt.timedelta(minutes=1):
+                    slots.append(slot.timestamp())
+        day += dt.timedelta(days=1)
+    return sorted(slots)
+
+
+def _evaluate_schedule(
+    entries: list[dict[str, Any]],
+    schedule: dict[str, Any],
+    now_ts: float,
+    *,
+    kind_filter: str | None = None,
+) -> dict[str, Any]:
+    """Return covered/missed schedule slots for an hourly/daily window schedule."""
+    earliest = min((e["ts"] for e in entries), default=None)
+    if kind_filter is not None:
+        entries = [e for e in entries if parse_fields(e["head"]).get("kind") == kind_filter]
+    hours = [int(x) for x in (_list(schedule.get("hours")) or list(range(24)))]
+    minute = _parse_int(schedule.get("minute"), 0)
+    grace = _parse_float(schedule.get("grace_minutes"), 20.0) * 60.0
+    interval_hours = _parse_float(schedule.get("interval_hours"), 1.0)
+    slots = _scheduled_slots(hours, minute, now_ts)
+    if not slots:
+        return {"expected": 0, "covered": 0, "missed": [], "fresh": True}
+    floor = (earliest - 300.0) if earliest is not None else (now_ts - 24 * 3600)
+    expected: list[tuple[float, float]] = []
+    for idx, slot in enumerate(slots):
+        if slot > now_ts - grace:
+            continue
+        if slot < floor:
+            continue
+        next_slot = slots[idx + 1] if idx + 1 < len(slots) else slot + interval_hours * 3600.0
+        expected.append((slot, next_slot))
+    covered = 0
+    missed: list[dict[str, Any]] = []
+    for slot, next_slot in expected:
+        if any(slot <= e["ts"] < next_slot for e in entries):
+            covered += 1
+        else:
+            missed.append(
+                {
+                    "type": "missed_slot",
+                    "slot": _now_iso(slot),
+                    "expected_by": _now_iso(slot + grace),
+                    **({"kind": kind_filter} if kind_filter else {}),
+                }
+            )
+    fresh = bool(entries) and any(e["ts"] >= slots[-1] - 1.0 for e in entries if slots[-1] <= now_ts - grace) if slots else bool(entries)
+    # Freshness specifically against the latest due slot.
+    due_slots = [s for s in slots if s <= now_ts - grace]
+    if due_slots:
+        fresh = any(e["ts"] >= due_slots[-1] for e in entries)
+    return {"expected": len(expected), "covered": covered, "missed": missed, "fresh": fresh}
+
+
+def _parse_magpie_account_usd(stdout: str, primary_match: str) -> float | None:
+    section = ""
+    account_usd: float | None = None
+    model_usd = 0.0
+    saw_model = False
+    match_low = primary_match.lower()
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low == "accounts":
+            section = "accounts"
+            continue
+        if low == "models":
+            section = "models"
+            continue
+        if low in ("agents",) or low.startswith("sessions") or low.startswith("not through"):
+            section = ""
+            continue
+        if section == "accounts" and low.startswith(match_low):
+            m = USD_RE.search(line)
+            if m:
+                account_usd = (account_usd or 0.0) + float(m.group(1))
+        elif section == "models" and low.startswith(match_low + "/"):
+            m = USD_RE.search(line)
+            if m:
+                saw_model = True
+                model_usd += float(m.group(1))
+    if account_usd is not None:
+        return round(account_usd, 3)
+    if saw_model:
+        return round(model_usd, 3)
+    return None
+
+
+def probe_canary(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+) -> dict[str, Any]:
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    samples: list[dict[str, Any]] = []
+    log_entries = [
+        e for e in parse_log_entries(spec.get("log_file", "")) if e["head"].startswith("[cron_canary_gate]")
+    ]
+    recent = [e for e in log_entries if e["ts"] >= now_ts - 86400] or log_entries[-10:]
+    ok_count = 0
+    error_entries: list[dict[str, Any]] = []
+    for e in recent:
+        fields = parse_fields(e["head"])
+        has_err = any(line.strip().startswith("ERROR:") for line in e["lines"])
+        if _parse_bool(fields.get("ok")) and not has_err:
+            ok_count += 1
+        else:
+            error_entries.append({"type": "log_error", "ts": e["ts_str"], "line": e["head"][:200]})
+    run_ok_rate = (ok_count / len(recent)) if recent else 0.0
+    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
+    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
+    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+    last = log_entries[-1] if log_entries else None
+    last_fields = parse_fields(last["head"]) if last else {}
+
+    consecutive_errors = 0
+    for e in reversed(recent or log_entries):
+        fields = parse_fields(e["head"])
+        has_err = any(line.strip().startswith("ERROR:") for line in e["lines"])
+        if _parse_bool(fields.get("ok")) and not has_err:
+            break
+        consecutive_errors += 1
+
+    if not log_entries:
+        issue_codes.append("log_missing")
+        issues.append("canary log missing or empty")
+        samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
+
+    schedule = {
+        "hours": settings["canary_windows"],
+        "minute": 0,
+        "grace_minutes": settings["canary_grace_minutes"],
+        "interval_hours": settings["canary_window_hours"],
+    }
+    sched = _evaluate_schedule(log_entries, schedule, now_ts)
+    for item in sched["missed"]:
+        samples.append(item)
+    if sched["missed"]:
+        issue_codes.append("missed_run")
+        issues.append(f"{len(sched['missed'])} scheduled canary window(s) missed")
+    if log_entries and not sched["fresh"]:
+        issue_codes.append("missed_run")
+        issues.append("latest scheduled canary window has no fresh run")
+
+    latest_ok = bool(last and _parse_bool(last_fields.get("ok")) and not any(
+        line.strip().startswith("ERROR:") for line in last["lines"]
+    ))
+    if log_entries and not latest_ok:
+        issue_codes.append("last_run_not_ok")
+        issues.append("latest canary run ok=False or contains errors")
+        samples.append({"type": "last_run_not_ok", "ts": last["ts_str"], "line": last["head"][:200]})
+    if error_entries:
+        for item in error_entries[:5]:
+            samples.append(item)
+    if consecutive_errors >= 2:
+        issue_codes.append("consecutive_errors")
+        issues.append(f"{consecutive_errors} consecutive canary runs failed")
+
+    anomalies: list[dict[str, Any]] = []
+    latest_stalled = _parse_int(last_fields.get("stalled")) if last_fields else 0
+    latest_stalled_alert = _parse_bool(last_fields.get("stalled_alert_sent")) if last_fields else False
+    latest_triggers = _parse_int(last_fields.get("triggers")) if last_fields else 0
+    latest_alert_sent = _parse_bool(last_fields.get("canary_alert_sent")) if last_fields else False
+    latest_spend = None
+    if last:
+        m = re.search(r"=\$([0-9]+(?:\.[0-9]+)?)", last["head"])
+        if m:
+            latest_spend = float(m.group(1))
+
+    stall_script = settings.get("canary_stall_script") or ""
+    stalled_live: int | None = None
+    if stall_script and os.path.isfile(stall_script):
+        rc, out, err = runner([sys.executable or "python3", stall_script], timeout=60, env=env)
+        if rc != 0 or not out.strip():
+            samples.append({"type": "live_stalled_probe_error", "detail": (err or out).strip()[:200]})
+        else:
+            try:
+                payload = json.loads(out)
+                if isinstance(payload, dict) and payload.get("ok") is True:
+                    stalled_live = len(_list(payload.get("findings")))
+                else:
+                    samples.append({"type": "live_stalled_probe_error", "detail": "stall detector returned ok!=true"})
+            except Exception as exc:  # noqa: BLE001
+                samples.append({"type": "live_stalled_probe_error", "detail": f"invalid JSON: {exc}"})
+    if stalled_live is not None and stalled_live > 0:
+        if not last or latest_stalled == 0 or not latest_stalled_alert:
+            item = {
+                "type": "unreported_stalled",
+                "live_stalled": stalled_live,
+                "last_log_stalled": latest_stalled,
+                "last_log_alert_sent": latest_stalled_alert,
+            }
+            anomalies.append(item)
+            samples.append(item)
+
+    magpie_cli = settings.get("canary_magpie") or ""
+    spend_live: float | None = None
+    spend_probe_error = ""
+    if magpie_cli:
+        window_hours = settings["canary_window_hours"]
+        rc, out, err = runner([magpie_cli, "usage", "--last", f"{window_hours:g}h"], timeout=30, env=env)
+        if rc != 0 or not out.strip():
+            spend_probe_error = (err or out).strip()[:200] or f"rc={rc}"
+            samples.append({"type": "spend_probe_error", "detail": spend_probe_error})
+        else:
+            spend_live = _parse_magpie_account_usd(out, settings["canary_primary_pool_match"])
+            if spend_live is None:
+                spend_probe_error = "primary account spend not found in usage output"
+                samples.append({"type": "spend_probe_error", "detail": spend_probe_error})
+    if spend_live is not None and spend_live > float(settings["canary_max_usd"]):
+        reported = latest_triggers > 0 and latest_alert_sent
+        if not reported:
+            item = {
+                "type": "unreported_spend",
+                "live_spend_usd": spend_live,
+                "max_usd": settings["canary_max_usd"],
+                "last_log_spend_usd": latest_spend,
+                "last_log_triggers": latest_triggers,
+                "last_log_alert_sent": latest_alert_sent,
+            }
+            anomalies.append(item)
+            samples.append(item)
+    if anomalies:
+        issue_codes.append("unreported_anomaly")
+        issues.append(f"{len(anomalies)} live anomaly(ies) not reported by latest canary run")
+
+    covered = sched["covered"]
+    if sched["expected"] == 0 and sched["fresh"] and log_entries:
+        covered = 1
+    missed_slots = len(sched["missed"]) + (1 if log_entries and not sched["fresh"] else 0)
+    miss_count = missed_slots + len(anomalies) + (1 if log_entries and not latest_ok else 0)
+    if covered + miss_count == 0:
+        recall_pct = 100.0 if log_entries else 0.0
+    else:
+        recall_pct = round(100.0 * covered / (covered + miss_count), 1)
+
+    if consecutive_errors >= 2:
+        status = "FAIL"
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    spend_s = f"${spend_live:.2f}" if spend_live is not None else "N/A"
+    stalled_s = str(stalled_live) if stalled_live is not None else "N/A"
+    metric = (
+        f"ok_rate={run_ok_rate * 100:.0f}% missed_slots={missed_slots} anomalies={len(anomalies)} "
+        f"live_spend={spend_s} (max ${settings['canary_max_usd']:.0f}) live_stalled={stalled_s}"
+    )
+    return _result(
+        status=status,
+        recall_pct=recall_pct,
+        miss_count=miss_count,
+        samples=samples,
+        effectiveness_metric=metric,
+        run_ok_rate=run_ok_rate,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=live_runs_new,
+        last_log_ts=latest_log_ts,
+        details={
+            "missed_slots": missed_slots,
+            "anomalies": len(anomalies),
+            "live_spend_usd": spend_live,
+            "live_stalled": stalled_live,
+            "latest_log_ts": last["ts_str"] if last else None,
+            "consecutive_errors": consecutive_errors,
+        },
+    )
+
+
+def probe_patrol(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+    *,
+    gate: bool,
+) -> dict[str, Any]:
+    log_entries = parse_log_entries(spec.get("log_file", ""))
+    recent = [e for e in log_entries if e["ts"] >= now_ts - 86400] or log_entries[-48:]
+    ok_count = 0
+    error_entries: list[dict[str, Any]] = []
+    woke = 0
+    skipped = 0
+    for e in recent:
+        fields = parse_fields(e["head"])
+        ok = _parse_bool(fields.get("ok"))
+        errs = _parse_int(fields.get("errors"))
+        decision = str(fields.get("decision") or "")
+        is_error = (not ok) or errs > 0 or decision.upper() == "ERROR"
+        if is_error:
+            error_entries.append(
+                {"type": "log_error", "ts": e["ts_str"], "line": e["head"][:200], "kind": fields.get("kind")}
+            )
+        else:
+            ok_count += 1
+        if gate:
+            if _parse_bool(fields.get("dispatched")) or decision == "DISPATCH_STAGE2":
+                woke += 1
+            if decision == "SKIP":
+                skipped += 1
+        else:
+            if _parse_bool(fields.get("woke_llm")) or _parse_bool(fields.get("sent")):
+                woke += 1
+            else:
+                skipped += 1
+    run_ok_rate = (ok_count / len(recent)) if recent else 0.0
+    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
+    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
+    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+    consecutive_errors = 0
+    for e in reversed(recent or log_entries):
+        fields = parse_fields(e["head"])
+        ok = _parse_bool(fields.get("ok"))
+        errs = _parse_int(fields.get("errors"))
+        decision = str(fields.get("decision") or "")
+        if ok and errs == 0 and decision.upper() != "ERROR":
+            break
+        consecutive_errors += 1
+
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    samples: list[dict[str, Any]] = []
+    missed_slots: list[dict[str, Any]] = []
+    if not log_entries:
+        issue_codes.append("log_missing")
+        issues.append(f"{spec['name']} log missing or empty")
+        samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
+    else:
+        schedule_cfg = settings["patrol_schedules"].get(spec["name"]) or settings["patrol_schedules"].get(spec["key"])
+        if isinstance(schedule_cfg, dict) and "hours" not in schedule_cfg and any(
+            isinstance(v, dict) for v in schedule_cfg.values()
+        ):
+            for kind_name, kind_sched in schedule_cfg.items():
+                if not isinstance(kind_sched, dict):
+                    continue
+                sched = _evaluate_schedule(log_entries, kind_sched, now_ts, kind_filter=str(kind_name))
+                missed_slots.extend(sched["missed"])
+        elif isinstance(schedule_cfg, dict):
+            sched = _evaluate_schedule(log_entries, schedule_cfg, now_ts)
+            missed_slots.extend(sched["missed"])
+        else:
+            latest_age_h = (now_ts - latest_log_ts) / 3600.0 if latest_log_ts else 999.0
+            if latest_age_h > 2.0:
+                issue_codes.append("log_stale")
+                issues.append(f"no {spec['name']} log entry for {latest_age_h:.1f}h")
+                samples.append({"type": "log_stale", "age_hours": round(latest_age_h, 2)})
+        if missed_slots:
+            issue_codes.append("missed_run")
+            issues.append(f"{len(missed_slots)} scheduled patrol slot(s) missed")
+            samples.extend(missed_slots)
+        if error_entries:
+            issue_codes.append("log_errors")
+            issues.append(f"{len(error_entries)} recent patrol error(s)")
+            samples.extend(error_entries[:5])
+        if consecutive_errors >= 2:
+            issue_codes.append("consecutive_errors")
+            issues.append(f"{consecutive_errors} consecutive patrol errors")
+
+    if not log_entries:
+        covered = 0
+        miss_count = 1
+    else:
+        schedule_cfg = settings["patrol_schedules"].get(spec["name"]) or settings["patrol_schedules"].get(spec["key"])
+        covered = 0
+        if isinstance(schedule_cfg, dict) and "hours" not in schedule_cfg and any(
+            isinstance(v, dict) for v in schedule_cfg.values()
+        ):
+            for kind_name, kind_sched in schedule_cfg.items():
+                if isinstance(kind_sched, dict):
+                    covered += _evaluate_schedule(log_entries, kind_sched, now_ts, kind_filter=str(kind_name))["covered"]
+        elif isinstance(schedule_cfg, dict):
+            covered = _evaluate_schedule(log_entries, schedule_cfg, now_ts)["covered"]
+        else:
+            covered = 1 if not issue_codes else 0
+        miss_count = len(missed_slots) + len(error_entries)
+        if covered == 0 and miss_count == 0:
+            covered = 1
+    recall_pct = 100.0 if covered + miss_count == 0 else round(100.0 * covered / (covered + miss_count), 1)
+
+    if consecutive_errors >= 2:
+        status = "FAIL"
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    metric = (
+        f"ok_rate={run_ok_rate * 100:.0f}% woke={woke} skipped={skipped} "
+        f"errors={len(error_entries)} missed_slots={len(missed_slots)}"
+    )
+    return _result(
+        status=status,
+        recall_pct=recall_pct,
+        miss_count=miss_count,
+        samples=samples,
+        effectiveness_metric=metric,
+        run_ok_rate=run_ok_rate,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=live_runs_new,
+        last_log_ts=latest_log_ts,
+        details={
+            "recent_runs": len(recent),
+            "woke": woke,
+            "skipped": skipped,
+            "error_entries": len(error_entries),
+            "missed_slots": len(missed_slots),
+            "consecutive_errors": consecutive_errors,
+        },
+    )
+
+
+def _content_size_bytes(content: Any) -> int:
+    if isinstance(content, str):
+        return len(content.encode("utf-8"))
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                if "text" in item:
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        return len("\n".join(parts).encode("utf-8"))
+    return len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+
+
+def _tool_feature(name: str, tool_input: Any) -> str:
+    if not isinstance(tool_input, dict):
+        return str(tool_input)[:160]
+    if "command" in tool_input:
+        return str(tool_input.get("command") or "")[:160]
+    if "file_path" in tool_input:
+        return str(tool_input.get("file_path") or "")[:160]
+    if "path" in tool_input:
+        return str(tool_input.get("path") or "")[:160]
+    if "pattern" in tool_input:
+        return f"{tool_input.get('pattern')} @ {tool_input.get('path', '')}"[:160]
+    return json.dumps(tool_input, ensure_ascii=False)[:160]
+
+
+def scan_hook_transcripts(
+    projects_dir: str, window_hours: float, threshold_bytes: int, now_ts: float
+) -> dict[str, Any]:
+    cutoff = now_ts - max(0.01, window_hours) * 3600.0
+    result: dict[str, Any] = {
+        "files_scanned": 0,
+        "total_results": 0,
+        "escape_count": 0,
+        "escape_rate_pct": 0.0,
+        "coverage_pct": 100.0,
+        "tool_counts": {},
+        "top_escapes": [],
+        "projects_dir_exists": bool(projects_dir) and os.path.isdir(projects_dir),
+    }
+    if not result["projects_dir_exists"]:
+        return result
+    files: list[str] = []
+    for dirpath, _dirnames, filenames in os.walk(projects_dir):
+        for filename in filenames:
+            if not filename.endswith(".jsonl"):
+                continue
+            path = os.path.join(dirpath, filename)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if st.st_mtime >= cutoff - 300.0:
+                files.append(path)
+    result["files_scanned"] = len(files)
+    escapes: list[dict[str, Any]] = []
+    tool_counts: dict[str, int] = {}
+    for path in files:
+        tool_uses: dict[str, tuple[str, Any]] = {}
+        try:
+            with open(path, "rb") as fh:
+                for raw in fh:
+                    m_ts = TRANSCRIPT_TS_RE.search(raw)
+                    if not m_ts:
+                        continue
+                    ts = parse_iso_ts(m_ts.group(1).decode("utf-8", errors="replace"))
+                    if ts is None or ts < cutoff - 300.0:
+                        continue
+                    try:
+                        record = json.loads(raw)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    msg = _dict(record.get("message"))
+                    content = msg.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = block.get("type")
+                        if btype == "tool_use":
+                            tid = str(block.get("id") or "")
+                            if tid:
+                                tool_uses[tid] = (str(block.get("name") or "unknown"), block.get("input"))
+                        elif btype == "tool_result":
+                            if ts < cutoff:
+                                continue
+                            result["total_results"] += 1
+                            tid = str(block.get("tool_use_id") or "")
+                            name, tool_input = tool_uses.get(tid, ("unknown", {}))
+                            tool_counts[name] = tool_counts.get(name, 0) + 1
+                            size = _content_size_bytes(block.get("content"))
+                            if size > threshold_bytes:
+                                result["escape_count"] += 1
+                                escapes.append(
+                                    {
+                                        "type": "hook_escape",
+                                        "tool": name,
+                                        "size_bytes": size,
+                                        "feature": _tool_feature(name, tool_input),
+                                        "session_file": os.path.basename(path),
+                                    }
+                                )
+        except OSError:
+            continue
+    result["tool_counts"] = tool_counts
+    total = result["total_results"]
+    escape_count = result["escape_count"]
+    if total > 0:
+        rate = 100.0 * escape_count / total
+        result["escape_rate_pct"] = round(rate, 2)
+        result["coverage_pct"] = round(100.0 - rate, 2)
+    escapes.sort(key=lambda x: -int(x.get("size_bytes") or 0))
+    result["top_escapes"] = escapes[:5]
+    return result
+
+
+def probe_hooks(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+) -> dict[str, Any]:
+    scan = scan_hook_transcripts(
+        settings["claude_projects_dir"],
+        settings["hook_window_hours"],
+        settings["hook_threshold_bytes"],
+        now_ts,
+    )
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    samples = list(scan["top_escapes"])
+    if not scan["projects_dir_exists"]:
+        issue_codes.append("projects_dir_missing")
+        issues.append("transcript projects directory missing")
+        samples.append({"type": "projects_dir_missing", "path": settings["claude_projects_dir"]})
+    total = scan["total_results"]
+    escape_count = scan["escape_count"]
+    rate = scan["escape_rate_pct"]
+    if total > 0 and rate > float(settings["hook_fail_pct"]):
+        status = "FAIL"
+        issue_codes.append("hook_escape_spike")
+        issues.append(
+            f"hook large-output escape rate {rate:.1f}% exceeds fail threshold {settings['hook_fail_pct']:g}%"
+        )
+    elif total > 0 and rate > float(settings["hook_warn_pct"]):
+        status = "WARN"
+        issue_codes.append("hook_escape_spike")
+        issues.append(
+            f"hook large-output escape rate {rate:.1f}% exceeds warn threshold {settings['hook_warn_pct']:g}%"
+        )
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+    metric = (
+        f"coverage={scan['coverage_pct']:.1f}% "
+        f"(>{settings['hook_threshold_bytes']}B escapes={escape_count}/{total}, "
+        f"files={scan['files_scanned']})"
+    )
+    return _result(
+        status=status,
+        recall_pct=scan["coverage_pct"],
+        miss_count=escape_count,
+        samples=samples,
+        effectiveness_metric=metric,
+        run_ok_rate=1.0,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=1 if total > 0 else 0,
+        last_log_ts=None,
+        details={
+            "files_scanned": scan["files_scanned"],
+            "total_results": total,
+            "escape_count": escape_count,
+            "escape_rate_pct": rate,
+            "coverage_pct": scan["coverage_pct"],
+            "top_escapes": scan["top_escapes"],
+            "tool_counts": scan["tool_counts"],
+        },
+    )
+
+
+def _latest_expected_date(now_ts: float, hour: int, minute: int, grace_minutes: float) -> str:
+    now_dt = dt.datetime.fromtimestamp(now_ts, tz=CST)
+    cutoff = now_dt - dt.timedelta(minutes=grace_minutes)
+    candidate = dt.datetime(cutoff.year, cutoff.month, cutoff.day, hour, minute, tzinfo=CST)
+    if candidate > cutoff:
+        candidate -= dt.timedelta(days=1)
+    return candidate.strftime("%Y-%m-%d")
+
+
+def probe_daily_stage1(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+) -> dict[str, Any]:
+    archive_dir = spec.get("archive_dir") or settings["archive_dir"]
+    facts_dates: list[str] = []
+    if archive_dir and os.path.isdir(archive_dir):
+        try:
+            for name in os.listdir(archive_dir):
+                m = DAILY_FACTS_RE.match(name)
+                if m:
+                    facts_dates.append(m.group(1))
+        except OSError:
+            facts_dates = []
+    latest_date = max(facts_dates) if facts_dates else None
+    expected_date = _latest_expected_date(
+        now_ts,
+        settings["stage1_schedule_hour"],
+        settings["stage1_schedule_minute"],
+        settings["stage1_grace_minutes"],
+    )
+    facts_fresh = bool(latest_date and latest_date >= expected_date)
+    receipt_date = latest_date or expected_date
+    receipt_bots = settings["stage1_receipt_bots"]
+    present_receipts: list[str] = []
+    missing_receipts: list[str] = []
+    for bot in receipt_bots:
+        path = os.path.join(archive_dir, f"stage1-reply-{receipt_date}-{bot}.md")
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            present_receipts.append(bot)
+        else:
+            missing_receipts.append(bot)
+
+    log_entries = [
+        e for e in parse_log_entries(spec.get("log_file", "")) if "cron_daily_stage1" in e["head"]
+    ]
+    recent = [e for e in log_entries if e["ts"] >= now_ts - 2 * 86400] or log_entries[-5:]
+    failure_entries: list[dict[str, Any]] = []
+    ok_count = 0
+    for e in recent:
+        fields = parse_fields(e["head"])
+        has_err = any(line.strip().startswith("ERROR:") for line in e["lines"])
+        if _parse_bool(fields.get("ok")) and fields.get("collect") == "ok" and not has_err:
+            ok_count += 1
+        else:
+            failure_entries.append(
+                {"type": "collect_failure", "ts": e["ts_str"], "line": e["head"][:200]}
+            )
+    run_ok_rate = (ok_count / len(recent)) if recent else 0.0
+    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
+    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
+    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+    log_ok = bool(recent) and not failure_entries
+
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    samples: list[dict[str, Any]] = []
+    if not latest_date:
+        issue_codes.append("facts_missing")
+        issues.append("no daily-facts-YYYY-MM-DD.md found")
+        samples.append({"type": "facts_missing", "archive_dir": archive_dir})
+    elif not facts_fresh:
+        issue_codes.append("facts_stale")
+        issues.append(f"latest daily facts {latest_date} older than expected {expected_date}")
+        samples.append(
+            {"type": "facts_stale", "latest_date": latest_date, "expected_date": expected_date}
+        )
+    if missing_receipts:
+        issue_codes.append("missing_receipt")
+        issues.append(
+            f"stage1 receipt completeness {len(present_receipts)}/{len(receipt_bots)} "
+            f"(missing: {', '.join(missing_receipts)})"
+        )
+        for bot in missing_receipts:
+            samples.append(
+                {
+                    "type": "missing_receipt",
+                    "bot": bot,
+                    "date": receipt_date,
+                    "expected_path": os.path.join(archive_dir, f"stage1-reply-{receipt_date}-{bot}.md"),
+                }
+            )
+    if failure_entries:
+        issue_codes.append("collect_failure")
+        issues.append(f"{len(failure_entries)} recent stage1 collection/run failure(s)")
+        samples.extend(failure_entries[:5])
+    if not log_entries:
+        issue_codes.append("log_missing")
+        issues.append("stage1 cron log missing or empty")
+        samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
+
+    total_components = 2 + len(receipt_bots)
+    passed_components = (1 if facts_fresh else 0) + len(present_receipts) + (1 if log_ok else 0)
+    recall_pct = round(100.0 * passed_components / total_components, 1) if total_components else 100.0
+    miss_count = total_components - passed_components
+
+    if failure_entries:
+        status = "FAIL"
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+    metric = (
+        f"facts={latest_date or 'none'} fresh={'yes' if facts_fresh else 'no'}, "
+        f"receipts={len(present_receipts)}/{len(receipt_bots)}, "
+        f"collect_failures={len(failure_entries)}, log={'ok' if log_ok else ('failed' if failure_entries else 'missing')}"
+    )
+    return _result(
+        status=status,
+        recall_pct=recall_pct,
+        miss_count=miss_count,
+        samples=samples,
+        effectiveness_metric=metric,
+        run_ok_rate=run_ok_rate,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=live_runs_new,
+        last_log_ts=latest_log_ts,
+        details={
+            "latest_facts_date": latest_date,
+            "expected_date": expected_date,
+            "receipt_bots": receipt_bots,
+            "present_receipts": present_receipts,
+            "missing_receipts": missing_receipts,
+            "collect_failures": len(failure_entries),
+            "log_entries": len(log_entries),
+        },
+    )
+
+
+def probe_sync_setups(
+    runtime: dict[str, Any],
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    now_ts: float,
+    since_ts: float,
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str],
+) -> dict[str, Any]:
+    issue_codes: list[str] = []
+    issues: list[str] = []
+    samples: list[dict[str, Any]] = []
+    log_entries = [
+        e for e in parse_log_entries(spec.get("log_file", "")) if "cron_sync_setups" in e["head"]
+    ]
+    recent = [e for e in log_entries if e["ts"] >= now_ts - 86400] or log_entries[-5:]
+    failure_entries: list[dict[str, Any]] = []
+    ok_count = 0
+    for e in recent:
+        text = "\n".join(e["lines"])
+        if SYNC_FAILURE_RE.search(text):
+            failure_entries.append({"type": "sync_failure", "ts": e["ts_str"], "line": e["head"][:200]})
+        else:
+            ok_count += 1
+    run_ok_rate = (ok_count / len(recent)) if recent else 1.0
+    latest_log_ts = max((e["ts"] for e in log_entries), default=None)
+    live_entries = [e for e in log_entries if "mode=live" in e["head"]]
+    live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
+
+    drift_checked = False
+    untracked = 0
+    missing = 0
+    changed = 0
+    probe_error = ""
+    repo = settings.get("sync_repo") or ""
+    sync_script = settings.get("sync_script") or ""
+    if repo and sync_script and os.path.isfile(sync_script):
+        cmd = [
+            sys.executable or "python3",
+            sync_script,
+            "--config",
+            settings.get("sync_config") or "sync.config.local.json",
+            "--check-drift",
+            "--json",
+        ]
+        rc, out, err = runner(cmd, timeout=120, env=env)
+        if rc not in (0, 1):
+            probe_error = f"drift check rc={rc}: {(err or out).strip()[:200]}"
+        else:
+            try:
+                report = json.loads(out)
+                summary = _dict(report.get("summary"))
+                untracked = _parse_int(summary.get("untracked"))
+                missing = _parse_int(summary.get("missing"))
+                changed = _parse_int(summary.get("changed"))
+                drift_checked = True
+            except Exception as exc:  # noqa: BLE001
+                probe_error = f"drift check invalid JSON: {exc}"
+        if probe_error:
+            samples.append({"type": "drift_probe_error", "detail": probe_error})
+    else:
+        samples.append({"type": "drift_probe_skipped", "detail": "sync repo/script not configured"})
+
+    if probe_error:
+        issue_codes.append("probe_error")
+        issues.append(probe_error[:240])
+    if untracked > 0:
+        issue_codes.append("untracked")
+        issues.append(f"sync drift reports {untracked} untracked file(s)")
+        samples.append({"type": "untracked", "count": untracked})
+    if missing > 0:
+        issue_codes.append("missing")
+        issues.append(f"sync drift reports {missing} missing source(s)")
+        samples.append({"type": "missing", "count": missing})
+    if failure_entries:
+        issue_codes.append("rollback_or_push_failure")
+        issues.append(f"{len(failure_entries)} rollback/push failure record(s) in sync log")
+        samples.extend(failure_entries[:5])
+    if not log_entries:
+        samples.append({"type": "log_missing", "path": spec.get("log_file", "")})
+
+    if drift_checked:
+        components = [untracked == 0, missing == 0, not failure_entries]
+        recall_pct = round(100.0 * sum(1 for c in components if c) / len(components), 1)
+        miss_count = untracked + missing + len(failure_entries)
+    elif probe_error:
+        recall_pct = 0.0
+        miss_count = 1
+    else:
+        recall_pct = 100.0
+        miss_count = len(failure_entries)
+
+    if failure_entries:
+        status = "FAIL"
+    elif issue_codes:
+        status = "WARN"
+    else:
+        status = "PASS"
+    metric = (
+        f"untracked={untracked} missing={missing} changed={changed} "
+        f"log_failures={len(failure_entries)} log={'present' if log_entries else 'missing'}"
+    )
+    return _result(
+        status=status,
+        recall_pct=recall_pct,
+        miss_count=miss_count,
+        samples=samples,
+        effectiveness_metric=metric,
+        run_ok_rate=run_ok_rate,
+        issue_codes=issue_codes,
+        issues=issues,
+        live_runs_new=live_runs_new,
+        last_log_ts=latest_log_ts,
+        details={
+            "drift_checked": drift_checked,
+            "untracked": untracked,
+            "missing": missing,
+            "changed": changed,
+            "log_failures": len(failure_entries),
+            "log_present": bool(log_entries),
+        },
+    )
+
+
+PROBES = {
+    "cleanup": probe_cleanup,
+    "ci_watch": probe_ci_watch,
+    "canary": probe_canary,
+    "patrol_health": lambda *a, **kw: probe_patrol(*a, gate=False, **kw),
+    "patrol_gate": lambda *a, **kw: probe_patrol(*a, gate=True, **kw),
+    "hooks": probe_hooks,
+    "daily_stage1": probe_daily_stage1,
+    "sync_setups": probe_sync_setups,
+}
+
+
+# ---------------------------------------------------------------------------
+# State machine
+# ---------------------------------------------------------------------------
+
+
+def compute_script_sha256(paths: list[str]) -> str:
+    if not paths:
+        return ""
+    h = hashlib.sha256()
+    for path in paths:
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return ""
+        h.update(os.path.basename(path).encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+    return h.hexdigest()
+
+
+def load_state(path: str) -> dict[str, Any]:
+    if not path or not os.path.isfile(path):
+        return {"version": STATE_VERSION, "scripts": {}, "alert_cooldowns": {}, "events": []}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": STATE_VERSION, "scripts": {}, "alert_cooldowns": {}, "events": []}
+    if not isinstance(data, dict):
+        return {"version": STATE_VERSION, "scripts": {}, "alert_cooldowns": {}, "events": []}
+    data.setdefault("version", STATE_VERSION)
+    if not isinstance(data.get("scripts"), dict):
+        data["scripts"] = {}
+    if not isinstance(data.get("alert_cooldowns"), dict):
+        data["alert_cooldowns"] = {}
+    if not isinstance(data.get("events"), list):
+        data["events"] = []
+    return data
+
+
+def save_state_atomic(path: str, state: dict[str, Any]) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cron-effectiveness-state-", suffix=".json", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=False)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _new_script_state(spec: dict[str, Any], sha: str, now_ts: float) -> dict[str, Any]:
+    return {
+        "status": "observing",
+        "file_sha256": sha,
+        "consecutive_pass_hours": 0,
+        "observed_live_runs": 0,
+        "observing_since_ts": now_ts,
+        "last_observed_log_ts": None,
+        "last_audit_at": None,
+        "last_status": None,
+        "last_metrics": None,
+        "graduated_at": None,
+        "policy": dict(spec["policy"]),
+        "history": [],
+    }
+
+
+def _append_history(st: dict[str, Any], result: dict[str, Any], now_ts: float, now_iso: str) -> None:
+    history = _list(st.get("history"))
+    history.append(
+        {
+            "ts_epoch": now_ts,
+            "ts": now_iso,
+            "status": result["status"],
+            "recall_pct": result.get("recall_pct"),
+            "miss_count": result.get("miss_count"),
+            "run_ok_rate": result.get("run_ok_rate"),
+            "effectiveness_metric": result.get("effectiveness_metric"),
+        }
+    )
+    st["history"] = history[-DEFAULT_HISTORY_LIMIT:]
+
+
+def _skipped_graduated_result(spec: dict[str, Any], st: dict[str, Any], sha: str) -> dict[str, Any]:
+    last = _dict(st.get("last_metrics"))
+    return {
+        "name": spec["name"],
+        "state": "graduated",
+        "sha256": sha,
+        "run_ok_rate": last.get("run_ok_rate", 1.0),
+        "effectiveness_metric": "graduated: sha unchanged (hourly probe skipped)",
+        "recall_pct": last.get("recall_pct"),
+        "miss_count": last.get("miss_count", 0),
+        "samples": [],
+        "status": last.get("status", "PASS"),
+        "skipped": True,
+        "issue_codes": [],
+        "issues": [],
+        "live_runs_new": 0,
+        "last_log_ts": None,
+        "details": {"graduated_at": st.get("graduated_at")},
+    }
+
+
+def run_audit(
+    runtime: dict[str, Any],
+    *,
+    live: bool,
+    now_ts: float | None = None,
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> dict[str, Any]:
+    settings = runtime["settings"]
+    now = now_ts if now_ts is not None else time.time()
+    now_iso = _now_iso(now)
+    env = build_cron_env(runtime)
+    state = load_state(settings["state_file"])
+    scripts_state = state["scripts"]
+    events: list[dict[str, Any]] = []
+    newly_graduated: list[str] = []
+    probe_results: list[dict[str, Any]] = []
+    state_changed = False
+
+    for spec in runtime["scripts"]:
+        name = spec["name"]
+        sha = compute_script_sha256(spec["paths"])
+        st = scripts_state.get(name)
+        if st is None:
+            st = _new_script_state(spec, sha, now)
+            scripts_state[name] = st
+            state_changed = True
+            events.append({"ts": now_iso, "type": "observe_started", "script": name, "sha256": sha})
+        else:
+            old_sha = str(st.get("file_sha256") or "")
+            if old_sha and sha and old_sha != sha:
+                old_status = str(st.get("status") or "observing")
+                st["status"] = "observing"
+                st["file_sha256"] = sha
+                st["consecutive_pass_hours"] = 0
+                st["observed_live_runs"] = 0
+                st["observing_since_ts"] = now
+                st["graduated_at"] = None
+                st["last_status"] = None
+                st["last_metrics"] = None
+                state_changed = True
+                events.append(
+                    {
+                        "ts": now_iso,
+                        "type": "sha_changed_observe",
+                        "script": name,
+                        "old_sha256": old_sha,
+                        "new_sha256": sha,
+                        "previous_status": old_status,
+                    }
+                )
+            elif sha and old_sha != sha:
+                st["file_sha256"] = sha
+                state_changed = True
+            if st.get("status") not in ("observing", "graduated"):
+                st["status"] = "observing"
+                st["observing_since_ts"] = now
+                st["consecutive_pass_hours"] = 0
+                st["observed_live_runs"] = 0
+                state_changed = True
+        st["policy"] = dict(spec["policy"])
+
+        if st.get("status") == "graduated":
+            probe_results.append(_skipped_graduated_result(spec, st, sha))
+            continue
+
+        since_candidates = [
+            float(x)
+            for x in (st.get("last_observed_log_ts"), st.get("observing_since_ts"))
+            if isinstance(x, (int, float))
+        ]
+        since_ts = max(since_candidates) if since_candidates else now
+        probe_fn = PROBES.get(spec["probe"])
+        if probe_fn is None:
+            result = _probe_error_result(ProbeError(f"unknown probe: {spec['probe']}"))
+        else:
+            try:
+                result = probe_fn(runtime, spec, settings, now, since_ts, cmd_runner, env)
+            except Exception as exc:  # noqa: BLE001
+                result = _probe_error_result(exc)
+        result["name"] = name
+        result["state"] = "observing"
+        result["sha256"] = sha
+        result.setdefault("skipped", False)
+        live_runs_new = int(result.pop("live_runs_new", 0) or 0)
+        last_log_ts = result.pop("last_log_ts", None)
+        if isinstance(last_log_ts, (int, float)):
+            prev_ts = st.get("last_observed_log_ts")
+            st["last_observed_log_ts"] = max(float(prev_ts), float(last_log_ts)) if isinstance(prev_ts, (int, float)) else float(last_log_ts)
+        st["last_audit_at"] = now_iso
+        st["last_status"] = result["status"]
+        st["last_metrics"] = {
+            "status": result["status"],
+            "recall_pct": result.get("recall_pct"),
+            "miss_count": result.get("miss_count"),
+            "run_ok_rate": result.get("run_ok_rate"),
+            "effectiveness_metric": result.get("effectiveness_metric"),
+            "issue_codes": result.get("issue_codes", []),
+        }
+        _append_history(st, result, now, now_iso)
+        state_changed = True
+        if result["status"] == "PASS":
+            st["consecutive_pass_hours"] = _parse_int(st.get("consecutive_pass_hours")) + 1
+            st["observed_live_runs"] = _parse_int(st.get("observed_live_runs")) + max(0, live_runs_new)
+            policy = spec["policy"]
+            if (
+                st["consecutive_pass_hours"] >= _parse_int(policy.get("min_pass_hours"))
+                and st["observed_live_runs"] >= _parse_int(policy.get("min_live_runs"))
+            ):
+                st["status"] = "graduated"
+                st["graduated_at"] = now_iso
+                newly_graduated.append(name)
+                result["state"] = "graduated"
+                result["graduated_now"] = True
+                events.append(
+                    {
+                        "ts": now_iso,
+                        "type": "graduated",
+                        "script": name,
+                        "consecutive_pass_hours": st["consecutive_pass_hours"],
+                        "observed_live_runs": st["observed_live_runs"],
+                    }
+                )
+        else:
+            st["consecutive_pass_hours"] = 0
+            st["observed_live_runs"] = 0
+        probe_results.append(result)
+
+    issues = [
+        r
+        for r in probe_results
+        if r.get("state") == "observing" and r.get("status") in ("WARN", "FAIL") and not r.get("skipped")
+    ]
+    alert_required = bool(issues or newly_graduated)
+    alert_signature = ""
+    alert_components: list[str] = []
+    if alert_required:
+        for r in sorted(issues, key=lambda x: x["name"]):
+            codes = ",".join(r.get("issue_codes") or []) or "issue"
+            alert_components.append(f"{r['name']}:{r['status']}:{codes}")
+        for name in sorted(newly_graduated):
+            alert_components.append(f"graduate:{name}")
+        alert_signature = hashlib.sha256("|".join(alert_components).encode("utf-8")).hexdigest()[:16]
+
+    cooldowns = state["alert_cooldowns"]
+    cooldown_hours = float(settings["alert_cooldown_hours"])
+    alert_sent = False
+    alert_deduped = False
+    alert_preview = ""
+    alert_error = ""
+    if alert_required:
+        alert_preview = build_alert_body(runtime, probe_results, issues, newly_graduated, now_iso)
+        last_sent = _parse_float(cooldowns.get(alert_signature), 0.0)
+        if last_sent and (now - last_sent) < cooldown_hours * 3600.0:
+            alert_deduped = True
+        elif live:
+            sent, detail = send_handoff(
+                runtime,
+                env,
+                issues,
+                newly_graduated,
+                alert_preview,
+                cmd_runner,
+            )
+            alert_sent = sent
+            if sent:
+                cooldowns[alert_signature] = now
+                state_changed = True
+                events.append(
+                    {
+                        "ts": now_iso,
+                        "type": "alert_sent",
+                        "signature": alert_signature,
+                        "components": alert_components,
+                    }
+                )
+            else:
+                alert_error = detail
+                events.append(
+                    {
+                        "ts": now_iso,
+                        "type": "alert_send_failed",
+                        "signature": alert_signature,
+                        "detail": detail,
+                    }
+                )
+        # prune stale cooldowns
+        cutoff = now - 7 * 86400
+        for sig in list(cooldowns.keys()):
+            if _parse_float(cooldowns.get(sig), 0.0) < cutoff:
+                cooldowns.pop(sig, None)
+
+    state["version"] = STATE_VERSION
+    state["updated_at"] = now_iso
+    if events:
+        state["events"] = (_list(state.get("events")) + events)[-100:]
+
+    overall = "ALERT" if issues or newly_graduated else "OK"
+    report = {
+        "ok": True,
+        "mode": "live" if live else "dry-run",
+        "timestamp": now_iso,
+        "overall": overall,
+        "scripts": probe_results,
+        "issues": [
+            {"name": r["name"], "status": r["status"], "issues": r.get("issues", [])} for r in issues
+        ],
+        "newly_graduated": newly_graduated,
+        "events": events,
+        "alert_required": alert_required,
+        "alert_signature": alert_signature,
+        "alert_components": alert_components,
+        "alert_sent": alert_sent,
+        "alert_deduped": alert_deduped,
+        "alert_error": alert_error,
+        "alert_preview": alert_preview if alert_required else "",
+        "state_changed": state_changed,
+    }
+    if live:
+        report["log_text"] = format_log_entry(report, verbose=False)
+        if state_changed:
+            save_state_atomic(settings["state_file"], state)
+        write_log_if_needed(report["log_text"], settings["log_file"])
+    return report
+
+
+def build_alert_body(
+    runtime: dict[str, Any],
+    results: list[dict[str, Any]],
+    issues: list[dict[str, Any]],
+    newly_graduated: list[str],
+    now_iso: str,
+) -> str:
+    settings = runtime["settings"]
+    max_samples = int(settings["max_alert_samples"])
+    lines: list[str] = [
+        f"脚本效果审查报告（0-Token 小时审查，{now_iso}）",
+        "",
+    ]
+    if issues:
+        lines.append(f"## 异常脚本（{len(issues)}）")
+        for r in sorted(issues, key=lambda x: x["name"]):
+            recall = r.get("recall_pct")
+            recall_s = f"{recall:.1f}%" if isinstance(recall, (int, float)) else "N/A"
+            run_ok = r.get("run_ok_rate")
+            run_ok_s = f"{run_ok * 100:.0f}%" if isinstance(run_ok, (int, float)) else "N/A"
+            lines.append(f"### {r['name']} — {r['status']}")
+            lines.append(
+                f"- 效果命中率 recall={recall_s}；漏网 miss={r.get('miss_count', 0)}；"
+                f"运行成功率 run_ok_rate={run_ok_s}"
+            )
+            lines.append(f"- 指标：{r.get('effectiveness_metric', '')}")
+            for issue in r.get("issues") or []:
+                lines.append(f"- 问题：{issue}")
+            samples = r.get("samples") or []
+            for sample in samples[:max_samples]:
+                lines.append(f"  - 样本：{json.dumps(sample, ensure_ascii=False)[:320]}")
+            if len(samples) > max_samples:
+                lines.append(f"  - ... 其余 {len(samples) - max_samples} 条样本见台账日志")
+            lines.append(f"- 建议修复方向：{suggest_fix(r)}")
+            lines.append("")
+    if newly_graduated:
+        lines.append(f"## 稳定毕业（{len(newly_graduated)}）")
+        for name in newly_graduated:
+            lines.append(
+                f"- {name}: 已稳定毕业、撤除小时观察，转入每日复盘抽检"
+                "（源码 sha256 变化或 --observe 可自动/手动重开观察）"
+            )
+        lines.append("")
+    lines.append("本报告由 cron-effectiveness-audit 自动发送；无异常时每小时仅写台账、不唤醒模型。")
+    return "\n".join(lines) + "\n"
+
+
+def suggest_fix(result: dict[str, Any]) -> str:
+    codes = set(result.get("issue_codes") or [])
+    name = result.get("name", "")
+    tips: list[str] = []
+    if "stale_residual" in codes:
+        tips.append("检查清理保护红线（owner/自动化/open item/refused 原因）是否过保护，并复测残留对话清理")
+    if "mis_kill" in codes:
+        tips.append("立即核查清理误杀 Home 或直接挂未结案 Item 的对话，收紧清理条件")
+    if "hook_escape_spike" in codes:
+        tips.append("为 Top 大输出工具补/扩降噪 Hook（spool 或切片读取），优先处理样本中的命令/文件")
+    if "stale_watch" in codes:
+        tips.append("检查滞留 watch 的轮询状态与超时告警，必要时手动清理或重注册")
+    if "escape_automation" in codes:
+        tips.append("禁用仍启用中的常规 CI --once 轮询自动化，统一改走 ci_watch 守护")
+    if "log_errors" in codes or "consecutive_errors" in codes:
+        tips.append("排查对应 cron 日志报错并修复后观察连续通过")
+    if "missed_run" in codes or "log_stale" in codes:
+        tips.append("核查 crontab 调度/时区/锁占用，补跑漏掉窗口并确认日志新鲜")
+    if "unreported_anomaly" in codes:
+        tips.append("核对实时 stalled/支出红线是否应由最近一轮门控告警，必要时补报或调整窗口")
+    if "facts_missing" in codes or "facts_stale" in codes or "missing_receipt" in codes:
+        tips.append("核对 Stage 1 事实包与三 Bot 回执文件是否按时落盘，修复采集或征集链路")
+    if "collect_failure" in codes:
+        tips.append("查看 Stage 1 采集失败原因并重跑")
+    if "untracked" in codes or "missing" in codes or "rollback_or_push_failure" in codes:
+        tips.append("核对同步清单与同步日志，处理未登记/缺失文件或回滚失败原因")
+    if "probe_error" in codes:
+        tips.append(f"检查 {name} 探针依赖的 CLI/文件是否可用")
+    if not tips:
+        tips.append("查看台账日志样本并修复对应异常")
+    return "；".join(tips)
+
+
+def send_handoff(
+    runtime: dict[str, Any],
+    env: dict[str, str],
+    issues: list[dict[str, Any]],
+    newly_graduated: list[str],
+    body: str,
+    runner: Callable[..., tuple[int, str, str]],
+) -> tuple[bool, str]:
+    settings = runtime["settings"]
+    if issues:
+        names = ",".join(sorted(r["name"] for r in issues))
+        subject = f"脚本效果审查告警：{names}"
+    else:
+        subject = f"脚本稳定毕业汇总：{','.join(sorted(newly_graduated))}"
+    fd, tmp_path = tempfile.mkstemp(prefix="orca_cron_effectiveness_", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        cmd = [
+            settings["orca_bin"],
+            "orchestration",
+            "send",
+            "--from",
+            ORCA_FROM_HANDLE,
+            "--to",
+            settings["alert_target"],
+            "--chat",
+            "new",
+            "--type",
+            "handoff",
+            "--subject",
+            subject,
+            "--body-file",
+            tmp_path,
+            "--json",
+        ]
+        rc, out, err = runner(cmd, timeout=30, env=env)
+        if rc != 0:
+            return False, f"rc={rc}: {(err or out).strip()[:300]}"
+        try:
+            parsed = json.loads(out) if out and out.strip() else None
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("ok") is False:
+            return False, f"ok=false: {json.dumps(parsed, ensure_ascii=False)[:300]}"
+        return True, out.strip()[:300]
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Reporting / status / admin
+# ---------------------------------------------------------------------------
+
+
+def format_log_entry(report: dict[str, Any], *, verbose: bool = False) -> str:
+    results = report.get("scripts") or []
+    observing = [r for r in results if r.get("state") == "observing" and not r.get("skipped")]
+    pass_n = sum(1 for r in observing if r["status"] == "PASS")
+    warn_n = sum(1 for r in observing if r["status"] == "WARN")
+    fail_n = sum(1 for r in observing if r["status"] == "FAIL")
+    lines = [
+        f"[{report['timestamp']}] [{SOURCE_TAG}] mode={report['mode']} overall={report['overall']} "
+        f"observing={sum(1 for r in results if r.get('state') == 'observing')} "
+        f"graduated={sum(1 for r in results if r.get('state') == 'graduated')} "
+        f"pass={pass_n} warn={warn_n} fail={fail_n} "
+        f"alerts_sent={1 if report.get('alert_sent') else 0} "
+        f"alert_deduped={1 if report.get('alert_deduped') else 0} "
+        f"alert_required={1 if report.get('alert_required') else 0}"
+    ]
+    for r in results:
+        recall = r.get("recall_pct")
+        recall_s = f"{recall:.1f}%" if isinstance(recall, (int, float)) else "N/A"
+        run_ok = r.get("run_ok_rate")
+        run_ok_s = f"{run_ok * 100:.0f}%" if isinstance(run_ok, (int, float)) else "N/A"
+        skipped_s = " skipped=sha_unchanged" if r.get("skipped") else ""
+        lines.append(
+            f"  - {r['name']}: state={r.get('state')} status={r['status']}{skipped_s} "
+            f"recall={recall_s} miss={r.get('miss_count', 0)} run_ok={run_ok_s} "
+            f"metric={r.get('effectiveness_metric', '')}"
+        )
+        if verbose:
+            for issue in r.get("issues") or []:
+                lines.append(f"      ISSUE: {issue}")
+            for sample in r.get("samples") or []:
+                lines.append(f"      SAMPLE: {json.dumps(sample, ensure_ascii=False)[:400]}")
+    for ev in report.get("events") or []:
+        if ev.get("type") in ("graduated", "sha_changed_observe", "observe_started"):
+            lines.append(f"  EVENT {ev.get('type')} script={ev.get('script')}")
+    if report.get("alert_error"):
+        lines.append(f"  ERROR: alert send failed: {report['alert_error']}")
+    if report.get("mode") == "dry-run" and report.get("alert_required"):
+        lines.append(f"  ALERT_PREVIEW_SIGNATURE: {report.get('alert_signature')}")
+        if verbose and report.get("alert_preview"):
+            for line in report["alert_preview"].splitlines():
+                lines.append(f"  | {line}")
+    return "\n".join(lines) + "\n"
+
+
+def build_status_report(runtime: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+    settings = runtime["settings"]
+    now = now_ts if now_ts is not None else time.time()
+    state = load_state(settings["state_file"])
+    scripts_state = state["scripts"]
+    rows: list[dict[str, Any]] = []
+    for spec in runtime["scripts"]:
+        name = spec["name"]
+        st = _dict(scripts_state.get(name))
+        sha = compute_script_sha256(spec["paths"])
+        history = [h for h in _list(st.get("history")) if isinstance(h, dict)]
+        recent = [
+            h
+            for h in history
+            if isinstance(h.get("ts_epoch"), (int, float)) and float(h["ts_epoch"]) >= now - 86400
+        ]
+        recalls = [float(h["recall_pct"]) for h in recent if isinstance(h.get("recall_pct"), (int, float))]
+        misses = [int(h.get("miss_count") or 0) for h in recent]
+        pass_count = sum(1 for h in recent if h.get("status") == "PASS")
+        trend = "no_data"
+        if len(misses) >= 2:
+            mid = len(misses) // 2
+            first_avg = sum(misses[:mid]) / max(1, mid)
+            second_avg = sum(misses[mid:]) / max(1, len(misses) - mid)
+            if second_avg < first_avg - 0.5:
+                trend = "improving"
+            elif second_avg > first_avg + 0.5:
+                trend = "worsening"
+            else:
+                trend = "stable"
+        elif misses:
+            trend = "stable"
+        last_metrics = _dict(st.get("last_metrics"))
+        rows.append(
+            {
+                "name": name,
+                "state": st.get("status") or "observing",
+                "sha256": sha or st.get("file_sha256") or "",
+                "consecutive_pass_hours": _parse_int(st.get("consecutive_pass_hours")),
+                "observed_live_runs": _parse_int(st.get("observed_live_runs")),
+                "last_status": st.get("last_status"),
+                "last_checked_at": st.get("last_audit_at"),
+                "graduated_at": st.get("graduated_at"),
+                "policy": spec["policy"],
+                "trend_24h": {
+                    "samples": len(recent),
+                    "pass_rate": round(pass_count / len(recent), 4) if recent else None,
+                    "avg_recall_pct": round(sum(recalls) / len(recalls), 1) if recalls else None,
+                    "min_recall_pct": round(min(recalls), 1) if recalls else None,
+                    "miss_total": sum(misses) if misses else 0,
+                    "miss_latest": misses[-1] if misses else None,
+                    "miss_trend": trend,
+                    "last_effectiveness_metric": last_metrics.get("effectiveness_metric"),
+                    "last_run_ok_rate": last_metrics.get("run_ok_rate"),
+                    "last_status": last_metrics.get("status"),
+                },
+            }
+        )
+    observing = sum(1 for r in rows if r["state"] == "observing")
+    graduated = sum(1 for r in rows if r["state"] == "graduated")
+    all_recalls = [
+        r["trend_24h"]["avg_recall_pct"]
+        for r in rows
+        if isinstance(r["trend_24h"]["avg_recall_pct"], (int, float))
+    ]
+    summary = {
+        "total": len(rows),
+        "observing": observing,
+        "graduated": graduated,
+        "pass": sum(1 for r in rows if r.get("last_status") == "PASS"),
+        "warn": sum(1 for r in rows if r.get("last_status") == "WARN"),
+        "fail": sum(1 for r in rows if r.get("last_status") == "FAIL"),
+        "avg_recall_pct_24h": round(sum(all_recalls) / len(all_recalls), 1) if all_recalls else None,
+        "miss_total_24h": sum(r["trend_24h"]["miss_total"] for r in rows),
+    }
+    return {
+        "ok": True,
+        "mode": "status",
+        "generated_at": _now_iso(now),
+        "state_file": settings["state_file"],
+        "summary": summary,
+        "scripts": rows,
+    }
+
+
+def format_status_text(report: dict[str, Any]) -> str:
+    summary = report["summary"]
+    lines = [
+        f"脚本效果观察状态（{report['generated_at']}）",
+        f"- 总计 {summary['total']}：observing={summary['observing']} graduated={summary['graduated']} "
+        f"PASS={summary['pass']} WARN={summary['warn']} FAIL={summary['fail']} "
+        f"24h avg recall={summary['avg_recall_pct_24h']} miss_total={summary['miss_total_24h']}",
+    ]
+    for row in report["scripts"]:
+        t = row["trend_24h"]
+        recall_s = f"{t['avg_recall_pct']:.1f}%" if isinstance(t.get("avg_recall_pct"), (int, float)) else "N/A"
+        lines.append(
+            f"- {row['name']}: state={row['state']} last={row['last_status']} "
+            f"pass_hours={row['consecutive_pass_hours']} live_runs={row['observed_live_runs']} "
+            f"24h_recall={recall_s} miss_total={t['miss_total']} trend={t['miss_trend']} "
+            f"metric={t.get('last_effectiveness_metric') or '-'}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def handle_admin(
+    runtime: dict[str, Any],
+    *,
+    observe: str | None,
+    graduate: str | None,
+    live: bool,
+    now_ts: float | None = None,
+) -> tuple[int, dict[str, Any]]:
+    settings = runtime["settings"]
+    now = now_ts if now_ts is not None else time.time()
+    now_iso = _now_iso(now)
+    by_name = {spec["name"]: spec for spec in runtime["scripts"]}
+    target_name = observe or graduate
+    if target_name not in by_name:
+        return 2, {
+            "ok": False,
+            "error": f"unknown script: {target_name}",
+            "scripts": sorted(by_name.keys()),
+        }
+    spec = by_name[target_name]
+    state = load_state(settings["state_file"])
+    st = _dict(state["scripts"].get(target_name))
+    sha = compute_script_sha256(spec["paths"])
+    if not st:
+        st = _new_script_state(spec, sha, now)
+    action = "observe" if observe else "graduate"
+    if action == "observe":
+        st["status"] = "observing"
+        st["consecutive_pass_hours"] = 0
+        st["observed_live_runs"] = 0
+        st["observing_since_ts"] = now
+        st["graduated_at"] = None
+        st["last_status"] = None
+        st["last_metrics"] = None
+        event = {"ts": now_iso, "type": "manual_observe", "script": target_name}
+    else:
+        st["status"] = "graduated"
+        st["graduated_at"] = now_iso
+        event = {"ts": now_iso, "type": "manual_graduate", "script": target_name}
+    st["file_sha256"] = sha or st.get("file_sha256") or ""
+    st["policy"] = dict(spec["policy"])
+    state["scripts"][target_name] = st
+    state["version"] = STATE_VERSION
+    state["updated_at"] = now_iso
+    state["events"] = (_list(state.get("events")) + [event])[-100:]
+    log_text = (
+        f"[{now_iso}] [{SOURCE_TAG}] mode={'live' if live else 'dry-run'} admin={action} "
+        f"script={target_name} status={st['status']} sha256={st['file_sha256'][:12]}\n"
+    )
+    if live:
+        save_state_atomic(settings["state_file"], state)
+        write_log_if_needed(log_text, settings["log_file"])
+    return 0, {
+        "ok": True,
+        "mode": "live" if live else "dry-run",
+        "action": action,
+        "script": target_name,
+        "state": st["status"],
+        "sha256": st["file_sha256"],
+        "log_text": log_text,
+        "applied": bool(live),
+    }
+
+
+def write_log_if_needed(text: str, log_file: str) -> None:
+    if not log_file:
+        return
+    os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
+    try:
+        stdout_stat = os.fstat(sys.stdout.fileno())
+        if os.path.exists(log_file):
+            log_stat = os.stat(log_file)
+            if (stdout_stat.st_dev, stdout_stat.st_ino) == (log_stat.st_dev, log_stat.st_ino):
+                return
+    except Exception:
+        pass
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _acquire_lock(lock_file: str):
+    try:
+        os.makedirs(os.path.dirname(lock_file) or "/tmp", exist_ok=True)
+        handle = open(lock_file, "a+", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        return None, f"cannot open lock {lock_file}: {exc}"
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return False, "locked"
+    except Exception as exc:  # noqa: BLE001
+        handle.close()
+        return None, f"cannot acquire lock: {exc}"
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{os.getpid()}\n")
+        handle.flush()
+    except Exception:
+        pass
+    return handle, ""
+
+
+def _release_lock(handle) -> None:
+    if not handle:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--dry-run", action="store_true", help="Read-only preview (default)")
+    mode_group.add_argument("--live", action="store_true", help="Write state/log and send handoff on issues")
+    parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
+    parser.add_argument("--verbose", action="store_true", help="Include issue/sample details in text output")
+    parser.add_argument("--status", action="store_true", help="Read-only observation status summary")
+    admin_group = parser.add_mutually_exclusive_group()
+    admin_group.add_argument("--observe", metavar="SCRIPT", help="Manually re-open hourly observation for SCRIPT")
+    admin_group.add_argument("--graduate", metavar="SCRIPT", help="Manually graduate SCRIPT (hourly probe off)")
+    parser.add_argument("--window-hours", type=float, default=None, help="Hook transcript lookback window in hours")
+    parser.add_argument("--hook-threshold-bytes", type=int, default=None, help="Hook large-output threshold bytes")
+    parser.add_argument("--cleanup-idle-hours", type=float, default=None, help="Stale residual idle threshold hours")
+    parser.add_argument("--state-file", default=None)
+    parser.add_argument("--log-file", default=None)
+    parser.add_argument("--lock-file", default=None)
+    args = parser.parse_args(argv)
+    live = bool(args.live)
+
+    profile = load_profile()
+    runtime = resolve_runtime(profile, args)
+    settings = runtime["settings"]
+
+    if args.status:
+        if args.observe or args.graduate:
+            sys.stderr.write("--status cannot be combined with --observe/--graduate\n")
+            return 2
+        report = build_status_report(runtime)
+        if args.json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(format_status_text(report))
+        return 0
+
+    if args.observe or args.graduate:
+        lock_handle = None
+        if live:
+            lock_handle, lock_err = _acquire_lock(settings["lock_file"])
+            if lock_handle is False:
+                msg = f"[{_now_iso()}] [{SOURCE_TAG}] skipped: another instance holds {settings['lock_file']}\n"
+                sys.stdout.write(msg)
+                write_log_if_needed(msg, settings["log_file"])
+                return 0
+            if lock_handle is None:
+                sys.stderr.write(f"{lock_err}\n")
+                return 1
+        try:
+            rc, payload = handle_admin(
+                runtime,
+                observe=args.observe,
+                graduate=args.graduate,
+                live=live,
+            )
+        finally:
+            _release_lock(lock_handle)
+        if rc != 0:
+            sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            return rc
+        if args.json:
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(payload["log_text"])
+        return 0
+
+    lock_handle = None
+    if live:
+        lock_handle, lock_err = _acquire_lock(settings["lock_file"])
+        if lock_handle is False:
+            msg = f"[{_now_iso()}] [{SOURCE_TAG}] skipped: another instance holds {settings['lock_file']}\n"
+            sys.stdout.write(msg)
+            write_log_if_needed(msg, settings["log_file"])
+            return 0
+        if lock_handle is None:
+            sys.stderr.write(f"{lock_err}\n")
+            return 1
+    try:
+        report = run_audit(runtime, live=live)
+    finally:
+        _release_lock(lock_handle)
+    if args.json:
+        printable = {k: v for k, v in report.items() if k != "log_text"}
+        sys.stdout.write(json.dumps(printable, ensure_ascii=False, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_log_entry(report, verbose=args.verbose))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

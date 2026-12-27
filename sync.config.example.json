@@ -169,11 +169,19 @@
         "cron_daily_stage1.py",
         "collect_daily_facts.py",
         "calibrate_canary.py",
-        "cron_sync_setups.py"
+        "cron_sync_setups.py",
+        "audit_cron_effectiveness.py"
       ],
       "exclude": [
         "tests/**"
       ]
+    },
+    {
+      "name": "utility-bot-audit-test",
+      "source": "~/.orca/bots/<utility-bot>/scripts/tests/test_audit_cron_effectiveness.py",
+      "target": "ops-scripts/tests/test_audit_cron_effectiveness.py",
+      "kind": "file",
+      "mode": "mirror"
     },
     {
       "name": "utility-bot-tests",

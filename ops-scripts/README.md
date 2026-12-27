@@ -10,8 +10,9 @@ Zero-token local operation, review-evidence and reporting scripts for the Orca +
 | `calibrate_canary.py` | Periodic canary health calibration for gray-release routing: alerts on low cache-hit rate, high error rate, or expired observation window; stays quiet (`STATUS=OK` + `NO_REPLY`) when healthy. Supports rotated `usage-*.jsonl.gz` archives |
 | `cron_cleanup_chats.py` | 6-hour sub-chat cleanup + stalled-loop scan gate: runs the stalled-loop detector, alerts planner when findings exist, protects chats referenced by findings, enforces 5 protection redlines and 3 cleanup rules, and closes stale chats in batches of `<=100` only in `--live` mode |
 | `cron_canary_gate.py` | 4-hour canary calibration + stalled-loop scan gate: checks rollback redlines, G1–G4 promotion thresholds, primary-pool 4h spend, observation-window expiry and stalled loops; sends one structured alert to Utility Home only when a redline hits, otherwise logs silently |
-| `cron_daily_stage1.py` | Local daily-review Stage 1 replacement: runs `collect_daily_facts.py`, appends stalled-loop, relay-health and review-doc facts, then sends one handoff each to planner and lead in parallel; aborts without sending if collection fails or output is empty |
+| `cron_daily_stage1.py` | Local daily-review Stage 1 replacement: runs `collect_daily_facts.py`, appends stalled-loop, relay-health, review-doc facts and a read-only cron effectiveness status section (failure never blocks Stage 1), then sends one handoff each to planner and lead in parallel; aborts without sending if collection fails or output is empty |
 | `cron_sync_setups.py` | Layer-4 zero-token auto-sync watchdog for the public setups repository: default `--dry-run`, cron `--live`; flock, safe `PATH`, parent `ORCA_*` scrub, clean-`main`/`HEAD==origin/main` guard, `--check-drift --json`; silent when clean, handoff on untracked/diff-only/missing, and for known mirror/transform changes runs sync + light tests + py_compile + public-safety audit + git identity check, then commits and pushes `origin main` (never force), verifies local/remote SHA, and rolls back + alerts on any failure; optional `--notify-on-push` (default off) |
+| `audit_cron_effectiveness.py` | Hourly zero-token effectiveness auditor and stable-graduation observer: probes managed cron scripts for real hit rate (cleanup recall/miss samples/mis-kill check, CI watch staleness and escaped polling automations, canary freshness and live anomalies, patrol wake/skip/errors/missed slots, Hook >threshold output escapes, Stage 1 facts/receipts, sync drift and rollback/push failures); per-script `observing`/`graduated` state machine with sha256 auto-reopen, consecutive-pass auto-graduation, silent ledger when healthy, and 2h-deduped handoff on WARN/FAIL or new graduation; default `--dry-run`, supports `--status --json`, `--observe`, `--graduate` |
 | `ci_watch.py` | Generic 0-Token CI / MR observer replacing high-frequency `--once` LLM polling. Subcommands `add`, `remove`, `list`, `poll`; built-in `github` (via `gh`) and generic `cli` command providers plus external plugin auto-loading from `~/.orca/local-providers/ci_watch_*.py` (override `ORCA_CI_WATCH_PROVIDERS_DIR`); atomic state, non-blocking flock, dry-run poll default, one handoff on terminal state, fail-safe retain on transient errors |
 | `prep_review_pack.py` | Read-only zero-LLM `BASE..HEAD` review evidence and pre-entry gate: diff stats, changed files, architecture/neighbor hints, `repomap` and optional static-review evidence packed into `review-pack.md` (`<=12 KB`); `--mode full|incremental`; exit `0` pass, `2` reject, `1` error |
 | `extract_handoff_card.py` | Zero-token Handoff Card extractor from a Claude Code `.jsonl` transcript (`<= 40` lines: goal, modified files, commits, passed/failed checks, key decisions, next step, raw transcript pointer) |
@@ -36,7 +37,7 @@ Every machine-specific path or command has a CLI flag with an environment-variab
 
 Pass `--skip-orca` when only Magpie usage aggregation is needed (offline or CI-friendly). The scripts still run if the Magpie or Orca CLI is missing; those sections simply show `(empty or skipped)`.
 
-Machine-specific defaults for the shared scripts are loaded from `~/.orca/local-profile.json` (override `ORCA_LOCAL_PROFILE`); environment variables and CLI flags still take precedence where supported. `ci_watch.py` loads private provider plugins from `~/.orca/local-providers/ci_watch_*.py` (override `ORCA_CI_WATCH_PROVIDERS_DIR`); plugins expose a `PROVIDERS` mapping and normalize CI data into the public schema, so no internal CI adapter is committed here. `cron_sync_setups.py` reads its repository/config/lock path, utility-bot target and expected git identity from the same local profile.
+Machine-specific defaults for the shared scripts are loaded from `~/.orca/local-profile.json` (override `ORCA_LOCAL_PROFILE`); environment variables and CLI flags still take precedence where supported. `ci_watch.py` loads private provider plugins from `~/.orca/local-providers/ci_watch_*.py` (override `ORCA_CI_WATCH_PROVIDERS_DIR`); plugins expose a `PROVIDERS` mapping and normalize CI data into the public schema, so no internal CI adapter is committed here. `cron_sync_setups.py` reads its repository/config/lock path, utility-bot target and expected git identity from the same local profile. `audit_cron_effectiveness.py` reads its state/log/lock paths, managed script paths, log locations, patrol schedules, thresholds and alert target from the `effectiveness_audit` section of the same profile; public defaults are generic and contain no machine-specific paths or bot names.
 
 Cron scripts also honor `ORCA_ROOT`, `ORCA_UTILITY_BOT_DIR`, `ORCA_PLANNER_BOT_DIR`, `ORCA_LEAD_BOT_DIR`, `ORCA_ARCHIVE_DIR`, `STALL_DETECTOR_SCRIPT`, `ORCA_CLEANUP_LOG`, `ORCA_CANARY_GATE_LOG`, `ORCA_STAGE1_LOG`, `CANARY_OBS_END`, `CI_WATCH_STATE_FILE`, `CI_WATCH_LOG_FILE` and `CI_WATCH_PROVIDER_CONFIG`. Each cron script accepts `--dry-run` (default) / `--live`, and `--live` is required for external side effects; the cleanup/canary/stage1 gates also accept `--log-file`, `--lock-file` and `--json`.
 
@@ -100,6 +101,8 @@ Preview a cron gate before enabling side effects:
 python3 ops-scripts/cron_cleanup_chats.py --dry-run --json
 python3 ops-scripts/cron_canary_gate.py --dry-run --json
 python3 ops-scripts/cron_daily_stage1.py --dry-run --date 2026-01-15 --json
+python3 ops-scripts/audit_cron_effectiveness.py --dry-run --verbose
+python3 ops-scripts/audit_cron_effectiveness.py --status --json
 ```
 
 Build a review evidence pack and extract a handoff card:
@@ -180,6 +183,9 @@ ORCA_CLI_COMMAND=/opt/orca/cli/bin/orca
 
 # Layer-4 auto-sync watchdog (23:25 local time; default dry-run, --live enables sync)
 25 23 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_sync_setups.py --live >> /tmp/orca-cron-sync-setups.log 2>&1
+
+# Hourly effectiveness audit + stable-graduation observer (silent ledger when healthy)
+30 * * * * /usr/bin/python3 /opt/orca/ops-scripts/audit_cron_effectiveness.py --live >> /tmp/orca-cron-effectiveness.log 2>&1
 ```
 
 ## Tests

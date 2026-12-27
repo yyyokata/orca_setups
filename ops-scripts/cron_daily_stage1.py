@@ -92,7 +92,16 @@ else:
 COLLECT_TIMEOUT_S = 300
 STALL_TIMEOUT_S = 120
 SEND_TIMEOUT_S = 30
+EFFECTIVENESS_TIMEOUT_S = 30
 MAX_FINDINGS_IN_APPENDIX = 20
+_EFFECTIVENESS_CFG = _PROFILE.get("effectiveness_audit") if isinstance(_PROFILE.get("effectiveness_audit"), dict) else {}
+EFFECTIVENESS_AUDIT_SCRIPT = os.environ.get(
+    "EFFECTIVENESS_AUDIT_SCRIPT",
+    str(
+        _EFFECTIVENESS_CFG.get("script_path")
+        or os.path.join(os.path.dirname(os.path.abspath(__file__)), "audit_cron_effectiveness.py")
+    ),
+)
 
 CST = dt.timezone(dt.timedelta(hours=8))
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -283,6 +292,70 @@ def collect_relay_health(
     return out
 
 
+def collect_effectiveness_status(
+    env: dict[str, str],
+    *,
+    audit_script: str = EFFECTIVENESS_AUDIT_SCRIPT,
+    timeout: int = EFFECTIVENESS_TIMEOUT_S,
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> dict[str, Any]:
+    """Read-only summary of audit_cron_effectiveness.py --status --json.
+
+    Never raises and never affects the Stage 1 main flow.
+    """
+    try:
+        if not audit_script or not os.path.isfile(audit_script):
+            return {
+                "status": "unavailable",
+                "detail": f"audit script not found: {audit_script}",
+                "summary": {},
+                "scripts": [],
+            }
+        cmd = [
+            sys.executable or "/usr/bin/python3",
+            audit_script,
+            "--status",
+            "--json",
+        ]
+        rc, out, err = cmd_runner(cmd, timeout=timeout, env=env)
+        if rc != 0:
+            return {
+                "status": "unavailable",
+                "detail": f"rc={rc}: {(err or out).strip()[:240] or '(no output)'}",
+                "summary": {},
+                "scripts": [],
+            }
+        try:
+            data = json.loads(out)
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "detail": f"invalid JSON: {exc}",
+                "summary": {},
+                "scripts": [],
+            }
+        if not isinstance(data, dict) or not isinstance(data.get("scripts"), list):
+            return {
+                "status": "unavailable",
+                "detail": "status JSON missing scripts list",
+                "summary": {},
+                "scripts": [],
+            }
+        return {
+            "status": "ok",
+            "generated_at": data.get("generated_at"),
+            "summary": data.get("summary") if isinstance(data.get("summary"), dict) else {},
+            "scripts": data["scripts"],
+        }
+    except Exception as exc:  # noqa: BLE001 - summary must never break Stage 1
+        return {
+            "status": "unavailable",
+            "detail": str(exc)[:240],
+            "summary": {},
+            "scripts": [],
+        }
+
+
 def list_today_review_docs(
     date_str: str,
     *,
@@ -339,6 +412,7 @@ def format_appendix(
     review_docs: list[dict[str, Any]],
     *,
     generated_at: str,
+    effectiveness: dict[str, Any] | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append("")
@@ -408,6 +482,34 @@ def format_appendix(
             lines.append(f"- `{d['path']}`（{d['bot']}，{d['size']} B，mtime {d['mtime']}）")
     else:
         lines.append(f"- 当日（{date_str}）未检出新增/更新的 review 文档。")
+    lines.append("")
+    lines.append("### 10.4 脚本效果审查状态（audit_cron_effectiveness.py --status）")
+    lines.append("")
+    eff = effectiveness if isinstance(effectiveness, dict) else {"status": "unavailable", "detail": "not collected"}
+    if eff.get("status") == "ok":
+        es = eff.get("summary") if isinstance(eff.get("summary"), dict) else {}
+        avg_recall = es.get("avg_recall_pct_24h")
+        avg_recall_s = f"{avg_recall:.1f}%" if isinstance(avg_recall, (int, float)) else "N/A"
+        lines.append(
+            f"- 状态：ok；observing={es.get('observing')} graduated={es.get('graduated')} "
+            f"PASS={es.get('pass')} WARN={es.get('warn')} FAIL={es.get('fail')} "
+            f"24h 平均效果命中率 recall={avg_recall_s} miss_total={es.get('miss_total_24h')}"
+        )
+        for row in eff.get("scripts") or []:
+            if not isinstance(row, dict):
+                continue
+            trend = row.get("trend_24h") if isinstance(row.get("trend_24h"), dict) else {}
+            rec = trend.get("avg_recall_pct")
+            rec_s = f"{rec:.1f}%" if isinstance(rec, (int, float)) else "N/A"
+            lines.append(
+                f"  - {row.get('name')}: state={row.get('state')} last={row.get('last_status')} "
+                f"24h_recall={rec_s} miss_total={trend.get('miss_total', 0)} "
+                f"miss_trend={trend.get('miss_trend', 'no_data')} "
+                f"pass_hours={row.get('consecutive_pass_hours')} live_runs={row.get('observed_live_runs')}"
+            )
+    else:
+        lines.append(f"- 状态：**UNAVAILABLE**；{eff.get('detail') or 'unknown error'}")
+        lines.append("- 注意：效果审查摘要不可用，不影响 Stage 1 主流程。")
     lines.append("")
     return "\n".join(lines)
 
@@ -514,6 +616,7 @@ def execute_stage1(
     stall_script: str = STALL_SCRIPT,
     relay_health_path: str = RELAY_HEALTH_PATH,
     bot_dirs: tuple[tuple[str, str], ...] = BOT_DIRS,
+    effectiveness_script: str = EFFECTIVENESS_AUDIT_SCRIPT,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> dict[str, Any]:
     now = now_cst or dt.datetime.now(tz=CST)
@@ -538,6 +641,7 @@ def execute_stage1(
         "factsExistsBefore": os.path.isfile(facts_path),
         "stalled": {"status": "skipped_dry_run"} if not live else None,
         "relay": None,
+        "effectiveness": {"status": "skipped_dry_run"} if not live else None,
         "reviewDocs": [],
         "sends": [],
         "warnings": [],
@@ -605,8 +709,18 @@ def execute_stage1(
     if relay.get("status") != "ok":
         summary["warnings"].append(f"relay_health_{relay.get('status')}: {relay.get('detail')}")
 
+    effectiveness = collect_effectiveness_status(
+        env, audit_script=effectiveness_script, cmd_runner=cmd_runner
+    )
+    summary["effectiveness"] = effectiveness
+
     appendix = format_appendix(
-        date_str, stalled, relay, review_docs, generated_at=timestamp
+        date_str,
+        stalled,
+        relay,
+        review_docs,
+        generated_at=timestamp,
+        effectiveness=effectiveness,
     )
     try:
         append_text(facts_path, appendix)
@@ -668,12 +782,14 @@ def execute_stage1(
 def format_log_entry(summary: dict[str, Any]) -> str:
     stalled = summary.get("stalled") or {}
     relay = summary.get("relay") or {}
+    effectiveness = summary.get("effectiveness") or {}
     lines = [
         f"[{summary['timestamp']}] [cron_daily_stage1] mode={summary['mode']} ok={summary['ok']} "
         f"date={summary['date']} collect={summary['collectStatus']} "
         f"sendCount={summary['sendCount']} facts={summary['factsPath']} "
         f"stalled={stalled.get('status')}(findings={stalled.get('findingCount')}) "
-        f"relay={relay.get('status')} reviewDocs={len(summary.get('reviewDocs') or [])} "
+        f"relay={relay.get('status')} effectiveness={effectiveness.get('status')} "
+        f"reviewDocs={len(summary.get('reviewDocs') or [])} "
         f"warnings={len(summary.get('warnings') or [])} errors={len(summary.get('errors') or [])}"
     ]
     for r in summary.get("sends") or []:
