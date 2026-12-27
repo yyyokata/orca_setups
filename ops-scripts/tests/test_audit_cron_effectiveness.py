@@ -111,6 +111,7 @@ def make_min_runtime(
         "state_file": os.path.join(tmp, "state.json"),
         "log_file": os.path.join(tmp, "effectiveness.log"),
         "lock_file": os.path.join(tmp, "lock"),
+        "cleanup_state_file": os.path.join(tmp, "cleanup-state.json"),
     }
     spec = {
         "key": "demo",
@@ -487,6 +488,371 @@ class CleanupProbeTests(unittest.TestCase):
         self.assertEqual(mis[0]["reason"], "closed_home_title")
 
 
+class RefusedZombieAuditTests(unittest.TestCase):
+    HOUR_MS = 3600 * 1000
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = self.td.name
+        self.now_ms = int(NOW_TS * 1000)
+        self.chat_id = "rrrrrrrr-1111-2222-3333-444444444444"
+        self.state_file = os.path.join(self.tmp, "cleanup-state.json")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _write_log(
+        self,
+        refused_ids: list[str],
+        extra_lines: list[str] | None = None,
+        tail_lines: list[str] | None = None,
+    ) -> str:
+        path = os.path.join(self.tmp, "cron-cleanup.log")
+        lines = [
+            "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+            "- Lead: open=1 protected=0 kept=0 close_candidates=1 closed=0 refused=1",
+        ]
+        if extra_lines:
+            lines.extend(extra_lines)
+        if refused_ids:
+            ids = ", ".join(cid[:8] for cid in refused_ids)
+            lines.append(
+                "      REFUSED_SUMMARY: [x1] It has running workers, unread mail or an unanswered request. "
+                f"(ids: {ids})"
+            )
+        if tail_lines:
+            lines.extend(tail_lines)
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def _write_state(self, content) -> str:
+        if isinstance(content, str):
+            Path(self.state_file).write_text(content, encoding="utf-8")
+        else:
+            Path(self.state_file).write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
+        return self.state_file
+
+    def _probe(
+        self,
+        *,
+        state_content,
+        refused_ids: list[str] | None = None,
+        chats_by_bot: dict[str, list[dict]] | None = None,
+        items_by_bot: dict[str, list[dict]] | None = None,
+        automations: list[dict] | None = None,
+        bots: list[str] | None = None,
+        trailing_lines: list[str] | None = None,
+    ) -> dict:
+        bots = bots or ["Lead"]
+        refused_ids = refused_ids if refused_ids is not None else [self.chat_id]
+        log_file = self._write_log(refused_ids, tail_lines=trailing_lines)
+        runtime, spec = make_cleanup_runtime(self.tmp, log_file, bots)
+        if state_content is not None:
+            self._write_state(state_content)
+        else:
+            try:
+                os.unlink(self.state_file)
+            except FileNotFoundError:
+                pass
+        runtime["settings"]["cleanup_state_file"] = self.state_file
+        if chats_by_bot is None:
+            chats_by_bot = {
+                "Lead": [{
+                    "id": self.chat_id,
+                    "title": "Planner: unanswered handoff",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": self.now_ms - 40 * self.HOUR_MS,
+                }]
+            }
+        items_by_bot = items_by_bot or {b: [] for b in bots}
+        automations = automations or []
+
+        def runner(cmd, timeout=60, env=None):
+            if cmd[1:3] == ["worktree", "ps"]:
+                return ok_json({"worktrees": []})
+            if cmd[1:3] == ["automations", "list"]:
+                return ok_json({"automations": automations})
+            if cmd[1:3] == ["bot", "chats"]:
+                bot = cmd[cmd.index("--bot") + 1]
+                return ok_json({"bot": bot, "chats": chats_by_bot.get(bot, [])})
+            if cmd[1:4] == ["bot", "item", "list"]:
+                bot = cmd[cmd.index("--bot") + 1]
+                return ok_json({"items": items_by_bot.get(bot, [])})
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        return audit.probe_cleanup(
+            runtime, spec, runtime["settings"], NOW_TS, NOW_TS - 3600, runner, {}
+        )
+
+    def _state_entry(self, *, first_refused_at, bot="Lead", chat_id=None, **extra):
+        entry = {
+            "bot": bot,
+            "first_refused_at": first_refused_at,
+            "last_refused_at": self.now_ms - 1000,
+            "reason": "It has running workers, unread mail or an unanswered request.",
+            "title": "Planner: unanswered handoff",
+        }
+        entry.update(extra)
+        return {"version": 1, "refused_chats": {chat_id or self.chat_id: entry}}
+
+    def test_refused_over_24h_becomes_zombie_and_emits_issue_sample_alert_detail(self):
+        state = self._state_entry(
+            first_refused_at=self.now_ms - 30 * self.HOUR_MS,
+            reason="",
+        )
+        res = self._probe(
+            state_content=state,
+            trailing_lines=[
+                "[2026-12-27 13:05:00] [cron_cleanup_chats] mode=dry-run ok=True stalled=0 alert_sent=False candidates=0",
+                "- Lead: open=0 protected=0 kept=0 close_candidates=0 closed=0 refused=0",
+                "[2026-12-27 13:10:00] [cron_cleanup_chats] skipped: another instance holds /tmp/cleanup.lock",
+            ],
+        )
+        self.assertEqual(res["status"], "WARN")
+        self.assertIn("refused_zombie_24h", res["issue_codes"])
+        self.assertEqual(res["details"]["refused_zombie_24h"], 1)
+        self.assertEqual(res["details"]["refused_zombies"], 1)
+        self.assertEqual(res["details"]["refused_stale"], 1)
+        self.assertEqual(res["details"]["cleanup_state_error"], "")
+        self.assertEqual(res["details"]["last_round_ts"], "2026-12-27 13:00:00")
+        self.assertTrue(res["details"]["last_round_ok"])
+        zombies = [s for s in res["samples"] if s.get("type") == "refused_zombie_24h"]
+        self.assertEqual(len(zombies), 1)
+        z = zombies[0]
+        self.assertEqual(z["bot"], "Lead")
+        self.assertEqual(z["chat_id"], self.chat_id)
+        self.assertAlmostEqual(z["refused_hours"], 30.0, places=1)
+        self.assertEqual(z["first_refused_at"], self.now_ms - 30 * self.HOUR_MS)
+        self.assertIn("unanswered request", z["reason"])
+        self.assertEqual(res["alert_detail"], f"zombies:{self.chat_id}")
+        self.assertIn("24h", audit.suggest_fix(res))
+
+        # Persistent state independently drives zombie classification even without
+        # a refused_summary in the live log round.
+        res_state_only = self._probe(state_content=state, refused_ids=[])
+        self.assertEqual(res_state_only["details"]["refused_zombies"], 1)
+        self.assertIn("refused_zombie_24h", res_state_only["issue_codes"])
+
+    def test_under_24h_exact_boundary_invalid_and_bot_mismatch_not_zombie(self):
+        cases = [
+            ("under_24h", self._state_entry(first_refused_at=self.now_ms - 1 * self.HOUR_MS)),
+            ("exact_24h", self._state_entry(first_refused_at=self.now_ms - 24 * self.HOUR_MS)),
+            ("invalid_first", self._state_entry(first_refused_at=True)),
+            (
+                "bot_mismatch",
+                self._state_entry(first_refused_at=self.now_ms - 30 * self.HOUR_MS, bot="Utility"),
+            ),
+            ("no_state_file", None),
+        ]
+        for name, state in cases:
+            with self.subTest(name=name):
+                res = self._probe(state_content=state)
+                self.assertNotIn("refused_zombie_24h", res["issue_codes"], name)
+                self.assertNotIn("cleanup_state_error", res["issue_codes"], name)
+                self.assertEqual(res["details"]["refused_zombies"], 0, name)
+                self.assertEqual(res["details"]["refused_stale"], 1, name)
+                self.assertEqual(
+                    [s for s in res["samples"] if s.get("type") == "refused_zombie_24h"],
+                    [],
+                    name,
+                )
+
+    def test_corrupt_or_ambiguous_state_never_guesses_zombie(self):
+        bad_states = [
+            "{corrupt",
+            "[]",
+            json.dumps({"refused_chats": []}),
+            json.dumps({"version": 1}),
+        ]
+        for raw in bad_states:
+            with self.subTest(raw=raw[:20]):
+                res = self._probe(state_content=raw)
+                self.assertEqual(res["status"], "WARN")
+                self.assertIn("cleanup_state_error", res["issue_codes"])
+                self.assertTrue(any("cleanup_state_corrupt" in i for i in res["issues"]))
+                self.assertEqual(res["details"]["refused_zombies"], 0)
+                self.assertEqual(res["details"]["refused_stale"], 1)
+                self.assertNotIn("refused_zombie_24h", res["issue_codes"])
+                self.assertNotEqual(res["details"]["cleanup_state_error"], "")
+
+        ambiguous = {
+            "version": 1,
+            "refused_chats": {
+                "rrrrrrrr-aaaa-2222-3333-444444444444": {
+                    "bot": "Lead",
+                    "first_refused_at": self.now_ms - 30 * self.HOUR_MS,
+                },
+                "rrrrrrrr-bbbb-2222-3333-444444444444": {
+                    "bot": "Lead",
+                    "first_refused_at": self.now_ms - 30 * self.HOUR_MS,
+                },
+            },
+        }
+        res_amb = self._probe(state_content=ambiguous)
+        self.assertEqual(res_amb["details"]["refused_zombies"], 0)
+        self.assertEqual(res_amb["details"]["refused_stale"], 1)
+        self.assertNotIn("refused_zombie_24h", res_amb["issue_codes"])
+
+    def test_excludes_active_home_owner_open_item_and_automation_protected_chats(self):
+        old = self.now_ms - 30 * self.HOUR_MS
+        active_id = "aaaaaaaa-1111-2222-3333-444444444444"
+        home_id = "bbbbbbbb-1111-2222-3333-444444444444"
+        owner_id = "cccccccc-1111-2222-3333-444444444444"
+        item_id = "dddddddd-1111-2222-3333-444444444444"
+        auto_id = "eeeeeeee-1111-2222-3333-444444444444"
+        zombie_id = "ffffffff-1111-2222-3333-444444444444"
+        refused_ids = [active_id, home_id, owner_id, item_id, auto_id, zombie_id]
+        chats = {
+            "Utility": [
+                {
+                    "id": active_id,
+                    "title": "Planner: active work",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": self.now_ms - 1 * self.HOUR_MS,
+                },
+                {
+                    "id": home_id,
+                    "title": "Home",
+                    "home": True,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": old,
+                },
+                {
+                    "id": owner_id,
+                    "title": "好奇问一下这个工具能接入吗？",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": old,
+                },
+                {
+                    "id": item_id,
+                    "title": "Open item direct work",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": old,
+                },
+                {
+                    "id": auto_id,
+                    "title": "Planner: auto target",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": old,
+                },
+                {
+                    "id": zombie_id,
+                    "title": "Planner: zombie",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": old,
+                },
+            ],
+        }
+        items = {
+            "Utility": [{
+                "number": 301,
+                "title": "Open item",
+                "status": "in_progress",
+                "chat": {"id": item_id, "kind": "subchat", "title": "Open item direct work"},
+                "links": [],
+            }]
+        }
+        automations = [{
+            "id": "auto-1",
+            "name": "Targeted automation",
+            "enabled": True,
+            "bot": {"runsIn": f"chat:{auto_id}"},
+        }]
+        state = {
+            "version": 1,
+            "refused_chats": {
+                cid: {"bot": "Utility", "first_refused_at": old, "last_refused_at": old}
+                for cid in refused_ids
+            },
+        }
+        res = self._probe(
+            state_content=state,
+            refused_ids=refused_ids,
+            chats_by_bot=chats,
+            items_by_bot=items,
+            automations=automations,
+            bots=["Utility"],
+        )
+        zombies = [s for s in res["samples"] if s.get("type") == "refused_zombie_24h"]
+        self.assertEqual([z["chat_id"] for z in zombies], [zombie_id])
+        self.assertEqual(res["details"]["refused_zombies"], 1)
+        self.assertEqual(res["alert_detail"], f"zombies:{zombie_id}")
+        self.assertGreaterEqual(res["details"]["protected_stale"], 2)
+
+    def test_alert_dedupe_cooldown_new_zombie_set_and_recovery(self):
+        runtime = make_min_runtime(self.tmp)
+        state = {"detail": "zombies:id1", "codes": ["refused_zombie_24h"]}
+        send_calls: list[dict] = []
+
+        def probe(runtime_, spec, settings, now_ts, since_ts, runner, env):
+            if not state["codes"]:
+                return audit._result(
+                    status="PASS",
+                    recall_pct=100.0,
+                    miss_count=0,
+                    samples=[],
+                    effectiveness_metric="recall=100.0%",
+                    run_ok_rate=1.0,
+                    issue_codes=[],
+                    issues=[],
+                    alert_detail="",
+                )
+            return audit._result(
+                status="WARN",
+                recall_pct=100.0,
+                miss_count=0,
+                samples=[{"type": "refused_zombie_24h", "chat_id": state["detail"].split(":", 1)[1]}],
+                effectiveness_metric="zombies=1",
+                run_ok_rate=1.0,
+                issue_codes=list(state["codes"]),
+                issues=["1 refused chat(s) remain open for >24h"],
+                alert_detail=state["detail"],
+            )
+
+        def fake_runner(cmd, timeout=60, env=None):
+            if cmd[1:3] == ["orchestration", "send"]:
+                body_file = cmd[cmd.index("--body-file") + 1]
+                send_calls.append({"cmd": list(cmd), "body": Path(body_file).read_text(encoding="utf-8")})
+                return 0, json.dumps({"ok": True}), ""
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch.dict(audit.PROBES, {"fake": probe}):
+            r0 = audit.run_audit(runtime, live=True, now_ts=NOW_TS, cmd_runner=fake_runner)
+            self.assertTrue(r0["alert_sent"])
+            self.assertIn("zombies:id1", "|".join(r0["alert_components"]))
+            self.assertEqual(len(send_calls), 1)
+
+            r1 = audit.run_audit(runtime, live=True, now_ts=NOW_TS + 1800, cmd_runner=fake_runner)
+            self.assertFalse(r1["alert_sent"])
+            self.assertTrue(r1["alert_deduped"])
+            self.assertEqual(len(send_calls), 1)
+
+            state["detail"] = "zombies:id2"
+            r2 = audit.run_audit(runtime, live=True, now_ts=NOW_TS + 2400, cmd_runner=fake_runner)
+            self.assertTrue(r2["alert_sent"])
+            self.assertNotEqual(r2["alert_signature"], r0["alert_signature"])
+            self.assertEqual(len(send_calls), 2)
+
+            state["detail"] = ""
+            state["codes"] = []
+            r3 = audit.run_audit(runtime, live=True, now_ts=NOW_TS + 3000, cmd_runner=fake_runner)
+            self.assertFalse(r3["alert_required"])
+            self.assertEqual(len(send_calls), 2)
+
+
 class HookProbeTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -636,6 +1002,46 @@ class StateMachineTests(unittest.TestCase):
 
         return probe, calls
 
+    def _graduated_state(self, spec, sha: str, **entry_overrides) -> dict:
+        entry = {
+            "status": "graduated",
+            "file_sha256": sha,
+            "consecutive_pass_hours": 24,
+            "observed_live_runs": 2,
+            "observing_since_ts": NOW_TS - 86400,
+            "last_observed_log_ts": None,
+            "last_audit_at": None,
+            "last_status": "PASS",
+            "last_metrics": {
+                "status": "PASS",
+                "recall_pct": 100.0,
+                "miss_count": 0,
+                "run_ok_rate": 1.0,
+                "effectiveness_metric": "ok",
+            },
+            "graduated_at": "2026-12-27 12:00:00",
+            "policy": spec["policy"],
+            "history": [],
+        }
+        entry.update(entry_overrides)
+        return {
+            "version": 1,
+            "scripts": {spec["name"]: entry},
+            "alert_cooldowns": {},
+            "events": [],
+        }
+
+    def _write_state(self, settings, state) -> None:
+        Path(settings["state_file"]).write_text(json.dumps(state), encoding="utf-8")
+
+    def _run_audit(self, runtime, now_ts=NOW_TS, *, live=True, runner=None):
+        return audit.run_audit(
+            runtime,
+            live=live,
+            now_ts=now_ts,
+            cmd_runner=runner or (lambda *a, **kw: (0, "", "")),
+        )
+
     def test_default_policies_hourly_and_daily(self):
         profile = {
             "home": self.tmp,
@@ -645,6 +1051,18 @@ class StateMachineTests(unittest.TestCase):
             "effectiveness_audit": {"state_file": os.path.join(self.tmp, "s.json")},
         }
         runtime = audit.resolve_runtime(profile, None)
+        self.assertEqual(
+            runtime["settings"]["cleanup_state_file"],
+            os.path.join(self.tmp, ".orca", "state", "cron-cleanup-state.json"),
+        )
+        profile_path = os.path.join(self.tmp, "custom-state.json")
+        profile["cleanup"] = {"state_file": profile_path}
+        runtime_custom = audit.resolve_runtime(profile, None)
+        self.assertEqual(runtime_custom["settings"]["cleanup_state_file"], profile_path)
+        env_path = os.path.join(self.tmp, "env-state.json")
+        with mock.patch.dict(os.environ, {"ORCA_CLEANUP_STATE": env_path}):
+            runtime_env = audit.resolve_runtime(profile, None)
+        self.assertEqual(runtime_env["settings"]["cleanup_state_file"], env_path)
         by_probe = {s["probe"]: s for s in runtime["scripts"]}
         for key in ("cleanup", "ci_watch", "canary", "patrol_health", "patrol_gate", "hooks"):
             self.assertEqual(by_probe[key]["policy"]["min_pass_hours"], 24, key)
@@ -655,41 +1073,14 @@ class StateMachineTests(unittest.TestCase):
 
     def test_sha_change_reenters_observing_and_unchanged_graduated_is_skipped(self):
         runtime = make_min_runtime(self.tmp)
+        spec = runtime["scripts"][0]
         settings = runtime["settings"]
-        script_path = runtime["scripts"][0]["paths"][0]
-        current_sha = audit.compute_script_sha256([script_path])
+        current_sha = audit.compute_script_sha256(spec["paths"])
         probe, calls = self._pass_probe(live_runs=1)
         with mock.patch.dict(audit.PROBES, {"fake": probe}):
             # 1) Graduated with unchanged sha -> probe skipped entirely.
-            state = {
-                "version": 1,
-                "scripts": {
-                    "demo_script": {
-                        "status": "graduated",
-                        "file_sha256": current_sha,
-                        "consecutive_pass_hours": 24,
-                        "observed_live_runs": 2,
-                        "observing_since_ts": NOW_TS - 86400,
-                        "last_observed_log_ts": None,
-                        "last_audit_at": None,
-                        "last_status": "PASS",
-                        "last_metrics": {
-                            "status": "PASS",
-                            "recall_pct": 100.0,
-                            "miss_count": 0,
-                            "run_ok_rate": 1.0,
-                            "effectiveness_metric": "ok",
-                        },
-                        "graduated_at": "2026-12-27 12:00:00",
-                        "policy": runtime["scripts"][0]["policy"],
-                        "history": [],
-                    }
-                },
-                "alert_cooldowns": {},
-                "events": [],
-            }
-            Path(settings["state_file"]).write_text(json.dumps(state), encoding="utf-8")
-            report = audit.run_audit(runtime, live=True, now_ts=NOW_TS, cmd_runner=lambda *a, **kw: (0, "", ""))
+            self._write_state(settings, self._graduated_state(spec, current_sha))
+            report = self._run_audit(runtime, NOW_TS)
             self.assertEqual(calls["n"], 0)
             self.assertTrue(report["scripts"][0]["skipped"])
             self.assertEqual(report["scripts"][0]["state"], "graduated")
@@ -697,11 +1088,8 @@ class StateMachineTests(unittest.TestCase):
             self.assertEqual(saved["scripts"]["demo_script"]["status"], "graduated")
 
             # 2) Graduated but sha changed -> auto re-enter observing + probe runs.
-            state["scripts"]["demo_script"]["file_sha256"] = "0" * 64
-            Path(settings["state_file"]).write_text(json.dumps(state), encoding="utf-8")
-            report = audit.run_audit(
-                runtime, live=True, now_ts=NOW_TS + 3600, cmd_runner=lambda *a, **kw: (0, "", "")
-            )
+            self._write_state(settings, self._graduated_state(spec, "0" * 64))
+            report = self._run_audit(runtime, NOW_TS + 3600)
             self.assertEqual(calls["n"], 1)
             res = report["scripts"][0]
             self.assertEqual(res["state"], "observing")
@@ -723,7 +1111,7 @@ class StateMachineTests(unittest.TestCase):
         )
         probe, calls = self._pass_probe(live_runs=1)
         with mock.patch.dict(audit.PROBES, {"fake": probe}):
-            r1 = audit.run_audit(runtime, live=True, now_ts=NOW_TS, cmd_runner=lambda *a, **kw: (0, "", ""))
+            r1 = self._run_audit(runtime, NOW_TS)
             self.assertEqual(r1["scripts"][0]["state"], "observing")
             self.assertEqual(r1["newly_graduated"], [])
             saved = json.loads(Path(runtime["settings"]["state_file"]).read_text(encoding="utf-8"))
@@ -731,9 +1119,7 @@ class StateMachineTests(unittest.TestCase):
             self.assertEqual(st["consecutive_pass_hours"], 1)
             self.assertEqual(st["observed_live_runs"], 1)
 
-            r2 = audit.run_audit(
-                runtime, live=True, now_ts=NOW_TS + 3600, cmd_runner=lambda *a, **kw: (0, "", "")
-            )
+            r2 = self._run_audit(runtime, NOW_TS + 3600)
             self.assertEqual(r2["scripts"][0]["state"], "graduated")
             self.assertTrue(r2["scripts"][0].get("graduated_now"))
             self.assertEqual(r2["newly_graduated"], ["demo_script"])
@@ -746,9 +1132,7 @@ class StateMachineTests(unittest.TestCase):
             self.assertIn("已稳定毕业、撤除小时观察，转入每日复盘抽检", r2["alert_preview"])
 
             # Third hour: graduated + unchanged sha -> zero probe overhead.
-            r3 = audit.run_audit(
-                runtime, live=True, now_ts=NOW_TS + 7200, cmd_runner=lambda *a, **kw: (0, "", "")
-            )
+            r3 = self._run_audit(runtime, NOW_TS + 7200)
             self.assertEqual(calls["n"], 2)
             self.assertTrue(r3["scripts"][0]["skipped"])
             self.assertEqual(r3["scripts"][0]["state"], "graduated")
@@ -760,12 +1144,7 @@ class StateMachineTests(unittest.TestCase):
         with mock.patch.dict(audit.PROBES, {"fake": probe}):
             states = []
             for idx in range(3):
-                report = audit.run_audit(
-                    runtime,
-                    live=True,
-                    now_ts=NOW_TS + idx * 3600,
-                    cmd_runner=lambda *a, **kw: (0, "", ""),
-                )
+                report = self._run_audit(runtime, NOW_TS + idx * 3600)
                 states.append(report["scripts"][0]["state"])
             self.assertEqual(states, ["observing", "observing", "graduated"])
             self.assertEqual(calls["n"], 3)
@@ -773,6 +1152,193 @@ class StateMachineTests(unittest.TestCase):
             st = saved["scripts"]["demo_script"]
             self.assertEqual(st["status"], "graduated")
             self.assertEqual(st["observed_live_runs"], 3)
+
+    def test_graduated_cleanup_health_precheck_skips_clean_and_rechecks_zombie_or_corrupt(self):
+        runtime = make_min_runtime(self.tmp)
+        spec = runtime["scripts"][0]
+        spec["key"] = "cron_cleanup_chats"
+        spec["name"] = "cron_cleanup_chats"
+        spec["probe"] = "cleanup"
+        settings = runtime["settings"]
+        cleanup_state_file = settings["cleanup_state_file"]
+        sha = audit.compute_script_sha256(spec["paths"])
+        probe_state = {
+            "calls": 0,
+            "status": "WARN",
+            "issue_codes": ["refused_zombie_24h"],
+            "issues": ["1 refused chat(s) remain open for >24h"],
+            "alert_detail": "zombies:z1",
+        }
+
+        def probe(runtime_, spec_, settings_, now_ts, since_ts, runner, env):
+            probe_state["calls"] += 1
+            if probe_state["status"] == "PASS":
+                return audit._result(
+                    status="PASS",
+                    recall_pct=100.0,
+                    miss_count=0,
+                    samples=[],
+                    effectiveness_metric="ok",
+                    run_ok_rate=1.0,
+                    issue_codes=[],
+                    issues=[],
+                )
+            return audit._result(
+                status=probe_state["status"],
+                recall_pct=100.0,
+                miss_count=0,
+                samples=[{"type": "refused_zombie_24h", "chat_id": "z1"}],
+                effectiveness_metric="zombies=1",
+                run_ok_rate=1.0,
+                issue_codes=list(probe_state["issue_codes"]),
+                issues=list(probe_state["issues"]),
+                alert_detail=probe_state["alert_detail"],
+            )
+
+        send_calls: list[list[str]] = []
+
+        def fake_runner(cmd, timeout=60, env=None):
+            if cmd[1:3] == ["orchestration", "send"]:
+                send_calls.append(list(cmd))
+                return 0, json.dumps({"ok": True}), ""
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        def reset_state() -> None:
+            self._write_state(settings, self._graduated_state(spec, sha))
+
+        def write_refused(entries: dict) -> None:
+            Path(cleanup_state_file).write_text(
+                json.dumps({"version": 1, "refused_chats": entries}),
+                encoding="utf-8",
+            )
+
+        def refused_entry(bot: str, first_ms: int) -> dict:
+            return {"bot": bot, "first_refused_at": first_ms}
+
+        now_ms = int(NOW_TS * 1000)
+        with mock.patch.dict(audit.PROBES, {"cleanup": probe}):
+            # Missing / healthy / <=24h / non-managed entries keep the zero-CLI skip.
+            skip_cases = [
+                ("missing", None),
+                ("healthy", {}),
+                ("under24h", {"under24": refused_entry("Utility", now_ms - 3600 * 1000)}),
+                ("exact24h", {
+                    "exact": refused_entry("Utility", now_ms - audit.REFUSED_ZOMBIE_MS),
+                }),
+                ("non_cleanup_bot", {
+                    "other": refused_entry("OtherBot", now_ms - 30 * 3600 * 1000),
+                }),
+            ]
+            for case_name, entries in skip_cases:
+                with self.subTest(case=case_name):
+                    reset_state()
+                    if entries is None:
+                        if os.path.exists(cleanup_state_file):
+                            os.unlink(cleanup_state_file)
+                    else:
+                        write_refused(entries)
+                    r_skip = self._run_audit(runtime, NOW_TS, runner=fake_runner)
+                    self.assertTrue(r_skip["scripts"][0]["skipped"], case_name)
+                    self.assertEqual(r_skip["scripts"][0]["state"], "graduated")
+                    self.assertEqual(probe_state["calls"], 0)
+                    self.assertFalse(r_skip["alert_required"])
+                    saved = json.loads(Path(settings["state_file"]).read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        saved["scripts"]["cron_cleanup_chats"]["status"], "graduated"
+                    )
+
+            # Local >24h managed-Bot entry triggers live probe; WARN downgrades and alerts.
+            reset_state()
+            write_refused({"z1": refused_entry("Utility", now_ms - 30 * 3600 * 1000)})
+            r_zombie = self._run_audit(runtime, NOW_TS + 3600, runner=fake_runner)
+            self.assertEqual(probe_state["calls"], 1)
+            self.assertFalse(r_zombie["scripts"][0]["skipped"])
+            self.assertEqual(r_zombie["scripts"][0]["state"], "observing")
+            self.assertTrue(r_zombie["alert_required"])
+            self.assertTrue(r_zombie["alert_sent"])
+            self.assertEqual(
+                [i["name"] for i in r_zombie["issues"]],
+                ["cron_cleanup_chats"],
+            )
+            self.assertTrue(
+                any(e.get("type") == "cleanup_health_recheck" for e in r_zombie["events"])
+            )
+            saved = json.loads(Path(settings["state_file"]).read_text(encoding="utf-8"))
+            st = saved["scripts"]["cron_cleanup_chats"]
+            self.assertEqual(st["status"], "observing")
+            self.assertIsNone(st["graduated_at"])
+            self.assertEqual(st["consecutive_pass_hours"], 0)
+            self.assertEqual(st["observed_live_runs"], 0)
+            self.assertTrue(saved["alert_cooldowns"])
+
+            # Corrupt local state triggers live verification; FAIL also downgrades and alerts.
+            reset_state()
+            probe_state["status"] = "FAIL"
+            probe_state["issue_codes"] = ["cleanup_state_error"]
+            probe_state["issues"] = ["cleanup refused state unreadable"]
+            probe_state["alert_detail"] = ""
+            Path(cleanup_state_file).write_text("{corrupt", encoding="utf-8")
+            r_corrupt = self._run_audit(runtime, NOW_TS + 7200, runner=fake_runner)
+            self.assertEqual(probe_state["calls"], 2)
+            self.assertEqual(r_corrupt["scripts"][0]["state"], "observing")
+            self.assertTrue(r_corrupt["alert_required"])
+            self.assertTrue(r_corrupt["alert_sent"])
+            self.assertEqual(
+                [i["name"] for i in r_corrupt["issues"]],
+                ["cron_cleanup_chats"],
+            )
+            saved = json.loads(Path(settings["state_file"]).read_text(encoding="utf-8"))
+            st = saved["scripts"]["cron_cleanup_chats"]
+            self.assertEqual(st["status"], "observing")
+            self.assertIsNone(st["graduated_at"])
+            self.assertTrue(saved["alert_cooldowns"])
+
+            # Live PASS proves a false alarm: returned and persisted graduation stay intact.
+            reset_state()
+            probe_state["status"] = "PASS"
+            write_refused({"stale": refused_entry("Utility", now_ms - 30 * 3600 * 1000)})
+            sends_before = len(send_calls)
+            r_pass = self._run_audit(runtime, NOW_TS + 10800, runner=fake_runner)
+            self.assertEqual(probe_state["calls"], 3)
+            self.assertFalse(r_pass["scripts"][0]["skipped"])
+            self.assertEqual(r_pass["scripts"][0]["state"], "graduated")
+            self.assertEqual(r_pass["newly_graduated"], [])
+            self.assertFalse(r_pass["alert_required"])
+            self.assertEqual(r_pass["issues"], [])
+            self.assertEqual(len(send_calls), sends_before)
+            saved = json.loads(Path(settings["state_file"]).read_text(encoding="utf-8"))
+            st = saved["scripts"]["cron_cleanup_chats"]
+            self.assertEqual(st["status"], "graduated")
+            self.assertEqual(st["consecutive_pass_hours"], 24)
+            self.assertEqual(st["observed_live_runs"], 2)
+            self.assertEqual(st["graduated_at"], "2026-12-27 12:00:00")
+
+            # Dry-run precheck positive sends no alert and leaves on-disk graduated state.
+            reset_state()
+            probe_state["status"] = "WARN"
+            probe_state["issue_codes"] = ["refused_zombie_24h"]
+            probe_state["issues"] = ["1 refused chat(s) remain open for >24h"]
+            probe_state["alert_detail"] = "zombies:z1"
+            write_refused({"z1": refused_entry("Utility", now_ms - 30 * 3600 * 1000)})
+            state_before = Path(settings["state_file"]).read_text(encoding="utf-8")
+            sends_before = len(send_calls)
+            r_dry = self._run_audit(
+                runtime, NOW_TS + 14400, live=False, runner=fake_runner
+            )
+            self.assertEqual(probe_state["calls"], 4)
+            self.assertEqual(r_dry["scripts"][0]["state"], "observing")
+            self.assertTrue(r_dry["alert_required"])
+            self.assertFalse(r_dry["alert_sent"])
+            self.assertEqual(len(send_calls), sends_before)
+            self.assertEqual(
+                Path(settings["state_file"]).read_text(encoding="utf-8"), state_before
+            )
+            saved = json.loads(state_before)
+            st = saved["scripts"]["cron_cleanup_chats"]
+            self.assertEqual(st["status"], "graduated")
+            self.assertEqual(st["consecutive_pass_hours"], 24)
+            self.assertEqual(st["observed_live_runs"], 2)
+            self.assertEqual(st["graduated_at"], "2026-12-27 12:00:00")
 
 
 class AlertAndDryRunTests(unittest.TestCase):

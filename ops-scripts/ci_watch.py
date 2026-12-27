@@ -10,9 +10,11 @@ periods consume zero LLM tokens:
     * Already terminal while MR checks look stuck -> wake bot and remove.
   - Terminal states (merged/closed, HEAD SHA changed, conflict detected,
     required check failed, all required checks passed with conflict=false,
-    or total wait >= max_wait_hours): sends one structured handoff via
-    `orca orchestration send --from ci-watcher --chat new` and removes the
-    watch once notification succeeds.
+    or total wait >= max_wait_hours): sends one native background status
+    notification via `orca orchestration send --from orca:background-tasks`
+    to the active item chat (owner/open verified) or the bot's Home Chat,
+    and removes the watch once notification succeeds. Never creates a new
+    chat and never uses a pseudo-sender handoff.
   - Transient provider/CLI failures: fail-safe (retain watch, no false alert);
     only alerts once after >= 5 consecutive failures.
 
@@ -111,13 +113,12 @@ PROVIDER_PLUGINS_DIR = os.environ.get("ORCA_CI_WATCH_PROVIDERS_DIR") or str(
     _CFG.get("provider_plugins_dir") or os.path.expanduser("~/.orca/local-providers")
 )
 EXTRA_ENV = _CFG.get("extra_env") if isinstance(_CFG.get("extra_env"), dict) else {}
-WAKE_NOTICE_FIRST_LINE = "单向 0-Token 通知，无有效发件邮箱，请勿回复 `ci-watcher`。"
+WAKE_NOTICE_FIRST_LINE = "单向 0-Token 通知（由 ci_watch 自动投递到本会话），无需回复。"
 
 DEFAULT_MAX_WAIT_HOURS = 5.0
 DEFAULT_STALE_MINUTES = 45.0
 CONSECUTIVE_ERROR_ALERT_THRESHOLD = 5
 
-ORCA_FROM_HANDLE = "ci-watcher"
 CST = dt.timezone(dt.timedelta(hours=8))
 
 SAFE_PATH_DIRS = [
@@ -202,6 +203,29 @@ ACTION_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
 
 CmdRunner = Callable[[list[str], int, dict[str, str] | None], tuple[int, str, str]]
 
+ORCA_CALLER_IDENTITY_ENV_KEYS = (
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_SESSION_ID",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_AGENT_PANE",
+    "ORCA_PANE_KEY",
+    "ORCA_AGENT_LAUNCH",
+    "ORCA_AGENT_LAUNCH_TOKEN",
+    "ORCA_AGENT_SESSION_TOOL_TOKEN",
+    "ORCA_SHARED_TOOL_PROCESS_PROVIDER",
+    "HERMES_SESSION_ID",
+    "HERMES_SESSION_CHAT_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_BOT_TOOLS_TOKEN",
+    "ORCA_CHAT_SCRATCH_DIR",
+    "CLAUDECODE",
+)
+ORCA_CALLER_IDENTITY_ENV_PREFIXES = ("CLAUDE_CODE_",)
+
+
+def _is_caller_identity_env_key(key: str) -> bool:
+    return key in ORCA_CALLER_IDENTITY_ENV_KEYS or key.startswith(ORCA_CALLER_IDENTITY_ENV_PREFIXES)
+
 
 def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
     env = dict(os.environ)
@@ -225,14 +249,7 @@ def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
 
     if strip_session_id:
         for key in list(env.keys()):
-            if key in {
-                "ORCA_AGENT_SESSION_ID",
-                "ORCA_TERMINAL_HANDLE",
-                "ORCA_STRUCTURED_SESSION",
-                "ORCA_BOT_TOOLS_TOKEN",
-                "ORCA_CHAT_SCRATCH_DIR",
-                "CLAUDECODE",
-            } or key.startswith("CLAUDE_CODE_"):
+            if _is_caller_identity_env_key(key):
                 env.pop(key, None)
     return env
 
@@ -450,6 +467,8 @@ def add_watch(
     norm_extra_runs = _normalize_str_list(extra_runs)
     norm_require_checks = _normalize_str_list(require_checks)
     norm_chat = str(chat).strip() if chat is not None and str(chat).strip() else None
+    if norm_chat and norm_chat.lower() == "new":
+        norm_chat = None
 
     now_iso = format_iso(now or utc_now())
     key = watch_key(norm_repo, norm_mr)
@@ -1485,19 +1504,148 @@ def probe_checks(
 def _is_closed_or_missing_chat_error(out: str, err: str) -> bool:
     text = f"{err or ''}\n{out or ''}".lower()
     markers = (
-        "bot_chat_not_found",
         "session_caller_not_live",
         "session_caller_unknown",
+        "session_not_live",
         "chat was closed",
         "its chat was closed",
+        "has ended",
+        "no orca agent session",
+        "does not exist on this host",
         "has no chat",
         "chat not found",
         "chat_not_found",
-        "takes no mail",
+        "bot_chat_not_found",
+        "no such chat",
         "target chat closed",
         "closed chat",
     )
     return any(marker in text for marker in markers)
+
+
+def _try_parse_json_obj(text: str) -> dict[str, Any] | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+        return payload if isinstance(payload, dict) else None
+    except json.JSONDecodeError:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                return payload
+    return None
+
+
+def _normalize_session_chat_id(value: Any) -> str:
+    raw = str(value or "").strip()
+    prefix = "orca_session_id:"
+    if raw[: len(prefix)].lower() == prefix:
+        raw = raw[len(prefix) :].strip()
+    return raw
+
+
+def _list_bot_open_chats(
+    orca_bin: str,
+    bot_name: str,
+    env: dict[str, str],
+    cmd_runner: CmdRunner,
+) -> tuple[set[str] | None, str | None, str]:
+    cmd = [orca_bin, "bot", "chats", "--bot", bot_name, "--json"]
+    rc, out, err = cmd_runner(cmd, 30, env)
+    if rc != 0:
+        return None, None, f"bot chats rc={rc}: {(err or out).strip()[:200]}"
+    payload = _try_parse_json_obj(out)
+    if payload is None:
+        return None, None, "bot chats returned non-JSON output"
+    root = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    chats = root.get("chats")
+    if not isinstance(chats, list):
+        return None, None, "bot chats payload missing chats list"
+    open_ids: set[str] = set()
+    home_id: str | None = None
+    for chat in chats:
+        if not isinstance(chat, dict):
+            continue
+        cid = _normalize_session_chat_id(chat.get("id"))
+        if not cid or chat.get("closed") is True:
+            continue
+        open_ids.add(cid)
+        if chat.get("home") is True and home_id is None:
+            home_id = cid
+    return open_ids, home_id, ""
+
+
+def _item_belongs_to_bot(item: dict[str, Any], bot_name: str) -> bool:
+    owner = item.get("owner")
+    if not isinstance(owner, dict):
+        return False
+    accepted = {bot_name, f"bot:{bot_name}"}
+    for key in ("name", "botId"):
+        if str(owner.get(key) or "").strip() in accepted:
+            return True
+    return False
+
+
+def _resolve_bot_delivery_target(
+    orca_bin: str,
+    bot_name: str,
+    *,
+    chat: str | None,
+    item: int | str | None,
+    env: dict[str, str],
+    cmd_runner: CmdRunner,
+) -> tuple[str | None, str, str | None, str]:
+    explicit = _normalize_session_chat_id(chat)
+    if explicit.lower() == "new":
+        explicit = ""
+    open_ids, home_id, chats_err = _list_bot_open_chats(orca_bin, bot_name, env, cmd_runner)
+    if chats_err or open_ids is None:
+        return None, "", None, chats_err or "bot chats unavailable"
+    if explicit:
+        if explicit in open_ids:
+            return explicit, "explicit", home_id, ""
+        if home_id:
+            return home_id, "home_after_explicit_not_open", home_id, ""
+        return None, "", None, f"no active chat for bot:{bot_name} (Home Chat unavailable)"
+    fallback = "home"
+    item_num: int | None = None
+    if item is not None:
+        try:
+            candidate = int(item)
+        except (TypeError, ValueError):
+            candidate = 0
+        if candidate > 0:
+            item_num = candidate
+    if item_num is not None:
+        cmd = [orca_bin, "bot", "item", "show", str(item_num), "--json"]
+        rc, out, err = cmd_runner(cmd, 30, env)
+        if rc == 0:
+            payload = _try_parse_json_obj(out)
+            root = payload.get("result") if isinstance(payload, dict) and isinstance(payload.get("result"), dict) else payload
+            item_obj = root.get("item") if isinstance(root, dict) else None
+            if isinstance(item_obj, dict) and _item_belongs_to_bot(item_obj, bot_name):
+                chat_obj = item_obj.get("chat")
+                item_chat_id = (
+                    _normalize_session_chat_id(chat_obj.get("id")) if isinstance(chat_obj, dict) else ""
+                )
+                if item_chat_id and item_chat_id in open_ids:
+                    return item_chat_id, "item_chat", home_id, ""
+                fallback = "home_after_closed_item_chat"
+            else:
+                fallback = "home_after_item_owner_mismatch"
+        else:
+            fallback = "home_after_item_lookup_failed"
+    if home_id:
+        return home_id, fallback, home_id, ""
+    return None, "", None, f"no active chat for bot:{bot_name} (Home Chat unavailable)"
 
 
 def send_handoff(
@@ -1507,56 +1655,82 @@ def send_handoff(
     body: str,
     *,
     chat: str | None = None,
+    item: int | str | None = None,
     env: dict[str, str],
     cmd_runner: CmdRunner = run_cmd_default,
 ) -> tuple[bool, str]:
-    to_addr = bot_name if bot_name.startswith("bot:") else f"bot:{bot_name}"
-    chat_target = str(chat).strip() if chat is not None and str(chat).strip() else "new"
+    bot = str(bot_name or "").strip()
+    if bot.startswith("bot:"):
+        bot = bot[4:].strip()
+    if not bot:
+        return False, "invalid bot name for wake-up delivery"
+    delivery_env = {
+        k: v for k, v in (env or {}).items() if not _is_caller_identity_env_key(k)
+    }
 
-    def _send(target: str) -> tuple[int, str, str]:
+    def _send(target: str) -> tuple[bool, str, str]:
         cmd = [
             orca_bin,
             "orchestration",
             "send",
             "--from",
-            ORCA_FROM_HANDLE,
+            "orca:background-tasks",
             "--to",
-            to_addr,
-            "--chat",
-            target,
+            f"orca_session_id:{target}",
             "--type",
-            "handoff",
+            "status",
             "--subject",
-            subject,
-            "--body-file",
-            tmp_path,
+            str(subject or ""),
+            "--body",
+            str(body or ""),
             "--json",
         ]
-        return cmd_runner(cmd, 30, env)
-
-    fd, tmp_path = tempfile.mkstemp(prefix="orca_ci_watch_", suffix=".md")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        rc, out, err = _send(chat_target)
-        if rc != 0 and chat_target != "new" and _is_closed_or_missing_chat_error(out, err):
-            first_err = (err or out).strip()[:200]
-            rc, out, err = _send("new")
-            if rc != 0:
-                return (
-                    False,
-                    f"rc={rc} chat=new: {(err or out).strip()[:200]} "
-                    f"(retry after chat={chat_target}: {first_err})",
-                )
-            return True, f"chat=new fallback: {out.strip()[:260]}"
+        rc, out, err = cmd_runner(cmd, 30, delivery_env)
+        combined = f"{err or ''}\n{out or ''}".strip()
         if rc != 0:
-            return False, f"rc={rc}: {(err or out).strip()[:300]}"
-        return True, out.strip()[:300]
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+            return False, f"rc={rc}: {(err or out).strip()[:300]}", combined
+        payload = _try_parse_json_obj(out)
+        if payload is None:
+            return False, f"invalid JSON output: {(out or '').strip()[:200]}", combined
+        if payload.get("ok") is not True:
+            err_obj = payload.get("error")
+            if isinstance(err_obj, dict):
+                err_msg = f"{err_obj.get('code') or ''}: {err_obj.get('message') or ''}".strip(": ")
+            else:
+                err_msg = str(err_obj or payload)
+            return False, f"not ok: {err_msg[:300]}", combined
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            return False, "missing result object", combined
+        message_id = result.get("messageId")
+        if not isinstance(message_id, str) or not message_id.strip():
+            return False, "missing result.messageId", combined
+        return True, f"messageId={message_id.strip()}", combined
+
+    target, source, home_id, resolve_err = _resolve_bot_delivery_target(
+        orca_bin, bot, chat=chat, item=item, env=delivery_env, cmd_runner=cmd_runner
+    )
+    if not target:
+        return False, f"target resolution failed: {resolve_err}"
+
+    ok, detail, combined = _send(target)
+    if ok:
+        prefix = f"chat={target}"
+        if source and source != "item_chat":
+            prefix += f" ({source})"
+        return True, f"{prefix}: {detail}" if detail else prefix
+    if not _is_closed_or_missing_chat_error(combined, ""):
+        return False, f"chat={target}: {detail[:300]}"
+
+    if home_id and home_id != target:
+        ok2, detail2, _ = _send(home_id)
+        if ok2:
+            return True, f"chat={home_id} fallback from chat={target}: {detail2}"
+        return False, (
+            f"chat={home_id} fallback failed: {detail2[:220]} "
+            f"(after chat={target}: {detail[:200]})"
+        )
+    return False, f"chat={target}: {detail[:300]}"
 
 
 def _pipeline_hint_for_run(checks: list[dict[str, Any]], run_id: str) -> str:
@@ -1981,6 +2155,7 @@ def evaluate_entry(
                     alert_subject,
                     alert_body,
                     chat=updated.get("chat"),
+                    item=updated.get("item"),
                     env=env,
                     cmd_runner=cmd_runner,
                 )
@@ -2072,6 +2247,7 @@ def evaluate_entry(
                 subject,
                 body,
                 chat=updated.get("chat"),
+                item=updated.get("item"),
                 env=env,
                 cmd_runner=cmd_runner,
             )
@@ -2171,6 +2347,7 @@ def evaluate_entry(
                     alert_subject,
                     alert_body,
                     chat=updated.get("chat"),
+                    item=updated.get("item"),
                     env=env,
                     cmd_runner=cmd_runner,
                 )
@@ -2571,7 +2748,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_add.add_argument(
         "--chat",
         default=None,
-        help="Optional wake-up chat/session id; defaults to new",
+        help="Optional wake-up chat/session id (bare or orca_session_id:<id>, must be an open chat of --bot); defaults to active item chat or Home Chat (never creates a new chat)",
     )
     p_add.add_argument("--json", action="store_true", dest="as_json")
 

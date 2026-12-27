@@ -9,6 +9,9 @@ Features:
     and automatically protects all chats referenced in findings
   - Enforces 5 hard protection redlines with strict fail-safe on CLI/JSON parse errors
   - Enforces cleanup rules (periodic/one-shot runs, bot notify/cron >=30m, collab/sync >=15m, idle >24h)
+  - Removes expired disabled --once automations after >=24h grace, protecting enabled/recurring/Stage2
+    registry/active-run entries; corrupt registry fails closed
+  - Tracks first_refused_at for refused chats in live state and auto-clears on close/recovery
   - Batch closes <=100 chat IDs per call in --live mode only and aggregates refused reasons
   - Writes structured logs to memory/archive/cron-cleanup.log (0 Token when no alert)
 """
@@ -54,6 +57,10 @@ DEFAULT_LOG_FILE = os.environ.get(
     str(_CFG.get("log_file") or os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-cleanup.log")),
 )
 DEFAULT_LOCK_FILE = "/tmp/orca-cron-cleanup-chats.lock"
+DEFAULT_STATE_FILE = os.environ.get(
+    "ORCA_CLEANUP_STATE",
+    str(_CFG.get("state_file") or os.path.join(ORCA_ROOT, "state", "cron-cleanup-state.json")),
+)
 DEFAULT_STALLED_DEDUPE_FILE = "/tmp/orca-cron-stalled-dedupe.json"
 STALLED_DEDUPE_WINDOW_S = 20 * 60
 STALL_SCRIPT = os.environ.get(
@@ -78,7 +85,18 @@ BOT_COLLAB_IDLE_MS = 15 * 60 * 1000      # Rule 2a: internal collab / sync / tmp
 ONE_SHOT_RUN_IDLE_MS = 30 * 60 * 1000    # Rule 1b: inactive/disabled/one-shot/shell run idle >= 30 minutes
 FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron self-heal idle >= 30 minutes
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
+AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
 CLOSE_BATCH_SIZE = 100
+TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
+    {
+        "completed",
+        "dispatch_failed",
+        "skipped_precheck",
+        "skipped_missed",
+        "skipped_unavailable",
+        "skipped_needs_interactive_auth",
+    }
+)
 
 WORKING_STATES = {"working", "running", "busy", "active"}
 CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
@@ -324,6 +342,205 @@ def is_active_recurring_run_base(
         if len(prefix) >= 8 and any(b.startswith(prefix) for b in enabled_recurring_auto_bases):
             return True
     return False
+
+
+def resolve_stage2_registry_file() -> str:
+    explicit = os.environ.get("ORCA_STAGE2_REGISTRY_FILE") or str(
+        _CFG.get("stage2_registry_file") or ""
+    )
+    if explicit:
+        return os.path.expanduser(explicit)
+    stage1_cfg = _PROFILE.get("stage1") if isinstance(_PROFILE.get("stage1"), dict) else {}
+    for entry in stage1_cfg.get("bot_dirs") or []:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[0]) == PLANNER_BOT:
+            return os.path.join(str(entry[1]), "patrol", "stage2_registry.json")
+    return os.path.join(ORCA_ROOT, "bots", "bot", "patrol", "stage2_registry.json")
+
+
+def _collect_registry_automation_ids(obj: Any, out: set[str]) -> None:
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if key in ("id", "stage1_id") and isinstance(val, str) and val.strip():
+                out.add(val.strip().lower())
+            _collect_registry_automation_ids(val, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_registry_automation_ids(item, out)
+
+
+def load_stage2_registry_automation_ids(path: str) -> tuple[set[str], str, bool]:
+    """Return (ids, warning, corrupt). Missing/corrupt registries are fail-closed."""
+    if not path:
+        return set(), "stage2_registry_missing: path not configured", False
+    if not os.path.exists(path):
+        return set(), f"stage2_registry_missing: {path}", False
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("registry root is not a JSON object")
+    except Exception as exc:
+        return set(), f"stage2_registry_corrupt: {path}: {exc}", True
+    ids: set[str] = set()
+    _collect_registry_automation_ids(data, ids)
+    return ids, "", False
+
+
+def _is_positive_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _automation_expiry_reference(automation: dict[str, Any]) -> tuple[int | None, str]:
+    once = automation.get("once")
+    if not isinstance(once, dict) or not once:
+        return None, "not_once"
+    if automation.get("rrule") not in (None, ""):
+        return None, "not_once"
+    by = once.get("by")
+    if not _is_positive_number(by):
+        return None, "once_invalid_expiry"
+    refs = [int(by)]
+    for key in ("lastRunAt", "updatedAt"):
+        val = automation.get(key)
+        if val is None:
+            continue
+        if not _is_positive_number(val):
+            return None, f"{key}_invalid"
+        refs.append(int(val))
+    return max(refs), ""
+
+
+def cleanup_expired_once_automations(
+    automations: list[Any],
+    *,
+    orca_bin: str,
+    now_ms: int,
+    live: bool,
+    registry_file: str,
+    env: dict[str, str],
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> dict[str, Any]:
+    """Remove expired, disabled, non-whitelisted --once automations with fail-closed gates."""
+    result: dict[str, Any] = {
+        "registryFile": registry_file,
+        "registryIds": [],
+        "registryProtected": [],
+        "scanned": len(automations),
+        "candidates": [],
+        "removed": [],
+        "skipped": [],
+        "warnings": [],
+        "errors": [],
+    }
+    registry_ids, registry_msg, registry_corrupt = load_stage2_registry_automation_ids(registry_file)
+    result["registryIds"] = sorted(registry_ids)
+    if registry_corrupt:
+        result["errors"].append(registry_msg)
+        result["warnings"].append(registry_msg)
+    elif registry_msg:
+        result["warnings"].append(registry_msg)
+    registry_available = not registry_corrupt and not registry_msg
+    if not registry_available:
+        for a in automations:
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get("id") or "").strip()
+            result["skipped"].append(
+                {
+                    "id": aid,
+                    "name": str(a.get("name") or ""),
+                    "reason": "stage2_registry_corrupt" if registry_corrupt else "stage2_registry_missing",
+                }
+            )
+        return result
+
+    for a in automations:
+        if not isinstance(a, dict):
+            result["skipped"].append({"id": "", "name": "", "reason": "malformed_entry"})
+            continue
+        aid = str(a.get("id") or "").strip()
+        name = str(a.get("name") or "")
+        if not aid:
+            result["skipped"].append({"id": "", "name": name, "reason": "malformed_entry"})
+            continue
+        if aid.lower() in registry_ids:
+            result["registryProtected"].append(aid)
+            result["skipped"].append({"id": aid, "name": name, "reason": "stage2_registry"})
+            continue
+        if a.get("enabled") is not False:
+            result["skipped"].append(
+                {
+                    "id": aid,
+                    "name": name,
+                    "reason": "enabled" if a.get("enabled") is True else "enabled_unknown",
+                }
+            )
+            continue
+        ref_ms, ref_err = _automation_expiry_reference(a)
+        if ref_ms is None:
+            result["skipped"].append({"id": aid, "name": name, "reason": ref_err})
+            continue
+        elapsed_ms = now_ms - ref_ms
+        if elapsed_ms < AUTOMATION_ONCE_GRACE_MS:
+            result["skipped"].append({"id": aid, "name": name, "reason": "once_grace"})
+            continue
+
+        rc, out, err = cmd_runner(
+            [orca_bin, "automations", "runs", "--id", aid, "--json"], timeout=30, env=env
+        )
+        try:
+            runs_res = parse_orca_json_output(rc, out, err, f"orca automations runs({aid[:8]})")
+            runs = runs_res.get("runs")
+            if not isinstance(runs, list):
+                raise RuntimeError("automations runs result missing runs list")
+        except Exception as exc:
+            result["errors"].append(str(exc))
+            result["skipped"].append({"id": aid, "name": name, "reason": "runs_unavailable"})
+            continue
+        active_statuses: list[str] = []
+        malformed_run = False
+        for run in runs:
+            if not isinstance(run, dict):
+                malformed_run = True
+                break
+            status = str(run.get("status") or "").strip().lower()
+            if status not in TERMINAL_AUTOMATION_RUN_STATUSES:
+                active_statuses.append(status or "unknown")
+        if malformed_run:
+            result["errors"].append(f"orca automations runs({aid[:8]}) returned malformed run entry")
+            result["skipped"].append({"id": aid, "name": name, "reason": "runs_unavailable"})
+            continue
+        if active_statuses:
+            result["skipped"].append(
+                {
+                    "id": aid,
+                    "name": name,
+                    "reason": f"active_run:{','.join(sorted(set(active_statuses)))}",
+                }
+            )
+            continue
+
+        candidate = {
+            "id": aid,
+            "name": name,
+            "expiredHours": round(elapsed_ms / 3600000.0, 2),
+            "referenceAt": ref_ms,
+            "onceBy": int(a["once"]["by"]),
+        }
+        result["candidates"].append(candidate)
+        if not live:
+            continue
+        rc, out, err = cmd_runner(
+            [orca_bin, "automations", "remove", "--id", aid, "--json"], timeout=30, env=env
+        )
+        try:
+            parse_orca_json_output(rc, out, err, f"orca automations remove({aid[:8]})")
+        except Exception as exc:
+            result["errors"].append(str(exc))
+            result["skipped"].append({"id": aid, "name": name, "reason": "remove_failed"})
+            continue
+        result["removed"].append(candidate)
+    return result
 
 
 def normalize_text(text: str) -> str:
@@ -810,6 +1027,7 @@ def close_chats_batched(
             ok = False
         closed_count = 0
         refused_count = 0
+        closed_chats: list[str] = []
         refused_by_reason: dict[str, int] = {}
         refused_chats: list[dict[str, str]] = []
         if ok:
@@ -821,6 +1039,9 @@ def close_chats_batched(
                     st = str(entry.get("status") or "").lower()
                     if st == "closed":
                         closed_count += 1
+                        cid = str(entry.get("chatId") or "").strip()
+                        if cid:
+                            closed_chats.append(cid)
                     elif st == "refused":
                         refused_count += 1
                         reason = str(entry.get("reason") or "unknown").strip() or "unknown"
@@ -838,6 +1059,7 @@ def close_chats_batched(
                 "requested": len(batch),
                 "closed": closed_count,
                 "refused": refused_count,
+                "closedChats": closed_chats,
                 "refusedByReason": refused_by_reason,
                 "refusedChats": refused_chats,
                 "ids": batch,
@@ -882,6 +1104,109 @@ def filter_new_stalled_findings(
     return fresh
 
 
+def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
+    empty = {"version": 1, "refused_chats": {}}
+    if not path or not os.path.exists(path):
+        return empty, ""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("state root is not a JSON object")
+        refused = data.get("refused_chats")
+        if refused is not None and not isinstance(refused, dict):
+            raise ValueError("refused_chats is not an object")
+        data["version"] = 1
+        data["refused_chats"] = dict(refused or {})
+        return data, ""
+    except Exception as exc:
+        return empty, f"cleanup_state_corrupt: {path}: {exc}"
+
+
+def save_cleanup_state(path: str, state: dict[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cron-cleanup-state.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def update_refused_tracking(
+    state: dict[str, Any],
+    bot_plans: dict[str, dict[str, Any]],
+    now_ms: int,
+) -> None:
+    refused_state = state.get("refused_chats")
+    if not isinstance(refused_state, dict):
+        refused_state = {}
+        state["refused_chats"] = refused_state
+
+    for bot, plan in bot_plans.items():
+        if not isinstance(plan, dict) or "error" in plan:
+            continue
+        candidates = {
+            str(c.get("id") or "")
+            for c in plan.get("candidates") or []
+            if isinstance(c, dict) and c.get("id")
+        }
+        closed_ids: set[str] = set()
+        refused_entries: dict[str, dict[str, Any]] = {}
+        for cr in plan.get("closeResults") or []:
+            if not isinstance(cr, dict) or not cr.get("ok"):
+                continue
+            closed_ids.update(str(cid) for cid in (cr.get("closedChats") or []) if cid)
+            refused_list = [
+                entry
+                for entry in (cr.get("refusedChats") or [])
+                if isinstance(entry, dict) and entry.get("id")
+            ]
+            for entry in refused_list:
+                refused_entries[str(entry["id"])] = entry
+            if not cr.get("closedChats") and int(cr.get("closed") or 0) > 0:
+                batch_ids = {str(cid) for cid in (cr.get("ids") or []) if cid}
+                batch_refused_ids = {str(entry["id"]) for entry in refused_list}
+                if len(batch_ids) - len(batch_refused_ids) == int(cr.get("closed") or 0):
+                    closed_ids.update(batch_ids - batch_refused_ids)
+
+        for cid in list(refused_state.keys()):
+            entry = refused_state.get(cid)
+            if not isinstance(entry, dict):
+                refused_state.pop(cid, None)
+                continue
+            if entry.get("bot") != bot:
+                continue
+            if cid in closed_ids:
+                refused_state.pop(cid, None)
+            elif cid in refused_entries:
+                continue
+            elif cid not in candidates:
+                refused_state.pop(cid, None)
+
+        for cid, rc_entry in refused_entries.items():
+            prev = refused_state.get(cid)
+            prev = prev if isinstance(prev, dict) else {}
+            first = prev.get("first_refused_at")
+            if not _is_positive_number(first):
+                first = now_ms
+            refused_state[cid] = {
+                "bot": bot,
+                "first_refused_at": int(first),
+                "last_refused_at": int(now_ms),
+                "reason": str(rc_entry.get("reason") or "unknown"),
+                "title": str(rc_entry.get("title") or ""),
+            }
+
+
 def execute_cleanup(
     *,
     bots: list[str],
@@ -889,6 +1214,8 @@ def execute_cleanup(
     now_ms: int | None = None,
     env: dict[str, str] | None = None,
     dedupe_file: str | None = None,
+    state_file: str | None = None,
+    stage2_registry_file: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> dict[str, Any]:
     run_env = env if env is not None else build_cron_env(strip_session_id=False)
@@ -909,9 +1236,18 @@ def execute_cleanup(
         "stalledAlertDeduped": False,
         "stalledAlertPreview": None,
         "errors": [],
+        "warnings": [],
         "bots": {},
         "totalCandidates": 0,
         "totalClosedBatches": 0,
+        "automationsScanned": 0,
+        "automationsCandidates": 0,
+        "automationsRemoved": 0,
+        "automationsPreview": [],
+        "automationsRemovedList": [],
+        "automationsSkipped": [],
+        "automationsRegistryFile": "",
+        "automationsRegistryProtected": 0,
     }
 
     # 1. Run detect_stalled_loops.py (fail-safe: abort cleanup if scan fails)
@@ -981,11 +1317,18 @@ def execute_cleanup(
     # 2b. Fetch enabled automations targeting specific chats & recurring automation bases (extra safety net)
     targeted_auto_chat_ids: set[str] = set()
     enabled_recurring_auto_bases: set[str] = set()
+    automations_for_cleanup: list[Any] | None = None
     rc, out, err = cmd_runner([orca_bin, "automations", "list", "--json"], timeout=30, env=run_env)
     try:
         auto_res = parse_orca_json_output(rc, out, err, "orca automations list")
         targeted_auto_chat_ids = extract_targeted_automation_chats(auto_res)
         enabled_recurring_auto_bases = extract_enabled_recurring_automation_bases(auto_res)
+        raw_automations = auto_res.get("automations")
+        if isinstance(raw_automations, list):
+            automations_for_cleanup = raw_automations
+        else:
+            summary["ok"] = False
+            summary["errors"].append("automations_cleanup: automations list missing")
     except Exception as exc:
         # Fail-safe: abort cleanup if automations list fails so we never close a chat with an active automation
         summary["ok"] = False
@@ -1065,6 +1408,68 @@ def execute_cleanup(
         plan["closeResults"] = close_results
         summary["bots"][b] = plan
 
+    # 5. Clean up expired disabled --once automations (hard whitelist + grace + active-run gates)
+    registry_path = (
+        stage2_registry_file if stage2_registry_file is not None else resolve_stage2_registry_file()
+    )
+    auto_cleanup: dict[str, Any] = {
+        "registryFile": registry_path,
+        "registryIds": [],
+        "registryProtected": [],
+        "scanned": 0,
+        "candidates": [],
+        "removed": [],
+        "skipped": [],
+        "warnings": [],
+        "errors": [],
+    }
+    if automations_for_cleanup is not None:
+        auto_cleanup = cleanup_expired_once_automations(
+            automations_for_cleanup,
+            orca_bin=orca_bin,
+            now_ms=now_ts_ms,
+            live=live,
+            registry_file=registry_path,
+            env=run_env,
+            cmd_runner=cmd_runner,
+        )
+    summary["automationsScanned"] = int(auto_cleanup["scanned"])
+    summary["automationsCandidates"] = len(auto_cleanup["candidates"])
+    summary["automationsRemoved"] = len(auto_cleanup["removed"])
+    summary["automationsPreview"] = auto_cleanup["candidates"]
+    summary["automationsRemovedList"] = auto_cleanup["removed"]
+    summary["automationsSkipped"] = auto_cleanup["skipped"]
+    summary["automationsRegistryFile"] = auto_cleanup["registryFile"]
+    summary["automationsRegistryProtected"] = len(auto_cleanup["registryProtected"])
+    summary["warnings"].extend(auto_cleanup["warnings"])
+    for err_msg in auto_cleanup["errors"]:
+        summary["ok"] = False
+        summary["errors"].append(f"automations_cleanup: {err_msg}")
+
+    # 6. Persist refused-chat first_refused_at tracking and last automation audit (live only)
+    if live and state_file:
+        state_obj, state_warn = load_cleanup_state(state_file)
+        if state_warn:
+            summary["warnings"].append(state_warn)
+        update_refused_tracking(state_obj, summary["bots"], now_ts_ms)
+        state_obj["version"] = 1
+        state_obj["updated_at"] = now_str
+        state_obj["automation_cleanup"] = {
+            "timestamp": now_str,
+            "scanned": summary["automationsScanned"],
+            "candidates": auto_cleanup["candidates"],
+            "removed": auto_cleanup["removed"],
+            "skipped": auto_cleanup["skipped"],
+            "registry_file": registry_path,
+            "warnings": auto_cleanup["warnings"],
+            "errors": auto_cleanup["errors"],
+        }
+        try:
+            save_cleanup_state(state_file, state_obj)
+        except Exception as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"state_write: {exc}")
+
     return summary
 
 
@@ -1114,6 +1519,32 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                 parts.append(
                     f"      KEEP(PROT:{p['reason']}) {p['id'][:8]} ({p.get('ageHours', '?')}h) {p['title']}"
                 )
+    if "automationsScanned" in summary:
+        removed_ids = {
+            str(c.get("id") or "") for c in (summary.get("automationsRemovedList") or [])
+        }
+        skipped_auto = summary.get("automationsSkipped") or []
+        parts.append(
+            f"  - automations: scanned={summary.get('automationsScanned', 0)} "
+            f"candidates={summary.get('automationsCandidates', 0)} "
+            f"removed={summary.get('automationsRemoved', 0)} skipped={len(skipped_auto)} "
+            f"registry_protected={summary.get('automationsRegistryProtected', 0)}"
+        )
+        for c in summary.get("automationsPreview") or []:
+            action = "REMOVE" if str(c.get("id") or "") in removed_ids else "CANDIDATE"
+            parts.append(
+                f"      AUTOMATION_{action} {str(c.get('id') or '')[:8]} "
+                f"({c.get('expiredHours')}h) {c.get('name', '')}"
+            )
+        for s in skipped_auto:
+            if verbose or s.get("reason") == "stage2_registry":
+                parts.append(
+                    f"      AUTOMATION_KEEP {str(s.get('id') or '')[:8]} "
+                    f"[{s.get('reason')}] {s.get('name', '')}"
+                )
+    if summary.get("warnings"):
+        for w in summary["warnings"]:
+            parts.append(f"  WARN: {w}")
     if summary.get("errors"):
         for e in summary["errors"]:
             parts.append(f"  ERROR: {e}")
@@ -1143,7 +1574,13 @@ def main() -> int:
     parser.add_argument("--bots", nargs="+", default=DEFAULT_BOTS)
     parser.add_argument("--log-file", default=DEFAULT_LOG_FILE)
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
-    parser.add_argument("--verbose", action="store_true", help="Include protected chat breakdown")
+    parser.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="Cleanup state JSON path")
+    parser.add_argument(
+        "--stage2-registry-file",
+        default=None,
+        help="Stage 2 automation registry JSON path (defaults to planner patrol/stage2_registry.json)",
+    )
+    parser.add_argument("--verbose", action="store_true", help="Include protected chat/automation breakdown")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
 
@@ -1164,7 +1601,12 @@ def main() -> int:
 
     try:
         summary = execute_cleanup(
-            bots=args.bots, live=live, env=env, dedupe_file=DEFAULT_STALLED_DEDUPE_FILE
+            bots=args.bots,
+            live=live,
+            env=env,
+            dedupe_file=DEFAULT_STALLED_DEDUPE_FILE,
+            state_file=args.state_file,
+            stage2_registry_file=args.stage2_registry_file,
         )
         log_text = format_log_entry(summary, verbose=args.verbose or (not live))
         if args.json:

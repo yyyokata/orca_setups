@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -25,6 +26,24 @@ import ci_watch as cw  # noqa: E402
 T0 = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
 REPO = "example/project"
 SHA = "abcdef1234567890abcdef1234567890abcdef12"
+EXPECTED_CALLER_IDENTITY_ENV_KEYS = (
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_SESSION_ID",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_AGENT_PANE",
+    "ORCA_PANE_KEY",
+    "ORCA_AGENT_LAUNCH",
+    "ORCA_AGENT_LAUNCH_TOKEN",
+    "ORCA_AGENT_SESSION_TOOL_TOKEN",
+    "ORCA_SHARED_TOOL_PROCESS_PROVIDER",
+    "HERMES_SESSION_ID",
+    "HERMES_SESSION_CHAT_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_BOT_TOOLS_TOKEN",
+    "ORCA_CHAT_SCRATCH_DIR",
+    "CLAUDECODE",
+)
+EXPECTED_CALLER_IDENTITY_ENV_PREFIXES = ("CLAUDE_CODE_",)
 
 
 def status_payload(
@@ -111,23 +130,81 @@ class FakeProvider(cw.BaseProvider):
 class FakeRunner:
     def __init__(self, handler=None):
         self.calls = []
-        self.bodies = []
+        self.sent_messages = []
         self.handler = handler
         self.orca_rc = 0
-        self.orca_out = '{"ok": true}'
         self.orca_err = ""
+        self.send_script = []
+        self.default_home_chat = "home-sess-1"
+        self.bot_chats_map = {}
+        self.item_show_map = {}
+        self.send_count = 0
 
     def __call__(self, cmd, timeout=60, env=None):
         self.calls.append(list(cmd))
-        if "--body-file" in cmd:
-            idx = cmd.index("--body-file") + 1
-            self.bodies.append(Path(cmd[idx]).read_text(encoding="utf-8"))
         if self.handler is not None:
             res = self.handler(cmd, timeout, env)
             if res is not None:
                 return res
-        if "orchestration" in cmd:
-            return self.orca_rc, self.orca_out, self.orca_err
+        if cmd[1:3] == ["orchestration", "send"]:
+            if len(cmd) != 14:
+                raise AssertionError(f"unexpected orchestration send argv: {cmd}")
+            if cmd[3:6] != ["--from", "orca:background-tasks", "--to"]:
+                raise AssertionError(f"unexpected sender: {cmd}")
+            if cmd[7:9] != ["--type", "status"]:
+                raise AssertionError(f"unexpected type: {cmd}")
+            to = cmd[6]
+            prefix = "orca_session_id:"
+            if not to.startswith(prefix) or to.count(prefix) != 1 or not to[len(prefix):].strip():
+                raise AssertionError(f"bad target address: {cmd}")
+            if cmd[9] != "--subject" or cmd[11] != "--body" or cmd[13] != "--json":
+                raise AssertionError(f"unexpected flags: {cmd}")
+            if any(flag in cmd for flag in ("--chat", "--item", "--body-file")):
+                raise AssertionError(f"forbidden orchestration flag: {cmd}")
+            leaked = [
+                key
+                for key in (env or {})
+                if key in EXPECTED_CALLER_IDENTITY_ENV_KEYS
+                or key.startswith(EXPECTED_CALLER_IDENTITY_ENV_PREFIXES)
+            ]
+            if leaked:
+                raise AssertionError(f"identity env leaked: {sorted(leaked)}")
+            chat_id = to[len(prefix):]
+            self.sent_messages.append({
+                "cmd": list(cmd),
+                "chat_id": chat_id,
+                "to": to,
+                "subject": cmd[10],
+                "body": cmd[12],
+                "env": dict(env or {}),
+            })
+            if self.send_script:
+                return self.send_script.pop(0)
+            if self.orca_rc != 0:
+                return self.orca_rc, "", self.orca_err
+            self.send_count += 1
+            return 0, json.dumps({"ok": True, "result": {"messageId": f"msg-{self.send_count}"}}), ""
+        if cmd[1:4] == ["bot", "chats", "--bot"]:
+            if len(cmd) != 6 or cmd[5] != "--json":
+                raise AssertionError(f"unexpected bot chats argv: {cmd}")
+            bot = cmd[4]
+            chats = self.bot_chats_map.get(bot)
+            if chats is None:
+                chats = [{
+                    "id": self.default_home_chat,
+                    "title": "Home",
+                    "home": True,
+                    "self": False,
+                    "closed": False,
+                }]
+            return 0, json.dumps({"ok": True, "result": {"chats": chats}}, ensure_ascii=False), ""
+        if cmd[1:4] == ["bot", "item", "show"]:
+            if len(cmd) != 6 or cmd[5] != "--json":
+                raise AssertionError(f"unexpected bot item show argv: {cmd}")
+            item_id = cmd[4]
+            if item_id in self.item_show_map:
+                return self.item_show_map[item_id]
+            return 1, json.dumps({"ok": False, "error": {"code": "not_found", "message": f"No item {item_id}"}}), ""
         return 1, "", "unexpected command"
 
 
@@ -160,6 +237,37 @@ class CiWatchTest(unittest.TestCase):
             provider=provider,
             cmd_runner=runner or FakeRunner(),
         )
+
+    def _open_chats(self, home_id, other_id, *, closed=False):
+        return [
+            {"id": home_id, "title": "Home", "home": True, "self": False, "closed": False},
+            {
+                "id": other_id,
+                "title": "Item chat",
+                "home": False,
+                "self": False,
+                "closed": closed,
+            },
+        ]
+
+    def _item_show(self, owner_name, chat_id):
+        return (
+            0,
+            json.dumps({
+                "ok": True,
+                "result": {
+                    "item": {
+                        "number": 12,
+                        "owner": {"name": owner_name, "botId": f"id-{owner_name}"},
+                        "chat": {"id": chat_id, "kind": "chat"},
+                    }
+                },
+            }),
+            "",
+        )
+
+    def _err_json(self, code, message):
+        return json.dumps({"ok": False, "error": {"code": code, "message": message}})
 
     def test_add_list_remove_and_validation(self):
         res = self.add()
@@ -223,11 +331,19 @@ class CiWatchTest(unittest.TestCase):
         self.assertTrue(r["woke_bot"])
         self.assertTrue(r["remove"])
         self.assertEqual(cw.list_watches(self.state_file), [])
-        self.assertEqual(len(runner.calls), 1)
-        cmd = runner.calls[0]
-        self.assertIn("orchestration", cmd)
-        self.assertIn("bot:lead", cmd)
-        self.assertIn("--chat", cmd)
+        self.assertEqual([m["chat_id"] for m in runner.sent_messages], ["home-sess-1"])
+        cmd = runner.sent_messages[0]["cmd"]
+        self.assertEqual(cmd[1:3], ["orchestration", "send"])
+        self.assertEqual(cmd[3:9], [
+            "--from", "orca:background-tasks",
+            "--to", "orca_session_id:home-sess-1",
+            "--type", "status",
+        ])
+        self.assertNotIn("--chat", cmd)
+        self.assertEqual(
+            sum(1 for c in runner.calls if c[1:4] == ["bot", "chats", "--bot"]),
+            1,
+        )
 
     def test_send_failure_retains_watch_then_retries(self):
         self.add()
@@ -241,6 +357,7 @@ class CiWatchTest(unittest.TestCase):
         self.assertFalse(r["woke_bot"])
         self.assertFalse(r["remove"])
         self.assertIn("send_handoff failed", r["error"])
+        self.assertEqual([m["chat_id"] for m in bad.sent_messages], ["home-sess-1"])
         watches = cw.list_watches(self.state_file)
         self.assertEqual(len(watches), 1)
         self.assertIn("send_handoff failed", watches[0]["last_error"])
@@ -250,7 +367,180 @@ class CiWatchTest(unittest.TestCase):
         r2 = summary2["results"][0]
         self.assertTrue(r2["woke_bot"])
         self.assertTrue(r2["remove"])
+        self.assertEqual([m["chat_id"] for m in good.sent_messages], ["home-sess-1"])
         self.assertEqual(cw.list_watches(self.state_file), [])
+
+    def test_send_requires_result_message_id(self):
+        self.add()
+        provider = FakeProvider()
+        for payload in (
+            {"ok": True, "result": {"status": "accepted"}},
+            {"ok": True, "result": {"messageId": "   "}},
+        ):
+            runner = FakeRunner()
+            runner.send_script = [(0, json.dumps(payload), "")]
+            summary = self.poll(provider, live=True, runner=runner)
+            r = summary["results"][0]
+            self.assertFalse(r["woke_bot"])
+            self.assertFalse(r["remove"])
+            self.assertIn("missing result.messageId", r["error"])
+            self.assertEqual(len(runner.sent_messages), 1)
+            self.assertEqual(len(cw.list_watches(self.state_file)), 1)
+
+        good = FakeRunner()
+        summary2 = self.poll(provider, live=True, runner=good)
+        r2 = summary2["results"][0]
+        self.assertTrue(r2["woke_bot"])
+        self.assertTrue(r2["remove"])
+        self.assertEqual(cw.list_watches(self.state_file), [])
+
+    def test_delivery_routes_item_chat_then_home_fallbacks(self):
+        home = "home-sess-1"
+        item_chat = "item-sess-12"
+        cases = [
+            ("active_item_chat", self._open_chats(home, item_chat), self._item_show("lead", item_chat), item_chat),
+            ("closed_item_chat", self._open_chats(home, item_chat, closed=True), self._item_show("lead", item_chat), home),
+            ("owner_mismatch", self._open_chats(home, item_chat), self._item_show("other", item_chat), home),
+            ("item_lookup_missing", self._open_chats(home, item_chat), None, home),
+        ]
+        for name, chats, item_show, expected_chat in cases:
+            with self.subTest(name=name):
+                self.add()
+                runner = FakeRunner()
+                runner.default_home_chat = home
+                runner.bot_chats_map["lead"] = chats
+                if item_show is not None:
+                    runner.item_show_map["12"] = item_show
+                summary = self.poll(FakeProvider(), live=True, runner=runner)
+                r = summary["results"][0]
+                self.assertEqual(r["event"], "ci_passed_ready")
+                self.assertTrue(r["woke_bot"])
+                self.assertTrue(r["remove"])
+                self.assertEqual(len(runner.sent_messages), 1)
+                sent = runner.sent_messages[0]
+                self.assertEqual(sent["chat_id"], expected_chat)
+                self.assertEqual(sent["to"], f"orca_session_id:{expected_chat}")
+                self.assertEqual(sent["cmd"][1:3], ["orchestration", "send"])
+                self.assertEqual(sent["cmd"][3:5], ["--from", "orca:background-tasks"])
+                self.assertNotIn("--chat", sent["cmd"])
+                self.assertNotIn("--item", sent["cmd"])
+                self.assertNotIn("--body-file", sent["cmd"])
+                self.assertEqual(
+                    sum(1 for c in runner.calls if c[1:4] == ["bot", "chats", "--bot"]),
+                    1,
+                )
+                self.assertEqual(
+                    sum(1 for c in runner.calls if c[1:4] == ["bot", "item", "show"]),
+                    1,
+                )
+
+    def test_closed_or_missing_target_falls_back_once_to_home(self):
+        home = "home-sess-1"
+        item_chat = "item-sess-12"
+        provider = FakeProvider()
+
+        self.add()
+        runner = FakeRunner()
+        runner.default_home_chat = home
+        runner.bot_chats_map["lead"] = self._open_chats(home, item_chat)
+        runner.item_show_map["12"] = self._item_show("lead", item_chat)
+        runner.send_script = [
+            (
+                1,
+                self._err_json(
+                    "session_caller_not_live",
+                    "Agent session item-sess-12 has ended: its chat was closed. No message was sent.",
+                ),
+                "",
+            ),
+            (0, json.dumps({"ok": True, "result": {"messageId": "msg-fallback"}}), ""),
+        ]
+        summary = self.poll(provider, live=True, runner=runner)
+        r = summary["results"][0]
+        self.assertEqual(r["event"], "ci_passed_ready")
+        self.assertTrue(r["woke_bot"])
+        self.assertTrue(r["remove"])
+        self.assertEqual(cw.list_watches(self.state_file), [])
+        self.assertEqual([m["chat_id"] for m in runner.sent_messages], [item_chat, home])
+        self.assertEqual(
+            sum(1 for c in runner.calls if c[1:4] == ["bot", "chats", "--bot"]),
+            1,
+        )
+
+        self.add()
+        runner2 = FakeRunner()
+        runner2.default_home_chat = home
+        runner2.bot_chats_map["lead"] = self._open_chats(home, item_chat)
+        runner2.item_show_map["12"] = self._item_show("lead", item_chat)
+        runner2.send_script = [
+            (1, self._err_json("chat_not_found", "target chat not found"), ""),
+            (
+                1,
+                self._err_json(
+                    "session_caller_unknown",
+                    "No Orca agent session home-sess-1 exists on this host.",
+                ),
+                "",
+            ),
+        ]
+        summary2 = self.poll(provider, live=True, runner=runner2)
+        r2 = summary2["results"][0]
+        self.assertFalse(r2["woke_bot"])
+        self.assertFalse(r2["remove"])
+        self.assertIn("fallback failed", r2["error"])
+        self.assertEqual(len(cw.list_watches(self.state_file)), 1)
+        self.assertEqual([m["chat_id"] for m in runner2.sent_messages], [item_chat, home])
+        self.assertEqual(
+            sum(1 for c in runner2.calls if c[1:4] == ["bot", "chats", "--bot"]),
+            1,
+        )
+
+        self.add()
+        runner3 = FakeRunner()
+        runner3.default_home_chat = home
+        runner3.bot_chats_map["lead"] = self._open_chats(home, item_chat)
+        runner3.send_script = [
+            (1, self._err_json("session_caller_not_live", "its chat was closed"), ""),
+        ]
+        summary3 = self.poll(provider, live=True, runner=runner3)
+        r3 = summary3["results"][0]
+        self.assertFalse(r3["woke_bot"])
+        self.assertFalse(r3["remove"])
+        self.assertEqual([m["chat_id"] for m in runner3.sent_messages], [home])
+        self.assertEqual(len(cw.list_watches(self.state_file)), 1)
+
+    def test_identity_env_stripped_for_cron_and_delivery(self):
+        injected = {
+            key: f"secret-{idx}"
+            for idx, key in enumerate(EXPECTED_CALLER_IDENTITY_ENV_KEYS)
+        }
+        injected["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "230000"
+        with mock.patch.dict(os.environ, injected, clear=False):
+            cleaned = cw.build_cron_env(strip_session_id=True)
+        for key in EXPECTED_CALLER_IDENTITY_ENV_KEYS:
+            self.assertNotIn(key, cleaned)
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", cleaned)
+        self.assertIn(cw.SAFE_PATH_DIRS[0], cleaned["PATH"].split(":"))
+        self.assertTrue(cleaned["ORCA_CLI_COMMAND"])
+
+        runner = FakeRunner()
+        explicit_env = dict(cleaned)
+        explicit_env.update(injected)
+        ok, detail = cw.send_handoff(
+            cw.get_orca_bin(cleaned),
+            "lead",
+            "subject",
+            "body",
+            env=explicit_env,
+            cmd_runner=runner,
+        )
+        self.assertTrue(ok, detail)
+        child_env = runner.sent_messages[0]["env"]
+        for key in EXPECTED_CALLER_IDENTITY_ENV_KEYS:
+            self.assertNotIn(key, child_env)
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", child_env)
+        self.assertEqual(child_env["PATH"], cleaned["PATH"])
+        self.assertEqual(child_env["ORCA_CLI_COMMAND"], cleaned["ORCA_CLI_COMMAND"])
 
     def test_transient_errors_alert_after_threshold_once(self):
         self.add()
@@ -275,7 +565,7 @@ class CiWatchTest(unittest.TestCase):
         self.assertEqual(r5["event"], "observer_cli_error")
         self.assertTrue(r5["would_wake"])
         self.assertTrue(r5["woke_bot"])
-        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(len(runner.sent_messages), 1)
         entry = cw.list_watches(self.state_file)[0]
         self.assertTrue(entry["error_alerted"])
         self.assertEqual(entry["consecutive_errors"], 5)
@@ -284,7 +574,7 @@ class CiWatchTest(unittest.TestCase):
         r6 = summary6["results"][0]
         self.assertEqual(r6["event"], "observer_cli_error")
         self.assertFalse(r6["would_wake"])
-        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(len(runner.sent_messages), 1)
         self.assertEqual(len(cw.list_watches(self.state_file)), 1)
 
         running_provider = FakeProvider(
@@ -330,8 +620,8 @@ class CiWatchTest(unittest.TestCase):
         self.assertTrue(r["remove"])
         self.assertEqual(provider.log_calls, 1)
         self.assertEqual(cw.list_watches(self.state_file), [])
-        self.assertEqual(len(runner.calls), 1)
-        sent_body = runner.bodies[0]
+        self.assertEqual(len(runner.sent_messages), 1)
+        sent_body = runner.sent_messages[0]["body"]
         self.assertIn("AssertionError: boom", sent_body)
         self.assertIn("unit-tests", sent_body)
 
@@ -398,8 +688,6 @@ class CiWatchTest(unittest.TestCase):
         self.assertTrue(r2["woke_bot"])
         self.assertTrue(r2["remove"])
         self.assertEqual(cw.list_watches(self.state_file), [])
-        body_file = None
-        # FakeRunner default handles orca; inspect via runner calls in separate live test below.
 
         # Unknown probe stays quiet.
         self.add(stale=10.0)

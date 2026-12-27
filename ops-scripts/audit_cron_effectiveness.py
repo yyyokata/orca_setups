@@ -65,6 +65,7 @@ DEFAULT_CANARY_GRACE_MINUTES = 30.0
 DEFAULT_CANARY_MAX_USD = 15.0
 DEFAULT_HISTORY_LIMIT = 48
 DEFAULT_MAX_ALERT_SAMPLES = 12
+REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000
 
 CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
 WORKING_STATES = {"working", "running", "busy", "active"}
@@ -606,6 +607,12 @@ def resolve_runtime(
         "orca_bin": orca_bin,
         "cleanup_bots": cleanup_bots,
         "cleanup_cfg": cleanup_cfg,
+        "cleanup_state_file": _expand(
+            _str(
+                os.environ.get("ORCA_CLEANUP_STATE"),
+                _str(cleanup_cfg.get("state_file"), os.path.join(orca_root, "state", "cron-cleanup-state.json")),
+            )
+        ),
         "cleanup_idle_hours": _parse_float(
             getattr(args, "cleanup_idle_hours", None) if args is not None else None,
             _parse_float(audit_cfg.get("cleanup_idle_hours"), DEFAULT_CLEANUP_IDLE_HOURS),
@@ -1049,6 +1056,7 @@ def _result(
     live_runs_new: int = 0,
     last_log_ts: float | None = None,
     details: dict[str, Any] | None = None,
+    alert_detail: str = "",
 ) -> dict[str, Any]:
     return {
         "status": status,
@@ -1062,6 +1070,7 @@ def _result(
         "live_runs_new": int(live_runs_new),
         "last_log_ts": last_log_ts,
         "details": details or {},
+        "alert_detail": alert_detail,
     }
 
 
@@ -1076,6 +1085,48 @@ def _probe_error_result(exc: Exception) -> dict[str, Any]:
         issue_codes=["probe_error"],
         issues=[f"probe failed: {str(exc)[:240]}"],
     )
+
+
+def _load_cleanup_refused_state(path: str | None) -> tuple[dict[str, dict[str, Any]], str]:
+    if not path:
+        return {}, ""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}, ""
+    except Exception as exc:  # noqa: BLE001
+        return {}, f"cleanup_state_corrupt: {str(exc)[:160]}"
+    if not isinstance(data, dict):
+        return {}, "cleanup_state_corrupt: root is not an object"
+    refused = data.get("refused_chats")
+    if not isinstance(refused, dict):
+        return {}, "cleanup_state_corrupt: refused_chats is not an object"
+    out: dict[str, dict[str, Any]] = {}
+    for cid, entry in refused.items():
+        if isinstance(cid, str) and cid and isinstance(entry, dict):
+            out[cid] = entry
+    return out, ""
+
+
+def _cleanup_state_health_precheck(settings: dict[str, Any], now_ts: float) -> tuple[bool, str]:
+    refused_state, state_error = _load_cleanup_refused_state(settings.get("cleanup_state_file"))
+    if state_error:
+        return True, state_error
+    now_ms = int(now_ts * 1000)
+    cleanup_bots = {str(b) for b in settings.get("cleanup_bots", [])}
+    for cid, entry in refused_state.items():
+        if str(entry.get("bot") or "") not in cleanup_bots:
+            continue
+        first_refused = entry.get("first_refused_at")
+        if (
+            isinstance(first_refused, (int, float))
+            and not isinstance(first_refused, bool)
+            and first_refused > 0
+            and now_ms - int(first_refused) > REFUSED_ZOMBIE_MS
+        ):
+            return True, f"refused>24h:{cid}"
+    return False, ""
 
 
 def probe_cleanup(
@@ -1098,7 +1149,12 @@ def probe_cleanup(
     live_runs_new = sum(1 for e in live_entries if e["ts"] > since_ts) if since_ts else 0
     last_log_ts = max((e["ts"] for e in log_entries), default=None)
 
-    last_round = log_entries[-1] if log_entries else None
+    complete_live_entries: list[dict[str, Any]] = []
+    for entry in live_entries:
+        fields = parse_fields(entry["head"])
+        if "ok" in fields and "candidates" in fields:
+            complete_live_entries.append(entry)
+    last_round = complete_live_entries[-1] if complete_live_entries else None
     closed_total = 0
     refused_map: dict[str, str] = {}
     last_round_ok = False
@@ -1160,6 +1216,8 @@ def probe_cleanup(
     all_direct_item_ids: set[str] = set()
     residual_samples: list[dict[str, Any]] = []
     refused_samples: list[dict[str, Any]] = []
+    zombie_samples: list[dict[str, Any]] = []
+    refused_state, cleanup_state_error = _load_cleanup_refused_state(settings.get("cleanup_state_file"))
     protected_stale_count = 0
     total_open = 0
     total_open_items = 0
@@ -1258,7 +1316,37 @@ def probe_cleanup(
             if not stale:
                 continue
 
-            if cid[:8] in refused_map:
+            log_refused_reason = refused_map.get(cid[:8])
+            state_entry = refused_state.get(cid)
+            state_matches = (
+                isinstance(state_entry, dict) and state_entry.get("bot") == bot
+            )
+            if state_matches:
+                reason = (
+                    log_refused_reason
+                    if log_refused_reason is not None
+                    else str(state_entry.get("reason") or "")
+                )
+                first_refused = state_entry.get("first_refused_at")
+                if (
+                    isinstance(first_refused, (int, float))
+                    and not isinstance(first_refused, bool)
+                    and first_refused > 0
+                    and now_ms - int(first_refused) > REFUSED_ZOMBIE_MS
+                ):
+                    zombie_samples.append(
+                        {
+                            "type": "refused_zombie_24h",
+                            "bot": bot,
+                            "chat_id": cid,
+                            "idle_hours": round(age_hours, 2),
+                            "refused_hours": round((now_ms - int(first_refused)) / 3600000.0, 2),
+                            "first_refused_at": int(first_refused),
+                            "title": title[:160],
+                            "reason": reason,
+                        }
+                    )
+                    continue
                 refused_samples.append(
                     {
                         "type": "orca_refused",
@@ -1266,7 +1354,19 @@ def probe_cleanup(
                         "chat_id": cid,
                         "idle_hours": round(age_hours, 2),
                         "title": title[:160],
-                        "reason": refused_map[cid[:8]],
+                        "reason": reason,
+                    }
+                )
+                continue
+            if log_refused_reason is not None:
+                refused_samples.append(
+                    {
+                        "type": "orca_refused",
+                        "bot": bot,
+                        "chat_id": cid,
+                        "idle_hours": round(age_hours, 2),
+                        "title": title[:160],
+                        "reason": log_refused_reason,
                     }
                 )
                 continue
@@ -1283,8 +1383,9 @@ def probe_cleanup(
             )
     residual_samples.sort(key=lambda s: -float(s.get("idle_hours") or 0))
     refused_samples.sort(key=lambda s: -float(s.get("idle_hours") or 0))
+    zombie_samples.sort(key=lambda s: (-float(s.get("refused_hours") or 0), str(s.get("chat_id") or "")))
     stale_count = len(residual_samples)
-    refused_stale_count = len(refused_samples)
+    refused_stale_count = len(refused_samples) + len(zombie_samples)
 
     # Mis-kill check across recent rounds: closed records matching Home or open-item chats.
     miskill_samples: list[dict[str, Any]] = []
@@ -1325,12 +1426,20 @@ def probe_cleanup(
     if not log_entries:
         issue_codes.append("log_missing")
         issues.append("cleanup log missing or has no parseable rounds")
+    if cleanup_state_error:
+        issue_codes.append("cleanup_state_error")
+        issues.append(f"cleanup refused state unreadable: {cleanup_state_error}")
     if miskill_samples:
         issue_codes.append("mis_kill")
         issues.append(f"mis-kill risk: {len(miskill_samples)} recent closed record(s) match Home or open-item chats")
     if stale_count > 0:
         issue_codes.append("stale_residual")
         issues.append(f"{stale_count} stale residual chat(s) not cleaned (recall {recall_pct:.1f}%)")
+    if zombie_samples:
+        issue_codes.append("refused_zombie_24h")
+        issues.append(
+            f"{len(zombie_samples)} refused chat(s) remain open for >24h (zombie close deadlock)"
+        )
     if last_round is not None and not last_round_ok:
         issue_codes.append("last_round_not_ok")
         issues.append("latest cleanup round ok=False or contains errors")
@@ -1344,23 +1453,30 @@ def probe_cleanup(
 
     metric = (
         f"recall={recall_pct:.1f}% (closed={closed_total}, stale={stale_count}, "
-        f"refused={refused_stale_count}, protected={protected_stale_count}, mis_kill={len(miskill_samples)})"
+        f"refused={refused_stale_count}, zombies={len(zombie_samples)}, "
+        f"protected={protected_stale_count}, mis_kill={len(miskill_samples)})"
     )
+    alert_detail = ""
+    if zombie_samples:
+        alert_detail = "zombies:" + ",".join(sorted(str(s["chat_id"]) for s in zombie_samples))
     return _result(
         status=status,
         recall_pct=recall_pct,
         miss_count=stale_count + len(miskill_samples),
-        samples=miskill_samples + residual_samples,
+        samples=miskill_samples + residual_samples + zombie_samples,
         effectiveness_metric=metric,
         run_ok_rate=run_ok_rate,
         issue_codes=issue_codes,
         issues=issues,
         live_runs_new=live_runs_new,
         last_log_ts=last_log_ts,
+        alert_detail=alert_detail,
         details={
             "closed": closed_total,
             "stale_residual": stale_count,
             "refused_stale": refused_stale_count,
+            "refused_zombie_24h": len(zombie_samples),
+            "refused_zombies": len(zombie_samples),
             "protected": protected_stale_count,
             "protected_stale": protected_stale_count,
             "mis_kill": len(miskill_samples),
@@ -1369,6 +1485,7 @@ def probe_cleanup(
             "last_round_ok": last_round_ok,
             "last_round_ts": last_round["ts_str"] if last_round else None,
             "refused_count": len(refused_map),
+            "cleanup_state_error": cleanup_state_error,
             "internal_bots": sorted(internal_bots),
         },
     )
@@ -2990,9 +3107,26 @@ def run_audit(
                 state_changed = True
         st["policy"] = dict(spec["policy"])
 
+        graduated_recheck = False
         if st.get("status") == "graduated":
-            probe_results.append(_skipped_graduated_result(spec, st, sha))
-            continue
+            if spec.get("probe") == "cleanup":
+                health_recheck, health_reason = _cleanup_state_health_precheck(settings, now)
+                if health_recheck:
+                    graduated_recheck = True
+                    events.append(
+                        {
+                            "ts": now_iso,
+                            "type": "cleanup_health_recheck",
+                            "script": name,
+                            "reason": health_reason,
+                        }
+                    )
+                else:
+                    probe_results.append(_skipped_graduated_result(spec, st, sha))
+                    continue
+            else:
+                probe_results.append(_skipped_graduated_result(spec, st, sha))
+                continue
 
         since_candidates = [
             float(x)
@@ -3029,6 +3163,19 @@ def run_audit(
         }
         _append_history(st, result, now, now_iso)
         state_changed = True
+        if graduated_recheck:
+            if result["status"] == "PASS":
+                st["status"] = "graduated"
+                result["state"] = "graduated"
+            else:
+                st["status"] = "observing"
+                st["observing_since_ts"] = now
+                st["consecutive_pass_hours"] = 0
+                st["observed_live_runs"] = 0
+                st["graduated_at"] = None
+                result["state"] = "observing"
+            probe_results.append(result)
+            continue
         if result["status"] == "PASS":
             st["consecutive_pass_hours"] = _parse_int(st.get("consecutive_pass_hours")) + 1
             st["observed_live_runs"] = _parse_int(st.get("observed_live_runs")) + max(0, live_runs_new)
@@ -3067,7 +3214,8 @@ def run_audit(
     if alert_required:
         for r in sorted(issues, key=lambda x: x["name"]):
             codes = ",".join(r.get("issue_codes") or []) or "issue"
-            alert_components.append(f"{r['name']}:{r['status']}:{codes}")
+            detail = str(r.get("alert_detail") or "")
+            alert_components.append(f"{r['name']}:{r['status']}:{codes}" + (f":{detail}" if detail else ""))
         for name in sorted(newly_graduated):
             alert_components.append(f"graduate:{name}")
         alert_signature = hashlib.sha256("|".join(alert_components).encode("utf-8")).hexdigest()[:16]
@@ -3209,6 +3357,8 @@ def suggest_fix(result: dict[str, Any]) -> str:
     tips: list[str] = []
     if "stale_residual" in codes:
         tips.append("检查清理保护红线（owner/自动化/open item/refused 原因）是否过保护，并复测残留对话清理")
+    if "refused_zombie_24h" in codes:
+        tips.append("排查超 24h 仍被拒绝关闭的僵尸对话，处理其未读消息/未答复请求或运行中 worker 后再让清理回收")
     if "mis_kill" in codes:
         tips.append("立即核查清理误杀 Home 或直接挂未结案 Item 的对话，收紧清理条件")
     if "hook_escape_spike" in codes:
