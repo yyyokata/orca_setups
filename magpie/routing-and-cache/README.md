@@ -1,9 +1,10 @@
-# Routing, Overflow, and Cache Protection
+# Routing, Overflow, Cache Protection, and Slot Mapping
 
-This directory collects two complementary Magpie practices that make multi-provider setups cheaper and more predictable:
+This directory collects complementary Magpie practices that make multi-provider setups cheaper and more predictable:
 
-1. **Concurrency-capped primary + overflow routing** to protect a high-value quota pool.
+1. **Dual-pool concurrency governance** — gateway-enforced cap on the shared team pool with automatic overflow to the personal pool, replacing LLM-managed concurrency slots.
 2. **Cache Guard** middleware to detect and contain prompt-cache collapse early.
+3. **Effort slot mapping and bot tiering** — generic per-slot model/effort recommendations for direct-chat bots vs background-execution bots.
 
 See also:
 
@@ -12,11 +13,14 @@ See also:
 
 ---
 
-## 1. Concurrency cap + primary/backup overflow routing
+## 1. Dual-pool concurrency governance
 
 ### Pattern
 
-Define an auto-routed group whose members are ordered from the **capped primary** to the **backup pool**, with a per-member concurrency cap on the primary:
+Use two pools behind one ordered, sticky routing group:
+
+- **Personal / primary pool (`provider-primary`)**: monthly base allowance **`$1,500`** (resets on the 1st; unused base does not carry over) plus an optional add-on pack of **`+$750`** (long-lived, carries across months), giving a practical target of about **`$2,250/month`** (~`$75/day`). Stay clear of higher-cost overage tiers.
+- **Shared / team pool (`provider-secondary`)**: hosts the `reasoning-model` and the main `frontier-model`. The gateway enforces a **hard concurrency cap of `4`**; excess demand automatically overflows to the personal pool.
 
 ```json
 {
@@ -25,13 +29,13 @@ Define an auto-routed group whose members are ordered from the **capped primary*
       "id": "auto-model-a",
       "name": "Model A (auto)",
       "members": [
-        "provider-primary/model-a",
-        "provider-secondary/model-a"
+        "provider-secondary/model-a",
+        "provider-primary/model-a"
       ],
       "routing": "order",
       "stays": "auto",
       "caps": {
-        "provider-primary/model-a": 12
+        "provider-secondary/model-a": 4
       }
     }
   ]
@@ -42,29 +46,71 @@ Define an auto-routed group whose members are ordered from the **capped primary*
 
 | Field | Value | Meaning |
 | --- | --- | --- |
-| `members` | `["provider-primary/model-a", "provider-secondary/model-a"]` | Ordered candidates; first member is preferred |
-| `routing` | `order` | Use the first healthy member; fall through to the next candidate when it is unavailable |
-| `stays` | `auto` | Sticky session affinity: keep a session on the member it already uses while it stays healthy, avoiding cache-hostile provider switches |
-| `caps` | `{"provider-primary/model-a": 12}` | Maximum concurrent in-flight requests per member, e.g. cap the high-value quota pool at 12 |
+| `members` | `["provider-secondary/model-a", "provider-primary/model-a"]` | Ordered candidates; the shared team pool is preferred first, the personal pool is the overflow leg |
+| `routing` | `order` | Use the first healthy member; fall through to the next candidate when it is capped or unavailable |
+| `stays` | `auto` | Sticky session affinity: keep a session on the member it already uses while it stays healthy, preserving prompt-cache locality |
+| `caps` | `{"provider-secondary/model-a": 4}` | Maximum concurrent in-flight requests on the shared team pool; tighten this at the infrastructure layer instead of scheduling slots in LLM conversations |
 
-### Why this protects the quota pool
+### Why the cap belongs to the infrastructure layer
 
-- The primary pool often has strict RPM/TPM limits or a shared quota with high marginal value. Capping it at `12` in-flight requests prevents burst traffic and fan-out workers from saturating it (and triggering 429s that hurt every session).
-- When the primary is at its cap, or upstream returns 429/5xx/timeout, the router immediately spills new or retried requests to the backup pool instead of queuing behind the cap.
-- `stays=auto` keeps an established session on its current member while healthy; overflow applies to new demand or failed attempts. That preserves prompt-cache locality for long sessions.
-- Keep model IDs aligned across members (`model-a` on both providers) so clients never need to change model mid-session; only the provider leg changes.
+- **No LLM concurrency traffic cop.** Bots must not ask independent sub-conversations to exchange "stagger", "slot grant" or "wait for release" messages, and must not implement rate limiting with LLM-managed `acquire`/`release` locks. Gateway `caps` (or a stateless A0 queue based on real live OS process counts) enforce limits atomically and cannot deadlock on chat round-trips.
+- **Protect shared team capacity.** A cap of `4` keeps burst traffic and worker fan-out from saturating the team pool or triggering 429s that hurt every session. When the pool is at its cap, or upstream returns 429/5xx/timeout, the router spills new or retried requests to the personal pool.
+- **Preserve cache locality.** `stays=auto` keeps an established session on its current member while healthy; overflow applies only to new demand or failed attempts. Keep model IDs aligned across members (`model-a` on both providers) so clients never change model mid-session.
+- **Bound worker fan-out separately.** Cap concurrent writing workers at 3–4 per repository and split by module/directory/file boundary; the gateway cap is the shared-pool backstop, not a replacement for sensible worker limits.
 
 ### Practical tuning checklist
 
-1. Set the cap to roughly `min(in-flight limit tolerated by primary RPM/TPM, typical parallel worker fan-out)`; start low (e.g. `8`–`12`) and raise after observing 429s and latency.
-2. Verify overflow works with a concurrency burst: watch `usage.jsonl` `served`/`provider` fields or the Magpie usage UI and confirm both providers appear, with the primary never exceeding the configured concurrency.
-3. Confirm 429s on the primary do not fail the request end-to-end; the backup leg should absorb it.
+1. Start with the shared team cap at `4`; raise it only after observing 429s, latency and team-pool headroom. Keep personal-pool spend near the ~`$75/day` reference line.
+2. Verify overflow with a concurrency burst: inspect `usage.jsonl` `served`/`provider` fields or the Magpie usage UI and confirm both pools appear while the shared pool never exceeds its configured cap.
+3. Confirm 429s on the shared pool do not fail requests end-to-end; the personal-pool leg should absorb them.
 4. Monitor error rate and cache hit rate per `(served, effort)`; see `ops-scripts/calibrate_canary.py`.
 5. Do not change model/provider mid-session from the client; route at dispatch time per session only.
 
 ---
 
-## 2. Cache Guard paradigm
+## 2. Effort slot mapping and bot tiering
+
+### Claude Code slot mapping (generic WSL example)
+
+A `wsl.json`-style slot map binds each Claude Code model slot to one `<provider-group>/<model>[1m]` route plus a matching `_effort` value. Keep model IDs generic here and fill them from your own gateway catalog:
+
+| Slot | Recommended tier | Effort | Intended use |
+| --- | --- | --- | --- |
+| `claude.model`, `claude.haiku`, `claude.fable`, small-fast | `fast-model` | `max` only | Background execution workers, fact collection, spec coding, summaries, mechanical tasks |
+| `claude.opus` | `reasoning-model` | `high` | Direct-chat bots (for example Planner and Utility), planning, governance, long-context reasoning |
+| `claude.sonnet` | `frontier-model` | `high` (explicit `max` for high-risk final adjudication) | Execution hub (for example Lead), strict contract review, A3/A4 adversarial review and T4 decisions |
+
+Example (placeholders only):
+
+```json
+{
+  "claude.model": "provider-primary/fast-model[1m]",
+  "claude.model_effort": "max",
+  "claude.haiku": "provider-primary/fast-model[1m]",
+  "claude.haiku_effort": "max",
+  "claude.opus": "provider-secondary/reasoning-model[1m]",
+  "claude.opus_effort": "high",
+  "claude.sonnet": "auto/frontier-model[1m]",
+  "claude.sonnet_effort": "high"
+}
+```
+
+- Use the loopback gateway placeholder (`http://127.0.0.1:3425`) and an environment/placeholder token; never commit real gateway hosts, private IPs, account IDs or credentials.
+- When passing an explicit effort flag, use the base `[1m]` model ID (no `:max`/`:high` suffix in the model field) and set effort separately.
+- Fix model and effort **per session** at dispatch. Do not switch models mid-session; a changed slot map applies only to new dispatches or the next round.
+
+### Direct-chat bots vs background-execution bots
+
+| Bot class | Examples | Default tier / effort | Rules |
+| --- | --- | --- | --- |
+| **Direct-chat bots** | Bots the Owner talks to directly (Planner, Utility) | `reasoning-model:high` (`opus` slot) | Stable, responsive conversation and judgment. Do not leave the frontier model as the passive chat default; route A3/A4/T4 work to the frontier model explicitly per task. |
+| **Execution hub** | Lead, the sole execution and quality owner | `frontier-model:high` (`sonnet` slot) | Handles complex coordination, strict contracts and review adjudication; dispatches workers with explicit per-Action tiers. |
+| **Background-execution bots / workers** | Coding workers, fact collectors, CI/cron helpers, summarizers | `fast-model:max` | Use strong models only for A3/A4 blind review and adjudication; pin model/effort at dispatch; never let a cheap model approve L1/L2 work alone. |
+| **A0 automation** | Cron gates, CI observer, cleanup and fact-pack scripts | No LLM | Run deterministically at zero token cost; wake a model only on a real delta, redline or terminal event. |
+
+---
+
+## 3. Cache Guard paradigm
 
 Cache Guard is a request-path middleware pattern (implementable as a plugin hook or a thin local gateway layer) that watches per-session prompt-cache hit rate and temporarily pauses a session when its cache keeps collapsing, instead of burning quota on full-price prompt re-processing.
 

@@ -21,7 +21,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `relay_hub.py` | relay-host 中继端（HTTP API + SQLite WAL + Token 鉴权 + 长轮询 + `init-tokens`） |
-| `orca_relay.py` | 本机桥接 CLI（`init` / `bind` / `unbind` / `list` / `pause` / `resume` / `status` / `up` / `stop` / `tunnel`） |
+| `orca_relay.py` | 本机桥接 CLI（`init` / `bind` / `unbind` / `list` / `pause` / `resume` / `status` / `wait-outbound` / `up` / `stop` / `tunnel`） |
 | `relay_runtime.py`、`relay_tunnel.py` | 可中断退避、实例进程租约与 SSH child supervisor；与 `orca_relay.py` 同目录部署 |
 | `tests/test_hardening.py` | 瞬断/重启恢复、消费游标边界、双向交叉、旧 schema、peer 在线与 fake SSH 回归 |
 | `tests/mock_orca.py`、`tests/orca_mock_lib.py` | 测试用 mock `orca` CLI 与状态存储（不触碰真实 Orca） |
@@ -196,6 +196,10 @@ python3 "$TOOL_DIR/orca_relay.py" status
 python3 orca_relay.py list
 python3 orca_relay.py status team-sync
 python3 orca_relay.py status team-sync --json
+# 发送前自检（本机→relay-host 不通或心跳超时退出非零，只读无需 token）
+python3 orca_relay.py status --check-ready
+# 等待出站确认落 Hub 且待发队列清空（输出三跳回执）
+python3 orca_relay.py wait-outbound team-sync --after-seq 86 --timeout 12
 
 # 急停（本地 + hub；对方也会停止投递/写入）
 python3 orca_relay.py pause team-sync
@@ -239,6 +243,13 @@ python3 orca_relay.py up --poll-interval 2.0 --wait-timeout 600 --total-wait 360
 - `peer_observation` 只在 hub 内存；`started_at`/`observed_at` 给出观测窗口，热重启后 last_seen/cursor/returned 重置为 unknown，历史消息仍在原 DB。从未出现的 peer 不凭空在线；旧客户端无需加参数，照常使用 after_seq。
 - worker 正常每 60 秒复用原同步节拍查询一次诊断（不增加高频 poll）；断线与恢复摘要带本机队列身份范围、确认游标、缓存 latest/双向进度和观察时间。缓存可能已旧，故障时以显式 `status` 查询与本机状态为准；日志不输出 token/消息正文。
 - 排查顺序：①看本机待确认队列及 `runtime` 原因 → ②看 `tunnel status`、SSH 日志与 hub 可达性 → ③核 channel/latest、对端 after_seq 与观察时间、两方向未获报告覆盖 → ④核本机 `last_applied_seq`/`inject_requests`/`last_delivery_error` 及 Orca 轮次。缺 cursor 的旧 hub 明确 unknown，不能凭空补 0。
+
+### 三跳健康快照 health.json 与 wait-outbound
+
+- `up` 默认在 `state.json` 同目录原子维护 `health.json`（可用 `--health` 覆盖；权限 `0600`，不含 token/正文）。顶层：`version` / `updated_at` / `updated_at_ts` / `peer` / `hub_url` / `bridge{pid,phase,heartbeat_at,heartbeat_at_ts,poll_interval}` / `tunnel{state,pid,alive,local_port}`（复用 `tunnel.pid` 租约检查）/ `channels.<channel>`。
+- 每通道：`local_to_hub{status: ok|degraded|down, hub_reachable, last_ok_at, last_error, consecutive_failures, pending_outbox_count, last_confirmed_seq, last_confirmed_at}`、`hub_to_peer{status: online|stale|unknown, peer_name, peer_reported_cursor, peer_reported_at, unacked_count}`（取自既有 sync 诊断观测，不额外请求；`unacked_count` 为 hub `unreported_by_author[local_peer]` 的精确条数，旧 hub/无精确观测时为 `null`，不用跨频道全局 seq 差值推算）、`local_session{session, last_updated_at, last_applied_seq}`。错误文本对 token/Bearer 做脱敏。
+- `status [channel]` 只读 health.json 并实时校验 `bridge.pid` 存活与心跳（默认 30s 超时即覆盖为 down 并标注 `heartbeat_stale`），无需 `ORCA_RELAY_TOKEN`；人类输出带单行三跳摘要，`--json` 附带评估后的 `health`/`health_live`。
+- `status --check-ready` 在任一通道本机→relay-host 非 ok、不可达或心跳超时时退出 1 并给出 reason；`wait-outbound <channel> [--after-seq N] [--timeout 12]` 轮询到 `last_confirmed_seq > N` 且 `pending_outbox_count == 0` 才成功；断链（bridge 死亡/心跳过期/phase 非 running/`status == down`/`hub_reachable == false`）判定优先于历史确认成功返回，一律非零并打印卡住跳点与 `last_error`。
 
 ## 5. 常用排障
 
@@ -299,6 +310,7 @@ exit "$TEST_RC"
 
 - 断线加固：确定性 clock/wait 验证 transient 包装/继承、1→30 秒封顶/限频/唯一恢复、401/403 不重试、单 channel 隔离/全部失败退出、stop 打断退避与回收进程；fake SSH 验证默认保活 argv、重拉/稳定重置、stale PID/重复启动/日志/停机；真实 loopback HTTP hub+两个 relay 子进程做断线、旧 DB 重启、响应丢失幂等补发与双向交叉，不把单函数 mock 当端到端。
 - 兼容与观测：成功发送/轮询、活跃及并发长轮询/异常释放、60 秒阈值/离线时长、重启 unknown、旧 hub 无 cursor、旧 SQLite schema 完全相等并保留历史正文/seq；pending 与已写入未获 cursor 报告并存，双方向准确比较但不伪称 session 成功处理。
+- 三跳健康：`health.json` 原子写入/0600/脱敏/tunnel 租约观测、transient 降级→连续 3 次 down→恢复、401/403 永久 down、成功推送立即可见、`status` 无 token 只读与心跳/死 PID 覆盖、`--check-ready`、`wait-outbound` 成功/轮询/超时/断链快速失败，以及真实 hub+up 子进程端到端。
 
 ## 8. 已知限制与 relay-host 上线联调注意事项
 

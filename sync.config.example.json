@@ -38,7 +38,12 @@
       "target": "relay",
       "kind": "dir",
       "mode": "sync",
-      "include": ["*.py", "*.md", "tests/**", ".gitignore"],
+      "include": [
+        "*.py",
+        "*.md",
+        "tests/**",
+        ".gitignore"
+      ],
       "exclude": [
         "**/__pycache__/**",
         "__pycache__",
@@ -62,6 +67,12 @@
           "mode": "literal",
           "from": "relay-host-old",
           "to": "relay-host"
+        },
+        {
+          "name": "example-dummy-token",
+          "mode": "literal",
+          "from": "super-secret-token-value",
+          "to": "dummy-relay-token-value"
         }
       ]
     },
@@ -86,7 +97,11 @@
       "source": "/mnt/c/Users/<WIN_USER>/.config/magpie/plugins/magpie-custom-provider-template",
       "target": "magpie/provider-plugin-template/magpie-custom-provider-template",
       "kind": "dir",
-      "include": ["**/*.mjs", "**/*.json", "**/*.md"],
+      "include": [
+        "**/*.mjs",
+        "**/*.json",
+        "**/*.md"
+      ],
       "exclude": [
         "node_modules/**",
         "config.local.json",
@@ -101,12 +116,73 @@
       "target": "ops-scripts",
       "kind": "dir",
       "mode": "diff-only",
-      "include": ["*.py", "*.md"],
+      "include": [
+        "*.py",
+        "*.md",
+        "tests/**"
+      ],
       "exclude": [
         "**/__pycache__/**",
         "__pycache__",
         "*.pyc",
         ".git/**",
+        "*.local.json"
+      ],
+      "replacements": true
+    },
+    {
+      "name": "hooks-source",
+      "source": "~/.claude/hooks",
+      "target": "claude-hooks",
+      "kind": "dir",
+      "include": [
+        "pre_read_guard.py",
+        "pre_bash_guard.py",
+        "tests/**"
+      ],
+      "exclude": [
+        "**/__pycache__/**",
+        "__pycache__",
+        "*.pyc",
+        "post_compact_pointer.py"
+      ],
+      "replacements": true
+    },
+    {
+      "name": "shared-rules-docs",
+      "source": "~/.orca/bots/shared-rules",
+      "target": "orca-multi-agent/shared-rules",
+      "kind": "dir",
+      "mode": "diff-only",
+      "include": [
+        "*.md"
+      ],
+      "exclude": [
+        "**/__pycache__/**",
+        "__pycache__",
+        "*.pyc",
+        "tests/**"
+      ],
+      "replacements": true
+    },
+    {
+      "name": "shared-rules-tools",
+      "source": "~/.orca/bots/shared-rules",
+      "target": "ops-scripts",
+      "kind": "dir",
+      "mode": "diff-only",
+      "include": [
+        "ci_watch.py",
+        "prep_review_pack.py",
+        "extract_handoff_card.py",
+        "repomap.py",
+        "tests/test_ci_watch.py",
+        "tests/test_prep_review_pack.py"
+      ],
+      "exclude": [
+        "**/__pycache__/**",
+        "__pycache__",
+        "*.pyc",
         "*.local.json"
       ],
       "replacements": true

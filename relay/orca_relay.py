@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import errno
 import hashlib
 import http.client
@@ -33,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 
 from relay_runtime import ProcessLease, RetryBackoff, install_stop_signals, restore_signals
 
@@ -54,6 +56,8 @@ SENT_HASH_LIMIT = 100
 MAX_INJECT_ATTEMPTS = 3
 ERROR_LOG_THROTTLE_SECONDS = 10.0
 DIAGNOSTIC_INTERVAL_SECONDS = 60.0
+HEARTBEAT_STALE_SECONDS = 30.0
+HEALTH_VERSION = 1
 
 NETWORK_ERRNOS = {
     errno.ECONNABORTED, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE,
@@ -393,6 +397,252 @@ def atomic_write_text(path: str, text: str, mode: int = 0o600) -> None:
         raise
 
 
+def resolve_health_path(state_path: str, cli_value: str | None = None) -> str:
+    if cli_value:
+        return os.path.abspath(os.path.expanduser(cli_value))
+    return os.path.join(os.path.dirname(os.path.abspath(state_path)), "health.json")
+
+
+def iso_utc(ts) -> str | None:
+    if ts is None or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_iso(value):
+    if isinstance(value, str) and value.endswith("+00:00"):
+        return value[:-6] + "Z"
+    return value
+
+
+def pid_alive(pid) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def read_health_file(path: str | None) -> tuple[dict | None, str | None]:
+    """读取 health.json：返回 (data, error)。error 为 'missing' 或 'corrupt: ...'。"""
+    if not path:
+        return None, "missing"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"corrupt: {exc}"
+    if not isinstance(data, dict):
+        return None, "corrupt: health.json 必须是 JSON 对象"
+    return data, None
+
+
+def summarize_peer_observation(observation, local_peer: str):
+    """从 hub status 的 peer_observation 提取对端游标；无观测返回 None（不额外发请求）。"""
+    if not isinstance(observation, dict):
+        return None
+    # 兼容直接传 peer_observation 或传完整 hub status 响应（含 peer_observation 字段）
+    if not isinstance(observation.get("peers"), list) and isinstance(observation.get("peer_observation"), dict):
+        observation = observation["peer_observation"]
+    peers = [
+        p for p in (observation.get("peers") or [])
+        if isinstance(p, dict) and p.get("peer") != local_peer
+    ]
+    if not peers:
+        return None
+
+    def _rank(peer):
+        cursor = peer.get("reported_after_seq")
+        has_cursor = isinstance(cursor, int) and not isinstance(cursor, bool)
+        return (
+            0 if peer.get("state") == "online" else 1,
+            0 if has_cursor else 1,
+            str(peer.get("peer")),
+        )
+
+    peer = min(peers, key=_rank)
+    cursor = peer.get("reported_after_seq")
+    if isinstance(cursor, bool) or not isinstance(cursor, int):
+        cursor = None
+    raw_state = peer.get("state")
+    if raw_state == "online":
+        status = "online"
+    elif raw_state == "offline":
+        status = "stale"
+    else:
+        status = "unknown"
+    reported_at = _normalize_iso(peer.get("reported_after_seq_at"))
+    unreported_by_author = peer.get("unreported_by_author")
+    unacked = None
+    if isinstance(unreported_by_author, dict):
+        count = unreported_by_author.get(local_peer, 0)
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            unacked = count
+    return {
+        "status": status,
+        "peer_name": peer.get("peer"),
+        "peer_reported_cursor": cursor,
+        "peer_reported_at": reported_at if isinstance(reported_at, str) else None,
+        "unacked_count": unacked,
+    }
+
+
+def evaluate_health(
+    health: dict,
+    *,
+    now: float | None = None,
+    stale_seconds: float = HEARTBEAT_STALE_SECONDS,
+    pid_alive_fn=pid_alive,
+) -> dict:
+    """只读评估 health.json：实时校验 bridge PID 存活与心跳新鲜度，必要时覆盖为 down。"""
+    out = copy.deepcopy(health) if isinstance(health, dict) else {}
+    now_ts = time.time() if now is None else float(now)
+    bridge = out.get("bridge") if isinstance(out.get("bridge"), dict) else {}
+    phase = bridge.get("phase")
+    alive = bool(pid_alive_fn(bridge.get("pid")))
+    hb = bridge.get("heartbeat_at_ts")
+    hb_valid = isinstance(hb, (int, float)) and not isinstance(hb, bool)
+    age = max(0.0, now_ts - float(hb)) if hb_valid else None
+    stale = (not hb_valid) or (age is not None and age > float(stale_seconds))
+    issues = []
+    if phase != "running":
+        issues.append(f"bridge_phase={phase}")
+    if not alive:
+        issues.append("bridge_pid_dead")
+    if stale:
+        issues.append("heartbeat_stale")
+    out["live"] = {
+        "checked_at": iso_utc(now_ts),
+        "checked_at_ts": now_ts,
+        "bridge_pid_alive": alive,
+        "heartbeat_stale": bool(stale),
+        "heartbeat_age_seconds": age,
+        "heartbeat_stale_threshold_seconds": float(stale_seconds),
+        "issues": issues,
+        "healthy": not issues,
+    }
+    channels = out.get("channels")
+    if isinstance(channels, dict):
+        for ch in channels.values():
+            if not isinstance(ch, dict):
+                continue
+            lth = ch.get("local_to_hub")
+            if not isinstance(lth, dict):
+                lth = {}
+                ch["local_to_hub"] = lth
+            lth["heartbeat_stale"] = bool(stale)
+            if issues:
+                lth["status"] = "down"
+                lth["hub_reachable"] = False
+                lth["down_reason"] = ",".join(issues)
+    return out
+
+
+def format_three_hop_line(channel: str, channel_health: dict | None) -> str:
+    if not isinstance(channel_health, dict):
+        return f"❓ {channel}: 尚无健康快照"
+    ls = channel_health.get("local_session") if isinstance(channel_health.get("local_session"), dict) else {}
+    lth = channel_health.get("local_to_hub") if isinstance(channel_health.get("local_to_hub"), dict) else {}
+    htp = channel_health.get("hub_to_peer") if isinstance(channel_health.get("hub_to_peer"), dict) else {}
+    seq = ls.get("last_applied_seq")
+    hop1 = f"✅ 本机会话 seq={seq if seq is not None else 'unknown'}"
+    status = lth.get("status")
+    hub_seq = lth.get("last_confirmed_seq")
+    pending = lth.get("pending_outbox_count")
+    if status == "ok":
+        hop2 = f"✅ 本机→relay-host 正常 (hub_seq={hub_seq if hub_seq is not None else '-'}, pending={pending})"
+    elif status == "degraded":
+        reason = lth.get("last_error") or "hub_unreachable"
+        hop2 = f"⚠️ 本机→relay-host 降级 (reason={reason}, pending={pending})"
+    else:
+        reason = lth.get("down_reason") or lth.get("last_error") or "hub_unreachable"
+        hop2 = f"❌ 本机→relay-host 断链 (reason={reason}, pending={pending})"
+    pstat = htp.get("status") or "unknown"
+    peer = htp.get("peer_name") or "对端"
+    cursor = htp.get("peer_reported_cursor")
+    unacked = htp.get("unacked_count")
+    last_seen = htp.get("peer_reported_at") or "unknown"
+    detail = (
+        f"peer_cursor={cursor if cursor is not None else 'unknown'}, "
+        f"unacked={unacked if unacked is not None else 'unknown'}, "
+        f"last_seen={last_seen}"
+    )
+    if pstat == "unknown":
+        hop3 = "❓ relay-host→对端 未知" if peer == "对端" and cursor is None else f"❓ relay-host→{peer} 未知 ({detail})"
+    elif pstat == "online" and unacked in (None, 0):
+        hop3 = f"✅ relay-host→{peer} 在线 ({detail})"
+    elif pstat == "stale":
+        hop3 = f"⏳ relay-host→{peer} 待拉取 ({detail})"
+    else:
+        hop3 = f"⏳ relay-host→{peer} 待拉取 ({detail})"
+    return f"{hop1} ｜ {hop2} ｜ {hop3}"
+
+
+def tunnel_local_port(hub_url: str | None):
+    try:
+        parsed = urllib.parse.urlsplit(hub_url or "")
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None:
+        return int(port)
+    if parsed.scheme == "https":
+        return 443
+    if parsed.scheme == "http":
+        return 80
+    return None
+
+
+def tunnel_health_snapshot(pid_file: str | None, hub_url: str | None) -> dict:
+    """复用 ProcessLease 的 tunnel 租约检查（非阻塞）；只输出状态，不打印日志。"""
+    result = {
+        "state": "unknown",
+        "pid": None,
+        "alive": False,
+        "local_port": tunnel_local_port(hub_url),
+    }
+    if not pid_file:
+        return result
+    try:
+        raw = ProcessLease.status(pid_file)
+    except Exception:  # noqa: BLE001 - 健康快照不得阻塞/打断同步
+        return result
+    lease_state = raw.get("state") or "unknown"
+    phase = raw.get("phase")
+    child_pid = raw.get("child_pid")
+    supervisor_pid = raw.get("supervisor_pid")
+    alive = False
+    if lease_state == "running":
+        state = phase if isinstance(phase, str) and phase else "running"
+        alive = (
+            state == "running"
+            and isinstance(child_pid, int)
+            and not isinstance(child_pid, bool)
+            and child_pid > 0
+        )
+        if alive:
+            pid = child_pid
+        elif isinstance(supervisor_pid, int) and not isinstance(supervisor_pid, bool):
+            pid = supervisor_pid
+        else:
+            pid = child_pid
+    else:
+        state = lease_state
+        pid = supervisor_pid if isinstance(supervisor_pid, int) and not isinstance(supervisor_pid, bool) else child_pid
+    result["state"] = state
+    result["pid"] = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+    result["alive"] = bool(alive)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 配置与状态
 # ---------------------------------------------------------------------------
@@ -606,6 +856,290 @@ class StateStore:
             return fn(ch)
 
         return self.update(mutator)
+
+
+class HealthStore:
+    """health.json 原子写入器：零密钥，记录 bridge/tunnel 与每通道三跳状态。"""
+
+    def __init__(
+        self,
+        path: str,
+        cfg: dict,
+        state_store: StateStore,
+        poll_interval: float,
+        *,
+        tunnel_pid_file: str | None = None,
+        wall_clock=time.time,
+        token_env: str | None = None,
+    ):
+        self.path = os.path.abspath(os.path.expanduser(path))
+        self.state_store = state_store
+        self.poll_interval = float(poll_interval)
+        self.tunnel_pid_file = tunnel_pid_file
+        self.peer = cfg.get("peer")
+        self.hub_url = cfg.get("hub_url")
+        self.token_env = token_env or cfg.get("token_env")
+        self.wall_clock = wall_clock
+        self._lock = threading.RLock()
+        self._bindings: dict[str, dict] = {}
+        self._channels: dict[str, dict] = {}
+        self._bridge_phase = "running"
+        self._heartbeat_ts = None
+        self._last_write_ts = None
+        self._last_write_error_at = None
+        self._log = logging.getLogger("orca-relay.health")
+
+    # ----- 配置/生命周期 -----
+
+    def set_channels(self, channels: dict | None, *, write: bool = False) -> None:
+        channels = channels if isinstance(channels, dict) else {}
+        with self._lock:
+            now = self.wall_clock()
+            changed = False
+            for name in list(self._channels.keys()):
+                if name not in channels:
+                    del self._channels[name]
+                    changed = True
+            for name, binding in channels.items():
+                self._bindings[name] = binding if isinstance(binding, dict) else {}
+                if name not in self._channels:
+                    self._channels[name] = self._new_channel_entry()
+                    changed = True
+            for name in list(self._bindings.keys()):
+                if name not in channels:
+                    del self._bindings[name]
+            if write and changed:
+                self._write_locked(now)
+
+    def update_config(self, cfg: dict) -> None:
+        with self._lock:
+            self.peer = cfg.get("peer")
+            self.hub_url = cfg.get("hub_url")
+            if cfg.get("token_env"):
+                self.token_env = cfg.get("token_env")
+
+    def start(self) -> None:
+        with self._lock:
+            now = self.wall_clock()
+            self._bridge_phase = "running"
+            self._heartbeat_ts = now
+            self._write_locked(now)
+
+    def stop(self) -> None:
+        with self._lock:
+            now = self.wall_clock()
+            self._bridge_phase = "stopped"
+            self._heartbeat_ts = now
+            for entry in self._channels.values():
+                lth = entry["local_to_hub"]
+                lth["status"] = "down"
+                lth["hub_reachable"] = False
+                if not lth.get("last_error"):
+                    lth["last_error"] = "bridge stopped"
+            self._write_locked(now)
+
+    def heartbeat_if_due(self) -> bool:
+        with self._lock:
+            if self._bridge_phase != "running":
+                return False
+            now = self.wall_clock()
+            if self._last_write_ts is not None and now - self._last_write_ts < self.poll_interval:
+                return False
+            self._heartbeat_ts = now
+            self._write_locked(now)
+            return True
+
+    def touch(self) -> None:
+        with self._lock:
+            now = self.wall_clock()
+            self._heartbeat_ts = now
+            self._write_locked(now)
+
+    # ----- 通道事件 -----
+
+    def _new_channel_entry(self) -> dict:
+        return {
+            "local_to_hub": {
+                "status": "degraded",
+                "hub_reachable": False,
+                "last_ok_at_ts": None,
+                "last_error": None,
+                "consecutive_failures": 0,
+            },
+            "hub_to_peer": {
+                "status": "unknown",
+                "peer_name": None,
+                "peer_reported_cursor": None,
+                "peer_reported_at": None,
+                "unacked_count": None,
+            },
+        }
+
+    def _entry(self, channel: str) -> dict:
+        entry = self._channels.get(channel)
+        if entry is None:
+            entry = self._new_channel_entry()
+            self._channels[channel] = entry
+        return entry
+
+    def _merge_observation(self, entry: dict, observation) -> None:
+        summary = summarize_peer_observation(observation, self.peer)
+        if summary is not None:
+            entry["hub_to_peer"] = summary
+
+    def channel_ok(self, channel: str, observation=None) -> None:
+        with self._lock:
+            now = self.wall_clock()
+            entry = self._entry(channel)
+            lth = entry["local_to_hub"]
+            lth["status"] = "ok"
+            lth["hub_reachable"] = True
+            lth["last_ok_at_ts"] = now
+            lth["last_error"] = None
+            lth["consecutive_failures"] = 0
+            self._merge_observation(entry, observation)
+            self._heartbeat_ts = now
+            self._write_locked(now)
+
+    def channel_error(
+        self,
+        channel: str,
+        message: str,
+        *,
+        permanent: bool = False,
+        failures: int | None = None,
+        observation=None,
+    ) -> None:
+        with self._lock:
+            now = self.wall_clock()
+            entry = self._entry(channel)
+            lth = entry["local_to_hub"]
+            previous = lth.get("consecutive_failures")
+            if isinstance(previous, bool) or not isinstance(previous, int):
+                previous = 0
+            count = int(failures) if isinstance(failures, int) and not isinstance(failures, bool) else previous + 1
+            count = max(1, count)
+            lth["consecutive_failures"] = count
+            lth["hub_reachable"] = False
+            lth["status"] = "down" if (permanent or count >= 3) else "degraded"
+            lth["last_error"] = self._redact(message)
+            self._merge_observation(entry, observation)
+            self._heartbeat_ts = now
+            self._write_locked(now)
+
+    # ----- 脱敏与快照 -----
+
+    def _redact(self, message) -> str:
+        text = str(message)
+        secrets = []
+        if self.token_env:
+            token = os.environ.get(self.token_env)
+            if token:
+                secrets.append(token.strip())
+                secrets.append(token)
+        for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+            text = text.replace(secret, "***")
+        text = re.sub(r"(?i)(bearer\s+)[^\s,;\"]+", r"\1***", text)
+        return text[:500]
+
+    def _read_state_safe(self) -> dict:
+        try:
+            return self.state_store.read() if self.state_store is not None else {}
+        except Exception:  # noqa: BLE001 - 健康快照不因状态文件临时损坏而停写
+            return {}
+
+    def _build_snapshot_locked(self, now: float) -> dict:
+        state = self._read_state_safe()
+        state_channels = state.get("channels") if isinstance(state, dict) else None
+        if not isinstance(state_channels, dict):
+            state_channels = {}
+        channels_out = {}
+        for name, entry in self._channels.items():
+            st = state_channels.get(name)
+            if not isinstance(st, dict):
+                st = {}
+            pending = st.get("pending_outbox")
+            pending_count = len(pending) if isinstance(pending, list) else 0
+            confirmed = st.get("last_confirmed_outbound")
+            confirmed_seq = None
+            confirmed_at = None
+            if isinstance(confirmed, dict):
+                seq_val = confirmed.get("seq")
+                if isinstance(seq_val, int) and not isinstance(seq_val, bool) and seq_val > 0:
+                    confirmed_seq = seq_val
+                at_val = confirmed.get("confirmed_at")
+                if isinstance(at_val, (int, float)) and not isinstance(at_val, bool):
+                    confirmed_at = float(at_val)
+            lth_src = entry["local_to_hub"]
+            lth = {
+                "status": lth_src.get("status", "degraded"),
+                "hub_reachable": bool(lth_src.get("hub_reachable")),
+                "last_ok_at": iso_utc(lth_src.get("last_ok_at_ts")),
+                "last_error": lth_src.get("last_error"),
+                "consecutive_failures": int(lth_src.get("consecutive_failures") or 0),
+                "pending_outbox_count": pending_count,
+                "last_confirmed_seq": confirmed_seq,
+                "last_confirmed_at": iso_utc(confirmed_at),
+            }
+            htp_src = entry["hub_to_peer"]
+            cursor = htp_src.get("peer_reported_cursor")
+            if isinstance(cursor, bool) or not isinstance(cursor, int):
+                cursor = None
+            # 精确值取自 hub peer_observation 的 unreported_by_author[local_peer]；
+            # 不用跨频道全局 seq 差值推算，无精确观测时保持 None。
+            unacked = htp_src.get("unacked_count")
+            if isinstance(unacked, bool) or not isinstance(unacked, int) or unacked < 0:
+                unacked = None
+            htp = {
+                "status": htp_src.get("status", "unknown"),
+                "peer_name": htp_src.get("peer_name"),
+                "peer_reported_cursor": cursor,
+                "peer_reported_at": htp_src.get("peer_reported_at"),
+                "unacked_count": unacked,
+            }
+            session = st.get("session") or (self._bindings.get(name) or {}).get("session")
+            last_updated = st.get("last_updated_at")
+            last_applied = st.get("last_applied_seq")
+            ls = {
+                "session": session,
+                "last_updated_at": int(last_updated) if isinstance(last_updated, int) and not isinstance(last_updated, bool) else 0,
+                "last_applied_seq": int(last_applied) if isinstance(last_applied, int) and not isinstance(last_applied, bool) else 0,
+            }
+            channels_out[name] = {
+                "local_to_hub": lth,
+                "hub_to_peer": htp,
+                "local_session": ls,
+            }
+        return {
+            "version": HEALTH_VERSION,
+            "updated_at": iso_utc(now),
+            "updated_at_ts": float(now),
+            "peer": self.peer,
+            "hub_url": self.hub_url,
+            "bridge": {
+                "pid": os.getpid(),
+                "phase": self._bridge_phase,
+                "heartbeat_at": iso_utc(self._heartbeat_ts),
+                "heartbeat_at_ts": float(self._heartbeat_ts) if self._heartbeat_ts is not None else None,
+                "poll_interval": self.poll_interval,
+            },
+            "tunnel": tunnel_health_snapshot(self.tunnel_pid_file, self.hub_url),
+            "channels": channels_out,
+        }
+
+    def _write_locked(self, now: float) -> None:
+        try:
+            snapshot = self._build_snapshot_locked(now)
+            atomic_write_text(
+                self.path,
+                json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                0o600,
+            )
+            self._last_write_ts = now
+        except Exception as exc:  # noqa: BLE001 - 健康文件写失败不能中断中继主流程
+            if self._last_write_error_at is None or now - self._last_write_error_at >= 60.0:
+                self._last_write_error_at = now
+                self._log.warning("写入 health.json 失败: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1052,6 +1586,8 @@ class BridgeContext:
         verbose: bool = False,
         clock=time.monotonic,
         wait=None,
+        health_store: "HealthStore | None" = None,
+        wall_clock=time.time,
     ):
         self.clock = clock
         self.wait = wait or (lambda event, seconds: event.wait(seconds))
@@ -1064,6 +1600,8 @@ class BridgeContext:
         self.wait_timeout = wait_timeout
         self.total_wait = total_wait
         self.verbose = verbose
+        self.health_store = health_store
+        self.wall_clock = wall_clock
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
 
@@ -1147,6 +1685,27 @@ class ChannelWorker(threading.Thread):
         if self.failure is None or phase == "failed":
             self._runtime_phase = phase
 
+    # ----- 健康快照（health.json） -----
+
+    def _health_touch(self) -> None:
+        store = self.ctx.health_store
+        if store is not None:
+            store.touch()
+
+    def _health_ok(self, observation=None) -> None:
+        store = self.ctx.health_store
+        if store is not None:
+            store.channel_ok(self.channel, observation=observation)
+
+    def _health_error(self, message: str, *, permanent: bool = False,
+                      failures: int | None = None, observation=None) -> None:
+        store = self.ctx.health_store
+        if store is not None:
+            store.channel_error(
+                self.channel, message, permanent=permanent, failures=failures,
+                observation=observation,
+            )
+
     def _diagnostic(self):
         state = self._channel_state()
         summary = pending_outbox_summary(state.get("pending_outbox") or [])
@@ -1163,7 +1722,10 @@ class ChannelWorker(threading.Thread):
         self.failure = f"{type(exc).__name__}: {exc}"
         self._log.error("channel 永久失败，停止该通道但不影响其它通道: %s; %s",
                         self.failure, self._diagnostic(), exc_info=self.ctx.verbose)
-        self._set_runtime("failed", error=self.failure)
+        try:
+            self._set_runtime("failed", error=self.failure)
+        finally:
+            self._health_error(self.failure, permanent=True, observation=self._last_observation)
 
     def _collect_outbound(self):
         try:
@@ -1331,6 +1893,7 @@ class ChannelWorker(threading.Thread):
         state = self._channel_state()
         if state.get("paused"):
             self._log.debug("本地已暂停，跳过本轮同步")
+            self._health_touch()
             self._sleep(wait_seconds if wait_seconds > 0 else self.ctx.poll_interval)
             return
 
@@ -1338,6 +1901,7 @@ class ChannelWorker(threading.Thread):
         if self._collector is None:
             self._poll_outbound()
         if self._retry.remaining() > 0:
+            self._health_touch()
             return
         try:
             if not state.get("cursor_initialized", True):
@@ -1397,6 +1961,7 @@ class ChannelWorker(threading.Thread):
                 self._next_diagnostic = now + DIAGNOSTIC_INTERVAL_SECONDS
             failures = self._retry.reset()
             self._set_runtime("running")
+            self._health_ok(observation=self._last_observation)
             if failures:
                 self._log.info("hub 连接已恢复（此前瞬态失败 %s 次）; %s", failures, self._diagnostic())
             elif diagnosed:
@@ -1407,7 +1972,11 @@ class ChannelWorker(threading.Thread):
             if not is_transient_hub_error(exc):
                 raise
             delay, should_log = self._retry.fail()
-            self._set_runtime("retrying", error=f"{type(exc).__name__}: {exc}",
+            message = f"{type(exc).__name__}: {exc}"
+            self._health_error(
+                message, failures=self._retry.failures, observation=self._last_observation
+            )
+            self._set_runtime("retrying", error=message,
                               retry_in_seconds=delay, failures=self._retry.failures)
             if should_log:
                 self._log.warning("hub 瞬态失败，%.1fs 后重试（第 %s 次）: %s; %s",
@@ -1626,6 +2195,7 @@ class ChannelWorker(threading.Thread):
 
             self._update_channel(mut)
             self._hub_paused = False
+            self._health_ok(observation=self._last_observation)
 
     # ----- 入站处理 -----
 
@@ -1942,6 +2512,10 @@ def _resolve_paths(args: argparse.Namespace) -> tuple[str, str]:
     config_path = resolve_config_path(getattr(args, "config", None))
     state_path = resolve_state_path(config_path, getattr(args, "state", None))
     return config_path, state_path
+
+
+def _health_path_from_args(args: argparse.Namespace, state_path: str) -> str:
+    return resolve_health_path(state_path, getattr(args, "health", None))
 
 
 def _print_json(data) -> None:
@@ -2276,7 +2850,13 @@ def peer_progress_text(hub_status, local_peer):
             if texts else "对端拉取进度=unknown（尚无对端观测）")
 
 
-def _collect_status(cfg: dict, store: StateStore, channel: str) -> dict:
+def _collect_status(
+    cfg: dict,
+    store: StateStore,
+    channel: str,
+    health_path: str | None = None,
+    now: float | None = None,
+) -> dict:
     binding = cfg["channels"][channel]
     ch_state_raw = store.read().get("channels", {}).get(channel)
     ch_state = normalize_channel_state(dict(ch_state_raw or {}), binding)
@@ -2313,7 +2893,71 @@ def _collect_status(cfg: dict, store: StateStore, channel: str) -> dict:
         }
     except (ConfigError, HubError) as e:
         info["hub_error"] = str(e)
+    info["health_path"] = health_path
+    info["health"] = None
+    info["health_live"] = None
+    info["health_error"] = None
+    if health_path:
+        raw_health, health_error = read_health_file(health_path)
+        if raw_health is None:
+            info["health_error"] = health_error
+        else:
+            evaluated = evaluate_health(raw_health, now=now)
+            ch_health = (evaluated.get("channels") or {}).get(channel)
+            if isinstance(ch_health, dict):
+                info["health"] = ch_health
+                info["health_live"] = evaluated.get("live")
+            else:
+                info["health_error"] = f"health.json 缺少通道 {channel}"
     return info
+
+
+def _check_ready_rows(
+    channels: list[str],
+    health_path: str,
+    now: float | None = None,
+):
+    raw_health, health_error = read_health_file(health_path)
+    rows = []
+    evaluated = None
+    if raw_health is None:
+        for channel in channels:
+            rows.append({
+                "channel": channel, "ready": False, "reason": health_error or "health_missing",
+                "three_hop": f"❓ {channel}: health.json 不可用（{health_error}）",
+            })
+        return False, rows, None
+    evaluated = evaluate_health(raw_health, now=now)
+    for channel in channels:
+        ch_health = (evaluated.get("channels") or {}).get(channel)
+        if not isinstance(ch_health, dict):
+            rows.append({
+                "channel": channel, "ready": False, "reason": "channel_health_missing",
+                "three_hop": f"❓ {channel}: health.json 缺少该通道",
+            })
+            continue
+        lth = ch_health.get("local_to_hub") if isinstance(ch_health.get("local_to_hub"), dict) else {}
+        status = lth.get("status")
+        ready = (
+            status == "ok"
+            and bool(lth.get("hub_reachable"))
+            and not bool(lth.get("heartbeat_stale"))
+        )
+        reason = None
+        if not ready:
+            reason = lth.get("down_reason") or lth.get("last_error") or f"local_to_hub_{status}"
+        rows.append({
+            "channel": channel,
+            "ready": ready,
+            "reason": reason,
+            "status": status,
+            "hub_reachable": bool(lth.get("hub_reachable")),
+            "heartbeat_stale": bool(lth.get("heartbeat_stale")),
+            "pending_outbox_count": lth.get("pending_outbox_count"),
+            "last_confirmed_seq": lth.get("last_confirmed_seq"),
+            "three_hop": format_three_hop_line(channel, ch_health),
+        })
+    return (all(r["ready"] for r in rows) if rows else True), rows, evaluated
 
 
 def _print_progress(info):
@@ -2361,15 +3005,48 @@ def _print_progress(info):
               f"未获报告覆盖条数={row['unreported_message_count'] if row['unreported_message_count'] is not None else 'unknown'}")
 
 
+def _health_summary_text(info: dict) -> str:
+    if isinstance(info.get("health"), dict):
+        return format_three_hop_line(info["channel"], info["health"])
+    err = info.get("health_error")
+    if err == "missing":
+        return "❓ health.json 尚未生成（运行 up 后生成）"
+    if err:
+        return f"❌ health.json 不可用（{err}）"
+    return "❓ 三跳健康未知"
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     config_path, state_path = _resolve_paths(args)
     cfg = load_config(config_path)
     store = StateStore(state_path)
+    health_path = _health_path_from_args(args, state_path)
+    channels = sorted(cfg["channels"].keys())
     if args.channel:
         channel = validate_channel(args.channel)
         if channel not in cfg["channels"]:
             raise RelayError(f"通道 {channel} 未绑定")
-        info = _collect_status(cfg, store, channel)
+        channels = [channel]
+
+    if getattr(args, "check_ready", False):
+        overall, rows, _evaluated = _check_ready_rows(channels, health_path)
+        if getattr(args, "as_json", False):
+            _print_json({"ready": overall, "health_path": health_path, "channels": rows})
+        else:
+            if not rows:
+                print(f"（暂无绑定通道，配置文件: {config_path}）")
+            for row in rows:
+                if row["ready"]:
+                    print(f"READY {row['channel']}: {row['three_hop']}")
+                else:
+                    print(
+                        f"NOT_READY {row['channel']}: reason={row['reason']} ｜ "
+                        f"{row['three_hop']}"
+                    )
+        return 0 if overall else 1
+
+    if args.channel:
+        info = _collect_status(cfg, store, channel, health_path=health_path)
         if getattr(args, "as_json", False):
             _print_json(info)
         else:
@@ -2390,6 +3067,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(
                 f"  待发队列: {info['pending_outbox']} 条，已发送哈希记录: {info['sent_hashes']} 条"
             )
+            print(f"  三跳健康: {_health_summary_text(info)}")
             if info["hub"]:
                 print(
                     f"  hub: paused={info['hub']['paused']} "
@@ -2401,9 +3079,23 @@ def cmd_status(args: argparse.Namespace) -> int:
             _print_progress(info)
         return 0
 
-    infos = [_collect_status(cfg, store, ch) for ch in sorted(cfg["channels"].keys())]
+    infos = [
+        _collect_status(cfg, store, ch, health_path=health_path)
+        for ch in sorted(cfg["channels"].keys())
+    ]
     if getattr(args, "as_json", False):
-        _print_json({"config": config_path, "state": state_path, "channels": infos})
+        raw_health, health_error = read_health_file(health_path)
+        evaluated = evaluate_health(raw_health) if raw_health is not None else None
+        payload = {
+            "config": config_path,
+            "state": state_path,
+            "channels": infos,
+            "health_path": health_path,
+            "health": evaluated,
+        }
+        if evaluated is None:
+            payload["health_error"] = health_error
+        _print_json(payload)
         return 0
     if not infos:
         print(f"（暂无绑定通道，配置文件: {config_path}）")
@@ -2419,8 +3111,195 @@ def cmd_status(args: argparse.Namespace) -> int:
         else:
             line += f" hub_error={info['hub_error']}"
         print(line)
+        print(f"  三跳健康: {_health_summary_text(info)}")
         _print_progress(info)
     return 0
+
+
+def _last_confirmed_seq_from_state(store: StateStore, channel: str):
+    try:
+        ch = store.read().get("channels", {}).get(channel)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(ch, dict):
+        return None
+    confirmed = ch.get("last_confirmed_outbound")
+    seq = confirmed.get("seq") if isinstance(confirmed, dict) else None
+    if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
+        return seq
+    return None
+
+
+def _emit_wait_success(args, channel: str, target: int, ch_health: dict) -> int:
+    lth = ch_health.get("local_to_hub") if isinstance(ch_health.get("local_to_hub"), dict) else {}
+    htp = ch_health.get("hub_to_peer") if isinstance(ch_health.get("hub_to_peer"), dict) else {}
+    ls = ch_health.get("local_session") if isinstance(ch_health.get("local_session"), dict) else {}
+    seq = lth.get("last_confirmed_seq")
+    three_hop = format_three_hop_line(channel, ch_health)
+    payload = {
+        "ok": True,
+        "channel": channel,
+        "seq": seq,
+        "after_seq": target,
+        "confirmed_at": lth.get("last_confirmed_at"),
+        "pending_outbox_count": lth.get("pending_outbox_count"),
+        "hub_to_peer": htp,
+        "local_to_hub": lth,
+        "local_session": ls,
+        "three_hop": three_hop,
+    }
+    if getattr(args, "as_json", False):
+        _print_json(payload)
+    else:
+        print(
+            f"✅ 出站已确认落 Hub: channel={channel} seq={seq} "
+            f"(after_seq={target}, pending={lth.get('pending_outbox_count')}, "
+            f"confirmed_at={lth.get('last_confirmed_at')})"
+        )
+        print(f"三跳回执: {three_hop}")
+        print(
+            f"  hub_to_peer: status={htp.get('status')} peer={htp.get('peer_name')} "
+            f"cursor={htp.get('peer_reported_cursor')} unacked={htp.get('unacked_count')} "
+            f"last_seen={htp.get('peer_reported_at')}"
+        )
+    return 0
+
+
+def _stuck_hop_label(ch_health: dict | None, target: int) -> str:
+    if not isinstance(ch_health, dict):
+        return "health_missing"
+    lth = ch_health.get("local_to_hub") if isinstance(ch_health.get("local_to_hub"), dict) else {}
+    status = lth.get("status")
+    if status == "down" or lth.get("hub_reachable") is False:
+        reason = (
+            lth.get("down_reason") or lth.get("last_error")
+            or f"local_to_hub_{status or 'unreachable'}"
+        )
+        return f"local_to_hub({reason})"
+    pending = lth.get("pending_outbox_count")
+    seq = lth.get("last_confirmed_seq")
+    if isinstance(pending, int) and not isinstance(pending, bool) and pending > 0:
+        return "local_to_hub(hub_push_pending)"
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq <= target:
+        return "local_to_hub/local_session(not_confirmed)"
+    if status != "ok" or lth.get("heartbeat_stale"):
+        return f"local_to_hub({lth.get('last_error') or status or 'unhealthy'})"
+    return "local_to_hub(pending_not_cleared)"
+
+
+def _emit_wait_failure(
+    args,
+    channel: str,
+    target: int,
+    ch_health: dict | None,
+    health_error: str | None,
+    *,
+    reason: str | None = None,
+    timed_out: bool = True,
+) -> int:
+    lth = ch_health.get("local_to_hub") if isinstance(ch_health, dict) and isinstance(ch_health.get("local_to_hub"), dict) else {}
+    htp = ch_health.get("hub_to_peer") if isinstance(ch_health, dict) and isinstance(ch_health.get("hub_to_peer"), dict) else {}
+    ls = ch_health.get("local_session") if isinstance(ch_health, dict) and isinstance(ch_health.get("local_session"), dict) else {}
+    down_reason = reason or lth.get("down_reason")
+    last_error = lth.get("last_error") or down_reason or (f"health:{health_error}" if health_error else None)
+    stuck = _stuck_hop_label(ch_health, target)
+    if isinstance(ch_health, dict):
+        three_hop = format_three_hop_line(channel, ch_health)
+    else:
+        three_hop = f"❓ {channel}: health.json 不可用（{health_error}）"
+    payload = {
+        "ok": False,
+        "timed_out": bool(timed_out),
+        "channel": channel,
+        "after_seq": target,
+        "stuck_hop": stuck,
+        "last_error": last_error,
+        "local_to_hub": lth,
+        "hub_to_peer": htp,
+        "local_session": ls,
+        "three_hop": three_hop,
+    }
+    if getattr(args, "as_json", False):
+        _print_json(payload)
+    else:
+        print(
+            f"❌ 出站未确认: channel={channel} after_seq={target} stuck_at={stuck} ｜ "
+            f"last_error={last_error}"
+        )
+        print(f"三跳状态: {three_hop}")
+    return 1
+
+
+def cmd_wait_outbound(args: argparse.Namespace) -> int:
+    config_path, state_path = _resolve_paths(args)
+    cfg = load_config(config_path)
+    channel = validate_channel(args.channel)
+    if channel not in cfg["channels"]:
+        raise RelayError(f"通道 {channel} 未绑定")
+    health_path = _health_path_from_args(args, state_path)
+    timeout = float(args.timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ConfigError("--timeout 必须是有限正数")
+    if args.after_seq is not None:
+        if args.after_seq < 0:
+            raise ConfigError("--after-seq 必须是非负整数")
+        target = int(args.after_seq)
+    else:
+        target = 0
+        raw_health, _err = read_health_file(health_path)
+        if raw_health is not None:
+            ch_h = (raw_health.get("channels") or {}).get(channel)
+            if isinstance(ch_h, dict):
+                seq_h = (ch_h.get("local_to_hub") or {}).get("last_confirmed_seq") if isinstance(ch_h.get("local_to_hub"), dict) else None
+                if isinstance(seq_h, int) and not isinstance(seq_h, bool) and seq_h > target:
+                    target = seq_h
+        seq_s = _last_confirmed_seq_from_state(StateStore(state_path), channel)
+        if seq_s is not None and seq_s > target:
+            target = seq_s
+
+    started = time.monotonic()
+    last_health = None
+    last_error = None
+    while True:
+        now = time.time()
+        raw_health, health_error = read_health_file(health_path)
+        last_error = health_error
+        if raw_health is not None:
+            evaluated = evaluate_health(raw_health, now=now)
+            ch_health = (evaluated.get("channels") or {}).get(channel)
+            if isinstance(ch_health, dict):
+                last_health = ch_health
+                lth = ch_health.get("local_to_hub") if isinstance(ch_health.get("local_to_hub"), dict) else {}
+                seq = lth.get("last_confirmed_seq")
+                pending = lth.get("pending_outbox_count")
+                seq_ok = isinstance(seq, int) and not isinstance(seq, bool) and seq > target
+                pending_zero = isinstance(pending, int) and not isinstance(pending, bool) and pending == 0
+                # 断链判定必须先于成功返回：bridge 死亡/心跳过期/phase 非 running 会由
+                # evaluate_health 覆盖为 down；down 或 hub_reachable == False 一律非零。
+                broken_reason = None
+                if lth.get("status") == "down" or lth.get("hub_reachable") is False:
+                    broken_reason = (
+                        lth.get("down_reason") or lth.get("last_error")
+                        or f"local_to_hub_{lth.get('status') or 'down'}"
+                    )
+                if broken_reason is not None:
+                    return _emit_wait_failure(
+                        args, channel, target, ch_health, health_error,
+                        reason=broken_reason, timed_out=False,
+                    )
+                link_healthy = (
+                    lth.get("status") == "ok"
+                    and lth.get("hub_reachable") is not False
+                    and not lth.get("heartbeat_stale")
+                )
+                if seq_ok and pending_zero and link_healthy:
+                    return _emit_wait_success(args, channel, target, ch_health)
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            return _emit_wait_failure(
+                args, channel, target, last_health, last_error, timed_out=True
+            )
+        time.sleep(min(0.2, max(0.0, timeout - elapsed)))
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -2513,8 +3392,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     store = StateStore(state_path)
     store.ensure_exists()
     orca = OrcaClient()
+    health_path = _health_path_from_args(args, state_path)
+    tunnel_pid_file = os.path.join(os.path.dirname(config_path), "tunnel.pid")
 
-    def make_context(current_cfg: dict) -> BridgeContext:
+    def make_context(current_cfg: dict, health_store=None) -> BridgeContext:
         return BridgeContext(
             current_cfg,
             state_store=store,
@@ -2523,23 +3404,42 @@ def cmd_up(args: argparse.Namespace) -> int:
             wait_timeout=wait_timeout,
             total_wait=total_wait,
             verbose=bool(getattr(args, "verbose", False)),
+            health_store=health_store,
         )
 
     if args.once:
-        ctx = make_context(cfg)
         if not cfg["channels"]:
             logger.info("当前没有绑定通道，--once 无事可做")
             return 0
+        once_pid_file = getattr(args, "pid_file", None) or state_path + ".up.pid"
+        try:
+            active_state = ProcessLease.status(once_pid_file).get("state")
+        except Exception:  # noqa: BLE001
+            active_state = None
+        # --once 调试轮不得覆盖正在运行的 up 守护写出的 health.json
+        health_store = None
+        if active_state != "running":
+            health_store = HealthStore(
+                health_path, cfg, store, poll_interval, tunnel_pid_file=tunnel_pid_file
+            )
+            health_store.set_channels(cfg["channels"], write=False)
+            health_store.start()
+        ctx = make_context(cfg, health_store=health_store)
         failed = False
-        for channel, binding in cfg["channels"].items():
-            worker = ChannelWorker(channel, binding, ctx)
-            try:
-                worker.sync_once(wait_seconds=0.0)
-                if worker._retry.failures:
+        try:
+            for channel, binding in cfg["channels"].items():
+                worker = ChannelWorker(channel, binding, ctx)
+                try:
+                    worker.sync_once(wait_seconds=0.0)
+                    if worker._retry.failures:
+                        failed = True
+                except Exception as e:  # noqa: BLE001
                     failed = True
-            except Exception as e:  # noqa: BLE001
-                failed = True
-                logger.error("通道 %s 单轮同步失败: %s", channel, e)
+                    worker._health_error(f"{type(e).__name__}: {e}", permanent=True)
+                    logger.error("通道 %s 单轮同步失败: %s", channel, e)
+        finally:
+            if health_store is not None:
+                health_store.stop()
         return 1 if failed else 0
 
     stop_event = threading.Event()
@@ -2551,6 +3451,12 @@ def cmd_up(args: argparse.Namespace) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         restore_signals(previous_signals)
         raise ConfigError(str(exc)) from exc
+
+    health_store = HealthStore(
+        health_path, cfg, store, poll_interval, tunnel_pid_file=tunnel_pid_file
+    )
+    health_store.set_channels(cfg["channels"], write=False)
+    health_store.start()
 
     logger.info(
         "relay up starting: config=%s state=%s peer=%s hub=%s poll_interval=%.2fs",
@@ -2597,6 +3503,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             }
             sig = json.dumps(sig_obj, sort_keys=True, ensure_ascii=False)
             if sig != config_sig:
+                health_store.update_config(current_cfg)
+                health_store.set_channels(current_cfg["channels"], write=True)
                 # 停止已移除/变更的 worker
                 for name in list(workers.keys()):
                     if name not in current_cfg["channels"]:
@@ -2606,7 +3514,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                         new_sig = worker_signature(current_cfg, name)
                         if old_sig != new_sig:
                             stop_worker(name)
-                ctx = make_context(current_cfg)
+                ctx = make_context(current_cfg, health_store=health_store)
                 for name, binding in current_cfg["channels"].items():
                     if name not in workers:
                         worker = ChannelWorker(name, binding, ctx)
@@ -2635,6 +3543,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 name: {"phase": "running" if worker.is_alive() else "failed", "error": worker.failure}
                 for name, (_, worker) in workers.items()
             })
+            health_store.heartbeat_if_due()
             stop_event.wait(0.5)
     except KeyboardInterrupt:
         stop_event.set()
@@ -2648,6 +3557,10 @@ def cmd_up(args: argparse.Namespace) -> int:
             except Exception as exc:
                 exit_code = 1
                 logger.error("停止 worker 失败: %s", exc)
+        try:
+            health_store.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("写入 health.json 停止状态失败: %s", exc)
         lease.__exit__(None, None, None)
         restore_signals(previous_signals)
         logger.info("relay up stopped")
@@ -2717,6 +3630,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="状态游标文件路径（默认配置文件同目录的 state.json）",
         )
         p.add_argument(
+            "--health",
+            default=default,
+            help="健康快照文件路径（默认 state.json 同目录的 health.json）",
+        )
+        p.add_argument(
             "--json",
             dest="as_json",
             action="store_true",
@@ -2782,7 +3700,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="查看 Channel 本地游标与 hub 状态")
     add_common(p_status, suppress=True)
     p_status.add_argument("channel", nargs="?", default=None)
+    p_status.add_argument(
+        "--check-ready",
+        action="store_true",
+        help="发送前自检：本机→relay-host 不通或心跳超时则返回非零并给出原因",
+    )
     p_status.set_defaults(func=cmd_status)
+
+    p_wait_out = sub.add_parser(
+        "wait-outbound",
+        help="等待出站消息确认落 Hub 且待发队列清空（输出三跳回执）",
+    )
+    add_common(p_wait_out, suppress=True)
+    p_wait_out.add_argument("channel")
+    p_wait_out.add_argument("--after-seq", type=int, default=None, help="等待 last_confirmed_seq 大于该序号")
+    p_wait_out.add_argument("--timeout", type=float, default=12.0, help="等待超时秒（默认 12）")
+    p_wait_out.set_defaults(func=cmd_wait_outbound)
 
     p_up = sub.add_parser("up", help="启动本机守护同步循环")
     add_common(p_up, suppress=True)

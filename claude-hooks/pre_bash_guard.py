@@ -53,6 +53,51 @@ COMPACT_FLAGS = {
 }
 
 GIT_LOG_BOUND_RE = re.compile(r"^-(?:n\d*|\d+)$")
+MAKE_COMPACT_FLAGS = {"-n", "--dry-run", "-q", "--question", "-t", "--touch"}
+
+
+def is_python_module_runner(rest: list[str]) -> bool:
+    """Match `python [-W error] [-X ...] -m pytest|unittest` with leading flags."""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "-m":
+            return i + 1 < len(rest) and rest[i + 1] in {"pytest", "unittest"}
+        if tok in {"-W", "-X", "-Q"}:
+            i += 2
+            continue
+        if tok.startswith(("-W", "-X", "-Q")) and len(tok) > 2:
+            i += 1
+            continue
+        if tok == "-c":
+            return False
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return False
+    return False
+
+
+def is_python_pip_install(rest: list[str]) -> bool:
+    """Match `python -m pip install ...` with leading flags."""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "-m":
+            return i + 2 < len(rest) and rest[i + 1] == "pip" and rest[i + 2] == "install"
+        if tok in {"-W", "-X", "-Q"}:
+            i += 2
+            continue
+        if tok.startswith(("-W", "-X", "-Q")) and len(tok) > 2:
+            i += 1
+            continue
+        if tok == "-c":
+            return False
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return False
+    return False
 
 
 def is_high_noise_command(cmd: str) -> bool:
@@ -90,11 +135,25 @@ def is_high_noise_command(cmd: str) -> bool:
     if exe in {"pytest", "py.test", "ninja", "ctest"}:
         return True
 
-    # python -m pytest / unittest
+    # python -m pytest / unittest (also with leading flags such as -W error)
     if exe in {"python", "python3"} or exe.startswith("python3."):
-        if len(rest) >= 2 and rest[0] == "-m" and rest[1] in {"pytest", "unittest"}:
+        if is_python_module_runner(rest):
+            return True
+        if is_python_pip_install(rest) and "--dry-run" not in rest:
             return True
         return False
+
+    # pip / pip3 install (long dependency-resolution / build output)
+    if exe in {"pip", "pip3"} or exe.startswith("pip3."):
+        if rest and rest[0] == "install" and "--dry-run" not in rest:
+            return True
+        return False
+
+    # make / make test / make build (skip dry-run or compact query flags)
+    if exe in {"make", "gmake"}:
+        if any(tok in MAKE_COMPACT_FLAGS for tok in rest):
+            return False
+        return True
 
     # cmake --build ...
     if exe == "cmake":
@@ -108,11 +167,13 @@ def is_high_noise_command(cmd: str) -> bool:
     if exe == "go":
         return bool(rest) and rest[0] in {"test", "build", "vet"}
 
-    # npm / pnpm / yarn test (or run test/build)
+    # npm / pnpm / yarn test (or run test/build / install / ci)
     if exe in {"npm", "pnpm", "yarn"}:
         if not rest:
             return False
         if rest[0] == "test":
+            return True
+        if rest[0] in {"install", "ci"} and "--dry-run" not in rest:
             return True
         if rest[0] == "run" and len(rest) >= 2 and rest[1] in {"test", "build"}:
             return True

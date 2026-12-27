@@ -32,8 +32,29 @@ DEFAULT_USAGE_PATH = "~/.config/magpie/usage.jsonl"
 DEFAULT_CLAUDE_PROJECTS_DIR = "~/.claude/projects"
 DEFAULT_MAGPIE_CLI = "magpie"
 DEFAULT_ORCA_CLI = "orca"
-DEFAULT_BOTS = "planner,lead,coder,utility"
-TAG_RE = re.compile(r"\[tier:[^\]\s]+\|bucket:[^\]\s]+[^\]]*\]")
+DEFAULT_BOTS = "planner,lead,utility"
+TAG_RE = re.compile(r"\[tier:[^\]\s\"']+\|bucket:[^\]\s\"']+[^\]\"']*\]")
+
+HOME = os.path.expanduser("~")
+ORCA_ROOT = os.environ.get("ORCA_ROOT", os.path.join(HOME, ".orca"))
+CLAUDE_PROJECTS_DIR = Path(os.path.expanduser(os.environ.get("CLAUDE_PROJECTS_DIR", DEFAULT_CLAUDE_PROJECTS_DIR)))
+DOC_WARN_BYTES = 8192
+
+
+def _encode_claude_project(path: Path) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def _default_bot_dirs():
+    out = []
+    for label in ("planner", "lead", "utility"):
+        env_key = f"ORCA_{label.upper()}_BOT_DIR"
+        bdir = Path(os.path.expanduser(os.environ.get(env_key, os.path.join(ORCA_ROOT, "bots", label))))
+        out.append((label, bdir, _encode_claude_project(bdir)))
+    return out
+
+
+BOT_DIRS = _default_bot_dirs()
 
 
 def run_cmd(cmd, timeout=30):
@@ -292,7 +313,7 @@ def collect_cost_top10(date_str, magpie_cli, sid_role_map, sess_fallback, skip_c
             "cost": info["cost"],
             "share": share,
         })
-    return total_cost, top10
+    return total_cost, top10, sessions
 
 
 def fmt_hit(st):
@@ -300,14 +321,389 @@ def fmt_hit(st):
     return f"{(st['cr'] / tot * 100):.2f}%" if tot else "N/A"
 
 
-def collect_orca_state(orca_cli, bots, canary_log):
+def _extract_owner_text(raw_text):
+    """Strip Orca-injected wrapper blocks and return clean owner text, or '' if non-owner."""
+    if not raw_text:
+        return ""
+    s = raw_text.strip()
+    if "[Orca sent this automation run." in s or "You are working inside Orca, a multi-agent IDE." in s:
+        return ""
+    if s.startswith(("Base directory for this skill:", "This session is being continued", "<command-", "<local-command")):
+        return ""
+
+    s = re.sub(r"<system-reminder>.*?</system-reminder>", "", s, flags=re.S).strip()
+
+    for _ in range(16):
+        prev = s
+        m = re.match(
+            r"^\[[^\n\]]+\]\s*\n(?:(?:Added|Removed|Changed):\s*\n)?<<<\n.*?\n>>>\s*",
+            s,
+            flags=re.S,
+        )
+        if m:
+            s = s[m.end():].strip()
+            continue
+        m = re.match(r"^(?:Added|Removed|Changed):\s*\n<<<\n.*?\n>>>\s*", s, flags=re.S)
+        if m:
+            s = s[m.end():].strip()
+            continue
+        m = re.match(r"^(?:New|Changed|Removed|Deleted):\s*memory/[^\n]+\s*", s)
+        if m:
+            s = s[m.end():].strip()
+            continue
+        if s.startswith("[Your SOUL.md was updated"):
+            m_next = re.search(r"\n\n(?=\[(?:Orca|Your |The skills|Since your last)|──── From:)", s)
+            if m_next:
+                s = s[m_next.end():].strip()
+                continue
+            m_never = re.search(r"\n## Never\s*\n+(?:- [^\n]+\n?)+", s)
+            if m_never:
+                s = s[m_never.end():].strip()
+                continue
+            return ""
+        m = re.match(
+            r"^\[The skills from your linked projects[^\]]*\]\s*(?:\n+## Skills from linked projects)?\s*\n+Skills from [^\n]+(?:\n(?:- [^\n]+|\s*))*\n*",
+            s,
+            flags=re.S,
+        )
+        if m:
+            s = s[m.end():].strip()
+            continue
+        m = re.match(
+            r"^\[(?:Since your last message:|Orca:|Your (?:MEMORY\.md|memory/))[^\]]*\]\s*",
+            s,
+            flags=re.S,
+        )
+        if m:
+            s = s[m.end():].strip()
+            continue
+        if s == prev:
+            break
+
+    if not s:
+        return ""
+    reject_prefixes = (
+        "──── From:",
+        "[Orca sent this automation run.",
+        "You are working inside Orca, a multi-agent IDE.",
+        "Base directory for this skill:",
+        "This session is being continued",
+        "<command-",
+        "<local-command",
+        "[Orca:",
+        "[Orca rules update]",
+    )
+    if s.startswith(reject_prefixes):
+        return ""
+    if "[Agent mail." in s or "──── From: ORCA" in s:
+        return ""
+    return s
+
+
+# Primary attribution only: Subject/title > first task body > unique non-Home Item chat.
+WORK_REF_RE = re.compile(
+    r"\bItem(?:\s*#\s*|\s+)(\d+)\b|(?<![\w/])#(\d+)\b|\bMR\s*!(\d+)\b|(?<!\w)!(\d+)\b|merge_requests/(\d+)\b",
+    re.I,
+)
+
+
+def primary_work_ref(value):
+    match = WORK_REF_RE.search(value or "")
+    if not match:
+        return None
+    groups = match.groups()
+    if groups[0] or groups[1]:
+        return f"Item #{groups[0] or groups[1]}"
+    return f"MR !{groups[2] or groups[3] or groups[4]}"
+
+
+def first_session_context(path):
+    """Read only metadata and the first substantive user turn (bounded to 2MB)."""
+    title = body = coordinator = ""
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        consumed = 0
+        for line in stream:
+            consumed += len(line)
+            if consumed > 2 * 1024 * 1024:
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("type") == "custom-title" and not title:
+                title = row.get("customTitle") or ""
+            if row.get("type") != "user" or row.get("isMeta") or row.get("isCompactSummary"):
+                continue
+            content = (row.get("message") or {}).get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    b.get("text", "") for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+            if not isinstance(content, str):
+                continue
+            clean = re.sub(r"<system-reminder>.*?</system-reminder>", "", content, flags=re.S).strip()
+            owner = re.search(r"coordinator.*?Orca session ID is:\s*(?:orca_session_id:)?([\w-]+)", clean)
+            if owner:
+                coordinator = owner.group(1)
+            subject = re.search(r"Subject:\s*([^\n]+)", clean)
+            if subject:
+                body = subject.group(1)
+            elif "=== TASK ===" in clean:
+                body = clean.split("=== TASK ===", 1)[1].strip()
+            else:
+                body = _extract_owner_text(clean)
+            if body:
+                break
+    return title, body, coordinator
+
+
+def collect_cost_context(sessions, bot_states, all_items_by_bot, *, bot_dirs=None, claude_projects_dir=None):
+    """Map session ids to primary Item/MR keys using local Orca metadata only."""
+    active_bot_dirs = BOT_DIRS if bot_dirs is None else bot_dirs
+    projects_dir = CLAUDE_PROJECTS_DIR if claude_projects_dir is None else Path(claude_projects_dir)
+    contexts = {}
+    chats_by_title = {}
+    chats_by_id = {}
+    for state in bot_states:
+        for chat in state.get("chats", []) or []:
+            title = chat.get("subject") or chat.get("title") or ""
+            chats_by_title[(state["bot"], title)] = chat
+            chats_by_id[chat.get("id")] = (state["bot"], title)
+    item_chats = defaultdict(set)
+    statuses = {}
+    for bot, items in (all_items_by_bot or {}).items():
+        for item in items:
+            key = f"Item #{item.get('number')}"
+            raw_status = (item.get("status") or "").lower()
+            status = "Done" if raw_status == "done" else "Active" if raw_status in (
+                "in_progress", "waiting", "planned", "needs_you", "active"
+            ) else "Unknown"
+            statuses[(bot, key)] = statuses[key] = status
+            chat = item.get("chat") or {}
+            title = chat.get("title") or ""
+            if title and title.lower() != "home" and chat.get("kind") != "home":
+                item_chats[(bot, title)].add(key)
+            for link in item.get("links") or []:
+                ref = primary_work_ref(link.get("ref") or "")
+                if ref and ref.startswith("MR"):
+                    state = (link.get("state") or "").lower()
+                    statuses[(bot, ref)] = "Done" if state == "merged" else "Active" if state in ("open", "opened") else "Unknown"
+    if projects_dir.exists():
+        for path in projects_dir.rglob("*.jsonl"):
+            if path.stem not in sessions or path.stem in contexts:
+                continue
+            bot = next((label for label, _, project in active_bot_dirs if project in path.parts), "Unknown")
+            try:
+                title, body, coordinator = first_session_context(path)
+            except OSError:
+                continue
+            if bot == "Unknown" and coordinator in chats_by_id:
+                bot = chats_by_id[coordinator][0]
+            chat = chats_by_title.get((bot, title), {})
+            key = primary_work_ref(title) or primary_work_ref(body)
+            linked = item_chats.get((bot, title), set())
+            if not key and len(linked) == 1:
+                key = next(iter(linked))
+            contexts[path.stem] = {
+                "key": key,
+                "bot": bot,
+                "status": statuses.get((bot, key), statuses.get(key, "Unknown")),
+                "chat_id": chat.get("id"),
+            }
+    for sid in sessions.keys() - contexts.keys():
+        if sid in chats_by_id:
+            bot, title = chats_by_id[sid]
+            key = primary_work_ref(title)
+            linked = item_chats.get((bot, title), set())
+            if not key and len(linked) == 1:
+                key = next(iter(linked))
+            contexts[sid] = {
+                "key": key,
+                "bot": bot,
+                "status": statuses.get((bot, key), statuses.get(key, "Unknown")),
+            }
+    return contexts
+
+
+def build_item_mr_costs(csv_data, contexts):
+    grouped = {}
+    for sid, session in (csv_data.get("sessions") or {}).items():
+        ctx = contexts.get(sid, {})
+        key = ctx.get("key")
+        if not key:
+            continue
+        row = grouped.setdefault(key, {
+            "key": key, "bots": set(), "sessions": 0,
+            "calls": 0, "cost": 0.0, "statuses": set(),
+        })
+        row["bots"].add(ctx.get("bot") or "Unknown")
+        row["statuses"].add(ctx.get("status") or "Unknown")
+        row["sessions"] += 1
+        row["calls"] += session["calls"]
+        row["cost"] += session["cost"]
+    rows = sorted(grouped.values(), key=lambda r: (-r["cost"], r["key"]))
+    for row in rows:
+        row["bot"] = "/".join(sorted(row.pop("bots")))
+        statuses = row.pop("statuses")
+        row["status"] = next(iter(statuses)) if len(statuses) == 1 else "Unknown"
+    allocated = sum(r["cost"] for r in rows)
+    total = csv_data.get("total_cost", 0.0)
+    return {"rows": rows, "allocated": allocated, "unallocated": total - allocated, "total": total}
+
+
+def render_item_mr_costs(data):
+    lines = [
+        "",
+        "### 3.3 Daily Item / MR unit-cost attribution",
+        "- Primary attribution only: Subject/title first, else first reference in the first task body; otherwise reuse a unique non-Home Item chat link. Each session counts once; status comes from local Orca state.",
+        "| Item / MR | Bot | Sessions | Calls | Cost USD | Status |",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    for row in data["rows"][:15]:
+        lines.append(
+            f"| {row['key']} | {row['bot']} | {row['sessions']} | {row['calls']} | ${row['cost']:.4f} | {row['status']} |"
+        )
+    if not data["rows"]:
+        lines.append("| (unattributed) | - | 0 | 0 | $0.0000 | Unknown |")
+    if len(data["rows"]) > 15:
+        lines.append(f"- {len(data['rows']) - 15} additional keys omitted from the table but included in allocated total.")
+    allocated = round(data["allocated"], 4)
+    total = round(data["total"], 4)
+    lines.extend([
+        f"- Allocated: `${allocated:.4f}`",
+        f"- Unallocated (general Q&A / unnumbered sessions): `${total - allocated:.4f}`",
+        f"- Day total: `${total:.4f}` (same daily total as Magpie CSV; rounding remainder stays unallocated)",
+    ])
+    return lines
+
+
+SSOT_NEAR_RE = re.compile(
+    r"shared-rules|model-tier-table|code-review-protocol|ops-and-ci-gates|handoff-protocol|SSOT|protocol|gate",
+    re.I,
+)
+VERSION_RE = re.compile(r"\bv\d+\.\d+\b", re.I)
+STALE_ROSTER_RE = re.compile(r"\bcoder\b|(?:4|四)\s*Bot\b|\bfour[\s-]*bots?\b", re.I)
+RETIRED_NOTE_RE = re.compile(r"retired|removed|撤编|撤除|下线", re.I)
+
+
+def scan_ssot_drift(bot_dirs=None, warn_bytes=DOC_WARN_BYTES):
+    active_bot_dirs = BOT_DIRS if bot_dirs is None else bot_dirs
+    rows, findings = [], []
+    for bot, directory, _ in active_bot_dirs:
+        directory = Path(directory)
+        for name in ("SOUL.md", "MEMORY.md"):
+            path = directory / name
+            content = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+            pointer = "shared-rules/INDEX.md" in content
+            versions = outdated = 0
+            if not pointer:
+                findings.append({
+                    "file": str(path), "line": 1, "reason": "missing pointer",
+                    "snippet": "missing shared-rules/INDEX.md dumb pointer",
+                })
+            for number, line in enumerate(content.splitlines(), 1):
+                drift = any(
+                    abs(v.start() - s.start()) <= 80
+                    for v in VERSION_RE.finditer(line)
+                    for s in SSOT_NEAR_RE.finditer(line)
+                )
+                if drift:
+                    versions += 1
+                    findings.append({
+                        "file": str(path), "line": number, "reason": "version",
+                        "snippet": line.strip()[:180],
+                    })
+                clauses = re.split(r"[；;。]", line)
+                stale = any(
+                    STALE_ROSTER_RE.search(clause) and not (
+                        re.search(r"\d{4}-\d{2}-\d{2}", line)
+                        and RETIRED_NOTE_RE.search(clause)
+                        and not re.search(r"(?:4|四)\s*Bot\b|\bfour[\s-]*bots?\b", clause, re.I)
+                    )
+                    for clause in clauses
+                )
+                if stale:
+                    outdated += 1
+                    findings.append({
+                        "file": str(path), "line": number, "reason": "outdated roster",
+                        "snippet": line.strip()[:180],
+                    })
+            size = path.stat().st_size if path.is_file() else 0
+            if size > warn_bytes:
+                findings.append({
+                    "file": str(path), "line": 1, "reason": "size",
+                    "snippet": f"{size} B > 8KB ceiling",
+                })
+            rows.append({
+                "bot": bot, "file": name, "pointer": pointer,
+                "versions": versions, "outdated": outdated, "bytes": size,
+            })
+    return {"rows": rows, "findings": findings}
+
+
+def render_ssot_drift(data):
+    lines = [
+        "",
+        "### 6.1 3-Bot SSOT dumb-pointer / version / roster scan",
+        "| Bot / File | INDEX pointer | Version drift lines | Outdated roster lines | Bytes (<=8KB) |",
+        "|---|---|---:|---:|---:|",
+    ]
+    for row in data["rows"]:
+        lines.append(
+            f"| {row['bot']} / {row['file']} | {'yes' if row['pointer'] else 'missing'} | "
+            f"{row['versions']} | {row['outdated']} | {row['bytes']} |"
+        )
+    if not data["findings"]:
+        lines.append("- ✅ 3-Bot SSOT dumb-pointer zero drift")
+    else:
+        for finding in data["findings"]:
+            snippet = finding["snippet"].replace("|", "\\|")
+            lines.append(f"- `{finding['file']}:{finding['line']}` [{finding['reason']}] {snippet}")
+    return lines
+
+
+def collect_items_by_bot(orca_cli, bots):
+    out = {}
+    for b in bots:
+        items = []
+        seen = set()
+        cursor = None
+        for _ in range(6):
+            cmd = [orca_cli, "bot", "item", "list", "--bot", b, "--all", "--json"]
+            if cursor:
+                cmd.extend(["--cursor", cursor])
+            rc, txt, _ = run_cmd(cmd, timeout=25)
+            if rc != 0 or not txt:
+                break
+            try:
+                payload = json.loads(txt) or {}
+                res = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+            except Exception:  # noqa: BLE001 - tolerate partial CLI output
+                break
+            batch = res.get("items") or []
+            for it in batch:
+                if not isinstance(it, dict):
+                    continue
+                uid = it.get("uid") or f"{b}:{it.get('number')}"
+                if uid not in seen:
+                    seen.add(uid)
+                    items.append(it)
+            cursor = res.get("nextCursor")
+            if not cursor or not batch:
+                break
+        out[b] = items
+    return out
+
+
+def collect_orca_state(orca_cli, bots, canary_log, items_by_bot=None):
     out = []
     tags_found = defaultdict(int)
     for b in bots:
         _, chats_txt, _ = run_cmd([orca_cli, "bot", "chats", "--bot", b, "--json"])
-        _, items_txt, _ = run_cmd([orca_cli, "bot", "item", "list", "--bot", b])
         open_chats = 0
         recent_titles = []
+        chats = []
         try:
             chats = json.loads(chats_txt)
             if isinstance(chats, dict):
@@ -315,6 +711,8 @@ def collect_orca_state(orca_cli, bots, canary_log):
                     chats = chats["result"].get("chats") or []
                 else:
                     chats = chats.get("chats") or chats.get("items") or []
+            if not isinstance(chats, list):
+                chats = []
             for c in chats:
                 if not c.get("closed"):
                     open_chats += 1
@@ -324,15 +722,26 @@ def collect_orca_state(orca_cli, bots, canary_log):
                 if len(recent_titles) < 6 and title:
                     recent_titles.append(title[:80])
         except Exception:  # noqa: BLE001 - tolerate missing/partial CLI output
-            pass
-        for m in TAG_RE.findall(items_txt):
-            tags_found[m] += 1
-        item_lines = [ln for ln in items_txt.splitlines() if ln.strip()]
+            chats = []
+        item_lines = []
+        if items_by_bot is not None:
+            for it in items_by_bot.get(b, []):
+                title = it.get("title") or ""
+                for m in TAG_RE.findall(title):
+                    tags_found[m] += 1
+                if (it.get("status") or "").lower() not in ("done", "canceled", "cancelled"):
+                    item_lines.append(f"#{it.get('number')} [{it.get('status')}] {title[:90]}")
+        else:
+            _, items_txt, _ = run_cmd([orca_cli, "bot", "item", "list", "--bot", b])
+            for m in TAG_RE.findall(items_txt):
+                tags_found[m] += 1
+            item_lines = [ln for ln in items_txt.splitlines() if ln.strip()]
         out.append({
             "bot": b,
             "open_chats": open_chats,
             "recent_titles": recent_titles,
             "items_preview": item_lines[:10],
+            "chats": chats,
         })
     if canary_log and os.path.exists(canary_log):
         with open(canary_log, "r", encoding="utf-8", errors="replace") as f:
@@ -358,13 +767,15 @@ def parse_args(argv=None):
     parser.add_argument("--orca-cli", default=os.environ.get("ORCA_CLI_COMMAND", DEFAULT_ORCA_CLI),
                         help="Orca CLI executable (default: orca)")
     parser.add_argument("--bots", default=os.environ.get("REVIEW_BOTS", DEFAULT_BOTS),
-                        help="comma-separated bot names to inspect (default: planner,lead,coder,utility)")
+                        help="comma-separated bot names to inspect (default: planner,lead,utility)")
     parser.add_argument("--ledger", default=os.environ.get("DAILY_LEDGER_PATH", ""),
                         help="optional Markdown ledger file to append as yesterday's improvements")
     parser.add_argument("--canary-log", default=os.environ.get("CANARY_LOG_PATH", ""),
                         help="optional JSONL file containing gray-release routing tags")
     parser.add_argument("--claude-projects-dir", default=os.environ.get("CLAUDE_PROJECTS_DIR", DEFAULT_CLAUDE_PROJECTS_DIR),
                         help=f"Claude Code projects directory for session/compaction attribution (default: {DEFAULT_CLAUDE_PROJECTS_DIR})")
+    parser.add_argument("--bot-dir", action="append", default=[], metavar="LABEL=PATH",
+                        help="repeatable bot label=home-dir mapping for cost attribution and SSOT scans")
     parser.add_argument("--skip-orca", action="store_true",
                         help="skip Orca CLI state collection (useful for offline/usage-only runs)")
     return parser.parse_args(argv)
@@ -373,7 +784,18 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     usage_path = os.path.expanduser(args.usage_path)
+    projects_dir = Path(os.path.expanduser(args.claude_projects_dir))
     bots = [b.strip() for b in args.bots.split(",") if b.strip()]
+    if args.bot_dir:
+        bot_dirs = []
+        for entry in args.bot_dir:
+            if "=" not in entry:
+                raise SystemExit(f"ERROR: --bot-dir must be LABEL=PATH, got {entry!r}")
+            label, raw_path = entry.split("=", 1)
+            bdir = Path(os.path.expanduser(raw_path))
+            bot_dirs.append((label.strip(), bdir, _encode_claude_project(bdir)))
+    else:
+        bot_dirs = BOT_DIRS
 
     sid_role_map, compact_ts_map = scan_claude_sessions(args.claude_projects_dir)
     total, by_me, by_hour, cw_split, sess_fallback = parse_usage(
@@ -383,14 +805,24 @@ def main(argv=None):
     if args.skip_orca:
         magpie_today, magpie_quotas = "", ""
         bot_states, wt_txt, work_txt, tags_found = [], "", "", {}
+        items_by_bot = {}
     else:
         _, magpie_today, _ = run_cmd([args.magpie_cli, "usage", "today"], timeout=25)
         _, magpie_quotas, _ = run_cmd([args.magpie_cli, "quota"], timeout=25)
+        items_by_bot = collect_items_by_bot(args.orca_cli, bots)
         bot_states, wt_txt, work_txt, tags_found = collect_orca_state(
             args.orca_cli, bots, os.path.expanduser(args.canary_log) if args.canary_log else "",
+            items_by_bot=items_by_bot,
         )
-    cost_total_usd, cost_top10 = collect_cost_top10(
+    cost_total_usd, cost_top10, cost_sessions = collect_cost_top10(
         args.date, args.magpie_cli, sid_role_map, sess_fallback, skip_cli=args.skip_orca,
+    )
+    cost_context = collect_cost_context(
+        cost_sessions, bot_states, items_by_bot,
+        bot_dirs=bot_dirs, claude_projects_dir=projects_dir,
+    )
+    item_mr_costs = build_item_mr_costs(
+        {"sessions": cost_sessions, "total_cost": cost_total_usd}, cost_context,
     )
 
     lines = [
@@ -443,8 +875,10 @@ def main(argv=None):
     else:
         lines.append("| - | (none) | - | - | 0 | $0.00 | 0.0% |")
 
+    lines.extend(render_item_mr_costs(item_mr_costs))
+
     cw_tot = cw_split["turn1"] + cw_split["append"] + cw_split["rebuild"]
-    lines.extend(["", "### 3.3 `cache_write` Decomposition & Rebuild Root-Cause Attribution"])
+    lines.extend(["", "### 3.4 `cache_write` Decomposition & Rebuild Root-Cause Attribution"])
     if cw_tot > 0:
         t1, ap, rb = cw_split["turn1"], cw_split["append"], cw_split["rebuild"]
         drop_tot = cw_split["rebuild_cr_drop"]
@@ -503,11 +937,14 @@ def main(argv=None):
             "```",
         ])
 
+    lines.extend(["", "## 6. Document hygiene and SSOT pointer audit"])
+    lines.extend(render_ssot_drift(scan_ssot_drift(bot_dirs)))
+
     ledger_path = os.path.expanduser(args.ledger) if args.ledger else ""
     if ledger_path and os.path.exists(ledger_path):
         with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
             ledger = f.read().strip()
-        lines.extend(["", "## 6. Previous improvement ledger", ledger])
+        lines.extend(["", "## 7. Previous improvement ledger", ledger])
 
     hourly = "\n".join(
         f"- {hh}: calls={h['calls']} cache_hit={(h['cr'] / (h['in'] + h['cw'] + h['cr']) * 100):.1f}%"
@@ -515,7 +952,7 @@ def main(argv=None):
         for hh, h in sorted(by_hour.items())
     )
     if hourly:
-        lines.extend(["", "## 7. Hourly calls and cache hit", hourly])
+        lines.extend(["", "## 8. Hourly calls and cache hit", hourly])
 
     report = "\n".join(lines) + "\n"
     if args.out:

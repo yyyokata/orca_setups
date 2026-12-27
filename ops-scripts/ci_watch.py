@@ -1,0 +1,1804 @@
+#!/usr/bin/env python3
+"""Generic 0-Token CI / MR observer (ci_watch.py).
+
+Replaces high-frequency LLM polling for merge-request CI status. Waiting
+periods consume zero LLM tokens:
+  - Normal running/pending (< stale_minutes): exit 0 silently.
+  - Stale running/pending (>= stale_minutes, < max_wait_hours): optionally
+    probes the underlying pipeline/check via the configured provider.
+    * Still active/queued -> exit 0 silently.
+    * Already terminal while MR checks look stuck -> wake bot and remove.
+  - Terminal states (merged/closed, HEAD SHA changed, conflict detected,
+    required check failed, all required checks passed with conflict=false,
+    or total wait >= max_wait_hours): sends one structured handoff via
+    `orca orchestration send --from ci-watcher --chat new` and removes the
+    watch once notification succeeds.
+  - Transient provider/CLI failures: fail-safe (retain watch, no false alert);
+    only alerts once after >= 5 consecutive failures.
+
+CI providers are pluggable:
+  - `github`: uses the GitHub CLI (`gh`) for pull requests and Actions runs.
+  - `cli`: runs user-configured JSON commands for status/probe/log and maps
+    their output into the normalized status schema below.
+
+Normalized status schema (returned by providers):
+  {
+    "merge_request": {
+      "status": "open|merged|closed|...",
+      "head_sha": "<commit sha>",
+      "source_branch": "<branch>",
+      "url": "<mr url>",
+      "title": "<mr title>"
+    },
+    "conflict": true|false,
+    "checks": [
+      {
+        "id": "<id>",
+        "name": "<check name>",
+        "status": "queued|pending|in_progress|running|completed|...",
+        "conclusion": "success|failure|cancelled|timed_out|...",
+        "required": true,
+        "details_url": "<url>",
+        "description": "<text>",
+        "updated_at": "<iso timestamp>"
+      }
+    ],
+    "truncated": false
+  }
+
+The `cli` provider reads a JSON config (via --provider-config or
+CI_WATCH_PROVIDER_CONFIG) with command templates:
+  {
+    "provider": "cli",
+    "status_command": ["ci-cli", "mr", "status", "{repo}", "{mr}", "--json"],
+    "status_path": "data",
+    "probe_command": ["ci-cli", "check", "get", "{repo}", "{check_id}", "--json"],
+    "probe_path": "data",
+    "log_command": ["ci-cli", "check", "log", "{repo}", "{check_id}"],
+    "timeout_seconds": 60
+  }
+Placeholders: {repo}, {mr}, {sha}, {check_id}, {check_name}, {details_url}.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable
+
+HOME = os.path.expanduser("~")
+ORCA_ROOT = os.environ.get("ORCA_ROOT", os.path.join(HOME, ".orca"))
+
+DEFAULT_STATE_FILE = os.environ.get(
+    "CI_WATCH_STATE_FILE", os.path.join(ORCA_ROOT, "state", "ci-watch.json")
+)
+DEFAULT_LOCK_FILE = "/tmp/orca-ci-watch.lock"
+DEFAULT_LOG_FILE = os.environ.get(
+    "CI_WATCH_LOG_FILE", os.path.join(ORCA_ROOT, "state", "ci-watch.log")
+)
+
+DEFAULT_MAX_WAIT_HOURS = 5.0
+DEFAULT_STALE_MINUTES = 45.0
+CONSECUTIVE_ERROR_ALERT_THRESHOLD = 5
+
+ORCA_FROM_HANDLE = "ci-watcher"
+CST = dt.timezone(dt.timedelta(hours=8))
+
+SAFE_PATH_DIRS = [
+    os.path.join(ORCA_ROOT, "cli", "bin"),
+    os.path.join(HOME, ".local", "bin"),
+    os.path.join(HOME, ".local", "lib", "node", "bin"),
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+]
+
+SUCCESS_CHECK_CONCLUSIONS = frozenset({
+    "success",
+    "succeeded",
+    "passed",
+    "neutral",
+    "skipped",
+})
+
+FAILURE_CHECK_CONCLUSIONS = frozenset({
+    "failed",
+    "failure",
+    "cancelled",
+    "canceled",
+    "timed_out",
+    "timeout",
+    "action_required",
+    "error",
+    "startup_failure",
+    "stale",
+})
+
+RUNNING_CHECK_STATUSES = frozenset({
+    "queued",
+    "queuing",
+    "in_progress",
+    "pending",
+    "running",
+    "waiting",
+    "created",
+    "blocking",
+    "requested",
+})
+
+CLOSED_MR_STATUSES = frozenset({
+    "merged",
+    "closed",
+    "abandoned",
+    "declined",
+})
+
+ACTIVE_PROBE_STATES = frozenset({
+    "active",
+    "queued",
+    "queuing",
+    "pending",
+    "waiting",
+    "running",
+    "in_progress",
+    "requested",
+    "created",
+})
+
+TERMINAL_PROBE_STATES = frozenset({
+    "terminal",
+    "completed",
+    "success",
+    "succeeded",
+    "passed",
+    "failed",
+    "failure",
+    "cancelled",
+    "canceled",
+    "timed_out",
+    "timeout",
+    "skipped",
+    "neutral",
+    "error",
+})
+
+ACTION_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
+
+CmdRunner = Callable[[list[str], int, dict[str, str] | None], tuple[int, str, str]]
+
+
+def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("HOME", HOME)
+    env.setdefault("TZ", "Asia/Shanghai")
+
+    existing = [p for p in env.get("PATH", "").split(":") if p]
+    merged: list[str] = []
+    for d in SAFE_PATH_DIRS + existing:
+        if d not in merged:
+            merged.append(d)
+    env["PATH"] = ":".join(merged)
+
+    default_orca = os.path.join(ORCA_ROOT, "cli", "bin", "orca")
+    orca_bin = env.get("ORCA_CLI_COMMAND") or default_orca
+    if not os.path.exists(orca_bin):
+        orca_bin = "orca"
+    env["ORCA_CLI_COMMAND"] = orca_bin
+
+    if strip_session_id:
+        for key in list(env.keys()):
+            if key in {
+                "ORCA_AGENT_SESSION_ID",
+                "ORCA_TERMINAL_HANDLE",
+                "ORCA_STRUCTURED_SESSION",
+                "ORCA_BOT_TOOLS_TOKEN",
+                "ORCA_CHAT_SCRATCH_DIR",
+                "CLAUDECODE",
+            } or key.startswith("CLAUDE_CODE_"):
+                env.pop(key, None)
+    return env
+
+
+def get_orca_bin(env: dict[str, str]) -> str:
+    return env.get("ORCA_CLI_COMMAND") or "orca"
+
+
+def run_cmd_default(
+    cmd: list[str],
+    timeout: int = 60,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(tz=dt.timezone.utc)
+
+
+def format_iso(ts: dt.datetime) -> str:
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    return ts.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso(raw: str | None) -> dt.datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def normalize_repo(repo: str) -> str:
+    r = repo.strip().strip("/")
+    if r.endswith(".git"):
+        r = r[:-4]
+    if not r or "/" not in r:
+        raise ValueError(f"invalid --repo '{repo}': expected '<owner/repo>'")
+    return r
+
+
+def normalize_mr(mr: str | int) -> str:
+    text = str(mr).strip().lstrip("!#")
+    if not text.isdigit():
+        raise ValueError(f"invalid --mr '{mr}': expected positive integer MR number")
+    return str(int(text))
+
+
+def normalize_sha(sha: str) -> str:
+    s = sha.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{6,40}", s):
+        raise ValueError(f"invalid --sha '{sha}': expected 6-40 hex commit SHA")
+    return s
+
+
+def normalize_bot_name(bot: str) -> str:
+    b = bot.strip()
+    if b.startswith("bot:"):
+        b = b[4:].strip()
+    if not b:
+        raise ValueError("invalid --bot: must be non-empty")
+    return b
+
+
+def watch_key(repo: str, mr: str | int) -> str:
+    return f"{normalize_repo(repo)}#{normalize_mr(mr)}"
+
+
+def shas_match(sha_a: str | None, sha_b: str | None) -> bool:
+    a = (sha_a or "").strip().lower()
+    b = (sha_b or "").strip().lower()
+    if not a or not b:
+        return True
+    return a.startswith(b) or b.startswith(a)
+
+
+def _state_lock_path(state_file: str) -> str:
+    return f"{state_file}.lock"
+
+
+def _ensure_parent_dir(file_path: str, mode: int = 0o700) -> None:
+    parent = os.path.dirname(os.path.abspath(file_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+        try:
+            os.chmod(parent, mode)
+        except OSError:
+            pass
+
+
+def load_state(state_file: str) -> dict[str, Any]:
+    if not os.path.exists(state_file):
+        return {"version": 1, "watches": {}}
+    with open(state_file, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"corrupted state file {state_file}: root is not object")
+    watches = data.get("watches")
+    if watches is None:
+        watches = {}
+    if not isinstance(watches, dict):
+        raise RuntimeError(f"corrupted state file {state_file}: watches is not object")
+    return {"version": int(data.get("version") or 1), "watches": watches}
+
+
+def save_state_atomic(state_file: str, state: dict[str, Any]) -> None:
+    _ensure_parent_dir(state_file, mode=0o700)
+    parent = os.path.dirname(os.path.abspath(state_file))
+    fd, tmp_path = tempfile.mkstemp(prefix=".ci-watch-", suffix=".tmp", dir=parent)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, state_file)
+        try:
+            os.chmod(state_file, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def mutate_state(
+    state_file: str,
+    mutator: Callable[[dict[str, Any]], Any],
+) -> Any:
+    _ensure_parent_dir(state_file, mode=0o700)
+    lock_path = _state_lock_path(state_file)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fp:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            state = load_state(state_file)
+            result = mutator(state)
+            save_state_atomic(state_file, state)
+            return result
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def add_watch(
+    state_file: str,
+    *,
+    repo: str,
+    mr: str | int,
+    sha: str,
+    item: int,
+    bot: str,
+    max_wait_hours: float = DEFAULT_MAX_WAIT_HOURS,
+    stale_minutes: float = DEFAULT_STALE_MINUTES,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    norm_repo = normalize_repo(repo)
+    norm_mr = normalize_mr(mr)
+    norm_sha = normalize_sha(sha)
+    norm_bot = normalize_bot_name(bot)
+    if item <= 0:
+        raise ValueError(f"invalid --item '{item}': expected positive integer")
+    if max_wait_hours <= 0:
+        raise ValueError("--max-wait-hours must be > 0")
+    if stale_minutes <= 0:
+        raise ValueError("--stale-minutes must be > 0")
+
+    now_iso = format_iso(now or utc_now())
+    key = watch_key(norm_repo, norm_mr)
+
+    def _apply(state: dict[str, Any]) -> dict[str, Any]:
+        prev = state["watches"].get(key)
+        replaced_sha = prev.get("sha") if isinstance(prev, dict) else None
+        entry = {
+            "key": key,
+            "repo": norm_repo,
+            "mr": norm_mr,
+            "sha": norm_sha,
+            "item": int(item),
+            "bot": norm_bot,
+            "max_wait_hours": float(max_wait_hours),
+            "stale_minutes": float(stale_minutes),
+            "created_at": now_iso,
+            "last_change_at": now_iso,
+            "last_polled_at": None,
+            "last_fingerprint": None,
+            "last_status_summary": "registered",
+            "consecutive_errors": 0,
+            "error_alerted": False,
+            "last_error": None,
+            "last_probe_check_at": None,
+            "last_probe_summary": None,
+        }
+        state["watches"][key] = entry
+        return {
+            "ok": True,
+            "action": "replaced" if prev is not None else "added",
+            "replaced_sha": replaced_sha,
+            "entry": entry,
+        }
+
+    return mutate_state(state_file, _apply)
+
+
+def remove_watch(state_file: str, *, repo: str, mr: str | int) -> dict[str, Any]:
+    key = watch_key(repo, mr)
+
+    def _apply(state: dict[str, Any]) -> dict[str, Any]:
+        existed = state["watches"].pop(key, None) is not None
+        return {"ok": True, "key": key, "removed": existed}
+
+    return mutate_state(state_file, _apply)
+
+
+def list_watches(state_file: str) -> list[dict[str, Any]]:
+    state = load_state(state_file)
+    watches = list(state["watches"].values())
+    watches.sort(key=lambda w: (str(w.get("created_at") or ""), str(w.get("key") or "")))
+    return watches
+
+
+def _parse_json_output(rc: int, stdout: str, stderr: str, label: str) -> dict[str, Any]:
+    if rc != 0:
+        msg = (stderr or stdout or "").strip()[:300]
+        raise RuntimeError(f"{label} failed (rc={rc}): {msg}")
+    text = (stdout or "").strip()
+    if not text:
+        raise RuntimeError(f"{label} returned empty stdout")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("{")]
+        payload = None
+        for ln in reversed(lines):
+            try:
+                cand = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(cand, dict):
+                payload = cand
+                break
+        if payload is None:
+            raise RuntimeError(f"{label} invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{label} JSON root is not object")
+    return payload
+
+
+def _dotted_get(payload: Any, path: str | None) -> Any:
+    if not path:
+        return payload
+    cur = payload
+    for part in str(path).split("."):
+        if not part:
+            continue
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            raise RuntimeError(f"JSON path '{path}' missing segment '{part}'")
+    return cur
+
+
+def _parse_bool(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"false", "0", "no", "off"}:
+            return False
+        if low in {"true", "1", "yes", "on"}:
+            return True
+    return default
+
+
+def normalize_status_payload(data: Any, *, required_checks: list[str] | None = None) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise RuntimeError("status payload root is not object")
+    mr = data.get("merge_request")
+    if not isinstance(mr, dict):
+        raise RuntimeError("status payload missing merge_request object")
+
+    head_sha = (
+        mr.get("head_sha")
+        or mr.get("headSha")
+        or mr.get("source_commit_id")
+        or ""
+    )
+    norm_mr = {
+        "status": str(mr.get("status") or "").strip().lower(),
+        "head_sha": str(head_sha).strip().lower(),
+        "source_branch": str(mr.get("source_branch") or mr.get("sourceBranch") or "").strip(),
+        "url": str(mr.get("url") or "").strip(),
+        "title": str(mr.get("title") or "").strip(),
+    }
+
+    raw_checks = data.get("checks")
+    if raw_checks is None:
+        raw_checks = []
+    if not isinstance(raw_checks, list):
+        raise RuntimeError("status payload checks is not a list")
+
+    required_set = None
+    if isinstance(required_checks, list) and required_checks:
+        required_set = {str(x).strip() for x in required_checks}
+
+    checks: list[dict[str, Any]] = []
+    for item in raw_checks:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("context") or "").strip()
+        if not name:
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        conclusion = str(item.get("conclusion") or item.get("state") or "").strip().lower()
+        if not status:
+            status = "completed" if conclusion else "pending"
+        if status in SUCCESS_CHECK_CONCLUSIONS or status in FAILURE_CHECK_CONCLUSIONS:
+            if not conclusion:
+                conclusion = status
+            status = "completed"
+        req = item.get("required")
+        if required_set is not None:
+            required = name in required_set
+        else:
+            required = _parse_bool(req, default=True)
+        checks.append({
+            "id": str(item.get("id") or name),
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "required": required,
+            "details_url": str(item.get("details_url") or item.get("detailsUrl") or "").strip(),
+            "description": str(item.get("description") or "").strip(),
+            "updated_at": str(item.get("updated_at") or item.get("updatedAt") or "").strip(),
+        })
+
+    conflict = data.get("conflict")
+    if conflict is None and "conflict" in mr:
+        conflict = mr.get("conflict")
+    if conflict is not None:
+        conflict = _parse_bool(conflict, default=False)
+
+    return {
+        "merge_request": norm_mr,
+        "conflict": conflict,
+        "checks": checks,
+        "truncated": bool(data.get("truncated")),
+    }
+
+
+def _expand_command(template: list[Any], values: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    for part in template:
+        text = str(part)
+        for key, val in values.items():
+            text = text.replace("{" + key + "}", str(val))
+        out.append(text)
+    return out
+
+
+def _clip(text: str | None, limit: int = 2000) -> str:
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[-limit:]
+
+
+class BaseProvider:
+    name = "base"
+
+    def fetch_status(
+        self,
+        repo: str,
+        mr: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def probe_check(
+        self,
+        repo: str,
+        mr: str,
+        check: dict[str, Any],
+        watched_sha: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        return {"state": "unknown", "status": "probe_unavailable", "detail": "", "url": ""}
+
+    def fetch_log(
+        self,
+        repo: str,
+        mr: str,
+        check: dict[str, Any],
+        watched_sha: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any] | None:
+        return None
+
+
+class CliProvider(BaseProvider):
+    name = "cli"
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = dict(config or {})
+        status_cmd = self.config.get("status_command")
+        if not isinstance(status_cmd, list) or not status_cmd:
+            raise ValueError("cli provider requires non-empty status_command list")
+        self.status_command = status_cmd
+        self.status_path = self.config.get("status_path")
+        self.probe_command = self.config.get("probe_command")
+        self.probe_path = self.config.get("probe_path")
+        self.log_command = self.config.get("log_command")
+        self.log_path = self.config.get("log_path")
+        self.timeout = int(self.config.get("timeout_seconds") or 60)
+        self.required_checks = self.config.get("required_checks")
+        self.extra_env = self.config.get("env") if isinstance(self.config.get("env"), dict) else {}
+
+    def _run_env(self, env: dict[str, str]) -> dict[str, str]:
+        merged = dict(env)
+        for k, v in self.extra_env.items():
+            merged[str(k)] = str(v)
+        return merged
+
+    def fetch_status(
+        self,
+        repo: str,
+        mr: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        cmd = _expand_command(self.status_command, {"repo": repo, "mr": mr})
+        rc, out, err = cmd_runner(cmd, self.timeout, self._run_env(env))
+        payload = _parse_json_output(rc, out, err, f"status {repo}#{mr}")
+        data = _dotted_get(payload, self.status_path)
+        return normalize_status_payload(data, required_checks=self.required_checks)
+
+    def probe_check(
+        self,
+        repo: str,
+        mr: str,
+        check: dict[str, Any],
+        watched_sha: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        if not isinstance(self.probe_command, list) or not self.probe_command:
+            return {"state": "unknown", "status": "probe_unavailable", "detail": "", "url": ""}
+        values = {
+            "repo": repo,
+            "mr": mr,
+            "sha": watched_sha,
+            "check_id": str(check.get("id") or ""),
+            "check_name": str(check.get("name") or ""),
+            "details_url": str(check.get("details_url") or ""),
+        }
+        cmd = _expand_command(self.probe_command, values)
+        timeout = int(self.config.get("probe_timeout_seconds") or 45)
+        rc, out, err = cmd_runner(cmd, timeout, self._run_env(env))
+        payload = _parse_json_output(rc, out, err, f"probe {repo}#{mr} {values['check_name']}")
+        data = _dotted_get(payload, self.probe_path)
+        if not isinstance(data, dict):
+            raise RuntimeError("probe payload is not object")
+        state = str(data.get("state") or "").strip().lower()
+        status = str(data.get("status") or data.get("conclusion") or "").strip().lower()
+        if state in ACTIVE_PROBE_STATES:
+            state = "active"
+        elif state in TERMINAL_PROBE_STATES:
+            state = "terminal"
+        elif state not in {"active", "terminal", "unknown"}:
+            if status in ACTIVE_PROBE_STATES:
+                state = "active"
+            elif status in TERMINAL_PROBE_STATES:
+                state = "terminal"
+            else:
+                state = "unknown"
+        return {
+            "state": state,
+            "status": status or state,
+            "detail": str(data.get("detail") or data.get("description") or "").strip(),
+            "url": str(data.get("url") or data.get("details_url") or "").strip(),
+        }
+
+    def fetch_log(
+        self,
+        repo: str,
+        mr: str,
+        check: dict[str, Any],
+        watched_sha: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any] | None:
+        if not isinstance(self.log_command, list) or not self.log_command:
+            return None
+        values = {
+            "repo": repo,
+            "mr": mr,
+            "sha": watched_sha,
+            "check_id": str(check.get("id") or ""),
+            "check_name": str(check.get("name") or ""),
+            "details_url": str(check.get("details_url") or ""),
+        }
+        cmd = _expand_command(self.log_command, values)
+        timeout = int(self.config.get("log_timeout_seconds") or 45)
+        rc, out, err = cmd_runner(cmd, timeout, self._run_env(env))
+        if rc != 0:
+            raise RuntimeError(f"log {repo}#{mr} failed (rc={rc}): {(err or out).strip()[:300]}")
+        text = (out or "").strip()
+        url = values["details_url"]
+        if self.log_path or text.startswith("{"):
+            try:
+                payload = json.loads(text)
+                data = _dotted_get(payload, self.log_path) if isinstance(payload, dict) else payload
+                if isinstance(data, dict):
+                    text = str(data.get("log_tail") or data.get("text") or data.get("log") or "")
+                    url = str(data.get("url") or url)
+            except Exception:
+                pass
+        return {"log_tail": _clip(text, 2000), "url": url}
+
+
+class GitHubProvider(BaseProvider):
+    name = "github"
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = dict(config or {})
+        self.gh_bin = str(self.config.get("gh_bin") or os.environ.get("GH_BIN") or "gh")
+        self.required_checks = self.config.get("required_checks")
+        self.max_checks = int(self.config.get("max_checks") or 100)
+        self.timeout = int(self.config.get("timeout_seconds") or 60)
+
+    def fetch_status(
+        self,
+        repo: str,
+        mr: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        cmd = [
+            self.gh_bin,
+            "pr",
+            "view",
+            str(mr),
+            "--repo",
+            repo,
+            "--json",
+            "number,state,headRefOid,headRefName,url,title,mergeable,statusCheckRollup",
+        ]
+        rc, out, err = cmd_runner(cmd, self.timeout, env)
+        payload = _parse_json_output(rc, out, err, f"gh pr view {repo}#{mr}")
+        state = str(payload.get("state") or "").strip().lower()
+        mergeable = str(payload.get("mergeable") or "").strip().upper()
+        rollup = payload.get("statusCheckRollup")
+        if not isinstance(rollup, list):
+            rollup = []
+        checks: list[dict[str, Any]] = []
+        for item in rollup:
+            if not isinstance(item, dict):
+                continue
+            typename = str(item.get("__typename") or "")
+            if typename == "StatusContext" or ("context" in item and "name" not in item):
+                name = str(item.get("context") or "").strip()
+                raw_state = str(item.get("state") or "").strip().lower()
+                if raw_state in {"pending", "expected"}:
+                    status, conclusion = "pending", ""
+                elif raw_state in {"success", "failure", "error"}:
+                    status = "completed"
+                    conclusion = "success" if raw_state == "success" else ("failure" if raw_state == "failure" else "error")
+                else:
+                    status, conclusion = raw_state or "pending", ""
+                details_url = str(item.get("targetUrl") or "").strip()
+                updated_at = str(item.get("updatedAt") or "").strip()
+            else:
+                name = str(item.get("name") or "").strip()
+                status = str(item.get("status") or "pending").strip().lower()
+                conclusion = str(item.get("conclusion") or "").strip().lower()
+                details_url = str(item.get("detailsUrl") or item.get("targetUrl") or "").strip()
+                updated_at = str(item.get("completedAt") or item.get("startedAt") or "").strip()
+            if not name:
+                continue
+            checks.append({
+                "id": str(item.get("databaseId") or item.get("id") or name),
+                "name": name,
+                "status": status,
+                "conclusion": conclusion,
+                "required": True,
+                "details_url": details_url,
+                "description": str(item.get("description") or "").strip(),
+                "updated_at": updated_at,
+            })
+        data = {
+            "merge_request": {
+                "status": state,
+                "head_sha": str(payload.get("headRefOid") or "").strip().lower(),
+                "source_branch": str(payload.get("headRefName") or "").strip(),
+                "url": str(payload.get("url") or "").strip(),
+                "title": str(payload.get("title") or "").strip(),
+            },
+            "conflict": mergeable in {"CONFLICTING", "DIRTY"},
+            "checks": checks,
+            "truncated": len(checks) >= self.max_checks,
+        }
+        return normalize_status_payload(data, required_checks=self.required_checks)
+
+    def probe_check(
+        self,
+        repo: str,
+        mr: str,
+        check: dict[str, Any],
+        watched_sha: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        details_url = str(check.get("details_url") or "")
+        match = ACTION_RUN_URL_RE.search(details_url)
+        if not match:
+            return {"state": "unknown", "status": "probe_unavailable", "detail": "", "url": details_url}
+        run_id = match.group(1)
+        cmd = [
+            self.gh_bin,
+            "run",
+            "view",
+            run_id,
+            "--repo",
+            repo,
+            "--json",
+            "status,conclusion,url",
+        ]
+        rc, out, err = cmd_runner(cmd, 45, env)
+        try:
+            payload = _parse_json_output(rc, out, err, f"gh run view {run_id}")
+        except RuntimeError as exc:
+            return {"state": "unknown", "status": "probe_error", "detail": str(exc)[:200], "url": details_url}
+        raw_status = str(payload.get("status") or "").strip().lower()
+        conclusion = str(payload.get("conclusion") or "").strip().lower()
+        if raw_status in {"completed", "complete"} or conclusion:
+            state = "terminal"
+        elif raw_status in ACTIVE_PROBE_STATES or raw_status in {"queued", "in_progress", "waiting", "pending", "requested"}:
+            state = "active"
+        else:
+            state = "unknown"
+        return {
+            "state": state,
+            "status": conclusion or raw_status or "unknown",
+            "detail": "",
+            "url": str(payload.get("url") or details_url),
+        }
+
+    def fetch_log(
+        self,
+        repo: str,
+        mr: str,
+        check: dict[str, Any],
+        watched_sha: str,
+        *,
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any] | None:
+        details_url = str(check.get("details_url") or "")
+        match = ACTION_RUN_URL_RE.search(details_url)
+        if not match:
+            return None
+        run_id = match.group(1)
+        cmd = [self.gh_bin, "run", "view", run_id, "--repo", repo, "--log-failed"]
+        rc, out, err = cmd_runner(cmd, 45, env)
+        if rc != 0:
+            raise RuntimeError(f"gh run view --log-failed failed (rc={rc}): {(err or out).strip()[:300]}")
+        return {"log_tail": _clip(out, 2000), "url": details_url}
+
+
+def load_provider_config(config_ref: str | None) -> dict[str, Any]:
+    raw = config_ref or os.environ.get("CI_WATCH_PROVIDER_CONFIG")
+    if not raw:
+        return {}
+    text = raw.strip()
+    if text.startswith("{"):
+        data = json.loads(text)
+    else:
+        with open(os.path.expanduser(raw), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    if not isinstance(data, dict):
+        raise RuntimeError("provider config root is not object")
+    return data
+
+
+def build_provider(
+    provider_name: str | None = None,
+    config_ref: str | None = None,
+) -> BaseProvider:
+    config = load_provider_config(config_ref)
+    name = provider_name or config.get("provider") or os.environ.get("CI_WATCH_PROVIDER") or "github"
+    name = str(name).strip().lower()
+    if name == "github":
+        return GitHubProvider(config)
+    if name == "cli":
+        return CliProvider(config)
+    raise ValueError(f"unknown CI provider '{name}': expected 'github' or 'cli'")
+
+
+def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
+    mr = data.get("merge_request") or {}
+    checks = data.get("checks") if isinstance(data.get("checks"), list) else []
+
+    mr_status = str(mr.get("status") or "").strip().lower()
+    head_sha = str(mr.get("head_sha") or "").strip().lower()
+    source_branch = str(mr.get("source_branch") or "").strip()
+    mr_url = str(mr.get("url") or "").strip()
+    mr_title = str(mr.get("title") or "").strip()
+    conflict = data.get("conflict")
+    if conflict is not None:
+        conflict = bool(conflict)
+
+    failed_required: list[dict[str, Any]] = []
+    running_required: list[dict[str, Any]] = []
+    passed_required: list[dict[str, Any]] = []
+    unknown_required: list[dict[str, Any]] = []
+
+    fingerprint_rows: list[tuple[str, str, str, str, str]] = []
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        if not item.get("required", True):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        conclusion = str(item.get("conclusion") or "").strip().lower()
+        name = str(item.get("name") or "").strip()
+        updated_at = str(item.get("updated_at") or "").strip()
+        fingerprint_rows.append((name, status, conclusion, updated_at, str(item.get("id") or "")))
+
+        if status in RUNNING_CHECK_STATUSES:
+            running_required.append(item)
+        elif conclusion in FAILURE_CHECK_CONCLUSIONS or (
+            conclusion and conclusion not in SUCCESS_CHECK_CONCLUSIONS
+        ):
+            failed_required.append(item)
+        elif conclusion in SUCCESS_CHECK_CONCLUSIONS:
+            passed_required.append(item)
+        else:
+            unknown_required.append(item)
+
+    fingerprint_rows.sort()
+    fp_payload = json.dumps(
+        {
+            "mr_status": mr_status,
+            "head_sha": head_sha,
+            "conflict": conflict,
+            "truncated": bool(data.get("truncated")),
+            "rows": fingerprint_rows,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:24]
+
+    return {
+        "mr_status": mr_status,
+        "head_sha": head_sha,
+        "source_branch": source_branch,
+        "mr_url": mr_url,
+        "mr_title": mr_title,
+        "conflict": conflict,
+        "no_conflict_ok": conflict is False,
+        "truncated": bool(data.get("truncated")),
+        "total_count": len(fingerprint_rows),
+        "failed_required": failed_required,
+        "running_required": running_required,
+        "passed_required": passed_required,
+        "unknown_required": unknown_required,
+        "fingerprint": fingerprint,
+    }
+
+
+def enrich_failed_checks(
+    provider: BaseProvider,
+    repo: str,
+    mr: str,
+    failed_checks: list[dict[str, Any]],
+    sha: str,
+    *,
+    env: dict[str, str],
+    cmd_runner: CmdRunner = run_cmd_default,
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for idx, item in enumerate(failed_checks):
+        cid = str(item.get("id") or "")
+        name = str(item.get("name") or "unknown")
+        conclusion = str(item.get("conclusion") or "failed")
+        details_url = str(item.get("details_url") or "")
+        desc = str(item.get("description") or "")
+        row: dict[str, Any] = {
+            "id": cid,
+            "name": name,
+            "conclusion": conclusion,
+            "description": desc,
+            "details_url": details_url,
+            "log_url": details_url or None,
+            "log_tail": "",
+        }
+        if idx < 3:
+            try:
+                log_res = provider.fetch_log(
+                    repo, mr, item, sha, env=env, cmd_runner=cmd_runner
+                )
+            except Exception:
+                log_res = None
+            if isinstance(log_res, dict):
+                row["log_url"] = log_res.get("url") or row["log_url"]
+                row["log_tail"] = _clip(str(log_res.get("log_tail") or ""), 1200)
+        enriched.append(row)
+    return enriched
+
+
+def probe_checks(
+    provider: BaseProvider,
+    repo: str,
+    mr: str,
+    source_branch: str,
+    watched_sha: str,
+    checks: list[dict[str, Any]],
+    *,
+    env: dict[str, str],
+    cmd_runner: CmdRunner = run_cmd_default,
+) -> dict[str, Any]:
+    terminal_findings: list[dict[str, Any]] = []
+    active_findings: list[dict[str, Any]] = []
+    unknown_findings: list[dict[str, Any]] = []
+
+    for item in checks[:8]:
+        check_name = str(item.get("name") or "unknown")
+        check_id = str(item.get("id") or "")
+        details_url = str(item.get("details_url") or "")
+        try:
+            res = provider.probe_check(
+                repo, mr, item, watched_sha, env=env, cmd_runner=cmd_runner
+            )
+        except Exception as exc:
+            res = {
+                "state": "unknown",
+                "status": "probe_error",
+                "detail": str(exc)[:200],
+                "url": details_url,
+            }
+        if not isinstance(res, dict):
+            res = {"state": "unknown", "status": "probe_invalid", "detail": "", "url": details_url}
+        state = str(res.get("state") or "unknown").strip().lower()
+        finding = {
+            "source": "provider-probe",
+            "check_name": check_name,
+            "check_id": check_id,
+            "status": str(res.get("status") or state),
+            "detail": str(res.get("detail") or ""),
+            "url": str(res.get("url") or details_url),
+        }
+        if state == "terminal":
+            terminal_findings.append(finding)
+        elif state == "active":
+            active_findings.append(finding)
+        else:
+            unknown_findings.append(finding)
+
+    if terminal_findings:
+        verdict = "terminal"
+        summary = "; ".join(
+            f"{f['check_name']}={f['status']}" for f in terminal_findings[:4]
+        )
+    elif active_findings:
+        verdict = "active"
+        summary = "; ".join(
+            f"{f['check_name']}={f['status']}" for f in active_findings[:4]
+        )
+    else:
+        verdict = "unknown"
+        summary = "no_provider_status_resolved"
+
+    return {
+        "verdict": verdict,
+        "terminal_findings": terminal_findings,
+        "active_findings": active_findings,
+        "unknown_findings": unknown_findings,
+        "summary": summary,
+    }
+
+
+def send_handoff(
+    orca_bin: str,
+    bot_name: str,
+    subject: str,
+    body: str,
+    *,
+    env: dict[str, str],
+    cmd_runner: CmdRunner = run_cmd_default,
+) -> tuple[bool, str]:
+    to_addr = bot_name if bot_name.startswith("bot:") else f"bot:{bot_name}"
+    fd, tmp_path = tempfile.mkstemp(prefix="orca_ci_watch_", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        cmd = [
+            orca_bin,
+            "orchestration",
+            "send",
+            "--from",
+            ORCA_FROM_HANDLE,
+            "--to",
+            to_addr,
+            "--chat",
+            "new",
+            "--type",
+            "handoff",
+            "--subject",
+            subject,
+            "--body-file",
+            tmp_path,
+            "--json",
+        ]
+        rc, out, err = cmd_runner(cmd, 30, env)
+        if rc != 0:
+            return False, f"rc={rc}: {(err or out).strip()[:300]}"
+        return True, out.strip()[:300]
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def format_notification(
+    event: str,
+    entry: dict[str, Any],
+    *,
+    now: dt.datetime,
+    analysis: dict[str, Any] | None = None,
+    failed_details: list[dict[str, Any]] | None = None,
+    probe_result: dict[str, Any] | None = None,
+    error_detail: str | None = None,
+) -> tuple[str, str]:
+    repo = entry["repo"]
+    mr = entry["mr"]
+    sha = entry["sha"]
+    item = entry["item"]
+    mr_url = (analysis or {}).get("mr_url") or f"https://github.com/{repo}/pull/{mr}"
+    now_cst = now.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S CST")
+
+    header_lines = [
+        f"- **事件**: `{event}`",
+        f"- **Item**: #{item}",
+        f"- **仓库 / MR**: `{repo}#{mr}` ({mr_url})",
+        f"- **监控 SHA**: `{sha}`",
+        f"- **观测时间**: {now_cst}",
+    ]
+    if analysis and analysis.get("mr_title"):
+        header_lines.append(f"- **MR 标题**: {analysis['mr_title']}")
+
+    if event == "mr_closed_or_merged":
+        st = (analysis or {}).get("mr_status") or "closed"
+        subject = f"[CI终态] Item {item} {repo}#{mr} MR已{st}"
+        body_lines = [
+            *header_lines,
+            f"- **MR 状态**: `{st}`",
+            "",
+            "MR 已进入终态，本地 CI 监控已自动摘除。请按 Item 状态核对收尾。",
+        ]
+    elif event == "head_sha_changed":
+        new_sha = (analysis or {}).get("head_sha") or "unknown"
+        subject = f"[CI终态] Item {item} {repo}#{mr} 远端HEAD已变更"
+        body_lines = [
+            *header_lines,
+            f"- **远端最新 SHA**: `{new_sha}`",
+            "",
+            "远端分支 HEAD 已更新，原 SHA 监控已自动摘除。如需继续监控新提交，请用新 SHA 重新执行 `ci_watch.py add`。",
+        ]
+    elif event == "conflict_detected":
+        subject = f"[CI终态] Item {item} {repo}#{mr} 检测到代码冲突"
+        body_lines = [
+            *header_lines,
+            "- **冲突状态**: `conflict=true`",
+            "",
+            "检测到代码冲突，本地 CI 监控已自动摘除（终态禁轮询）。请立即对齐主干解决冲突并推送新 SHA。",
+        ]
+    elif event == "ci_failed":
+        details = failed_details or []
+        cnt = len(details) or 1
+        subject = f"[CI终态] Item {item} {repo}#{mr} CI失败({cnt}项)"
+        body_lines = [
+            *header_lines,
+            f"- **失败必过项数量**: {cnt}",
+            "",
+            "### 失败明细",
+        ]
+        if details:
+            for d in details[:10]:
+                parts = [f"`{d['name']}` ({d['conclusion']})"]
+                if d.get("id"):
+                    parts.append(f"check_id=`{d['id']}`")
+                if d.get("log_url"):
+                    parts.append(f"log={d['log_url']}")
+                body_lines.append("- " + " · ".join(parts))
+                if d.get("log_tail"):
+                    body_lines.append("```text")
+                    body_lines.append(str(d["log_tail"])[:1200])
+                    body_lines.append("```")
+        body_lines.extend([
+            "",
+            "本地 CI 监控已自动摘除（终态禁轮询）。请核查失败根因，区分本 MR 引入还是仓内既有问题后处置。",
+        ])
+    elif event == "ci_passed_ready":
+        passed_n = len((analysis or {}).get("passed_required") or [])
+        total_n = (analysis or {}).get("total_count") or passed_n
+        subject = f"[CI终态] Item {item} {repo}#{mr} CI全绿且无冲突"
+        body_lines = [
+            *header_lines,
+            "- **冲突状态**: `conflict=false`",
+            f"- **Checks**: 全部必过项通过（passed={passed_n}, total={total_n}）",
+            "",
+            "本地 CI 监控已自动摘除，可按流程继续推进或转 Ready。",
+        ]
+    elif event == "probe_terminal_mr_stale":
+        subject = f"[CI终态] Item {item} {repo}#{mr} Provider已终态但MR仍假running"
+        body_lines = [
+            *header_lines,
+            f"- **停滞阈值**: >= {entry.get('stale_minutes', DEFAULT_STALE_MINUTES)} 分钟无变化",
+            "",
+            "### Provider 底层终态证据",
+        ]
+        for f in ((probe_result or {}).get("terminal_findings") or [])[:8]:
+            parts = [f"`{f.get('check_name')}` → Provider `{f.get('status')}`"]
+            if f.get("check_id"):
+                parts.append(f"check_id=`{f['check_id']}`")
+            if f.get("detail"):
+                parts.append(f"detail={f['detail']}")
+            if f.get("url"):
+                parts.append(f"url={f['url']}")
+            body_lines.append("- " + " · ".join(parts))
+        body_lines.extend([
+            "",
+            "Provider 底层任务已终态但 MR Check 状态未回写，本地监控已自动摘除，请介入核查。",
+        ])
+    elif event == "ci_watch_timeout":
+        created_dt = parse_iso(entry.get("created_at"))
+        elapsed_h = ((now - created_dt).total_seconds() / 3600.0) if created_dt else 0.0
+        running_names = [
+            str(x.get("name") or "")
+            for x in ((analysis or {}).get("running_required") or [])
+        ]
+        subject = f"[CI终态] Item {item} {repo}#{mr} 等待超时熔断"
+        body_lines = [
+            *header_lines,
+            f"- **已等待时长**: {elapsed_h:.2f}h（上限 {entry.get('max_wait_hours', DEFAULT_MAX_WAIT_HOURS)}h）",
+            f"- **仍未完成项**: {', '.join(running_names[:6]) or '(pending/no_checks)'}",
+            f"- **最近 Provider 探针**: {entry.get('last_probe_summary') or '(none)'}",
+            "",
+            "已达最大等待熔断阈值，本地监控已自动摘除，请人工/Bot 介入升级排查。",
+        ]
+    else:  # observer_cli_error
+        err_cnt = int(entry.get("consecutive_errors") or 0)
+        subject = f"[CI观测异常] Item {item} {repo}#{mr} 连续{err_cnt}次Provider查询失败"
+        body_lines = [
+            *header_lines,
+            f"- **连续失败次数**: {err_cnt}",
+            f"- **最近错误**: `{error_detail or entry.get('last_error') or 'unknown'}`",
+            "",
+            "本地观察器保留该监控条目（fail-safe 未摘除），请检查 Provider CLI 登录态或网络连通性。",
+        ]
+
+    return subject, "\n".join(body_lines).strip() + "\n"
+
+
+def evaluate_entry(
+    entry: dict[str, Any],
+    *,
+    live: bool,
+    now: dt.datetime,
+    env: dict[str, str],
+    provider: BaseProvider,
+    cmd_runner: CmdRunner = run_cmd_default,
+) -> dict[str, Any]:
+    """Evaluate one watch entry. Returns mutation instructions + result summary."""
+    orca_bin = get_orca_bin(env)
+    repo = entry["repo"]
+    mr = entry["mr"]
+    sha = entry["sha"]
+    key = entry["key"]
+    now_iso = format_iso(now)
+
+    updated = dict(entry)
+    updated["last_polled_at"] = now_iso
+
+    try:
+        mr_data = provider.fetch_status(repo, mr, env=env, cmd_runner=cmd_runner)
+    except Exception as exc:
+        err_text = str(exc)[:300]
+        streak = int(updated.get("consecutive_errors") or 0) + 1
+        updated["consecutive_errors"] = streak
+        updated["last_error"] = err_text
+        updated["last_status_summary"] = f"provider_error({streak})"
+
+        alert_sent = False
+        alert_subject = None
+        alert_body = None
+        send_err = None
+
+        if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD and not updated.get("error_alerted"):
+            alert_subject, alert_body = format_notification(
+                "observer_cli_error",
+                updated,
+                now=now,
+                error_detail=err_text,
+            )
+            if live:
+                ok, detail = send_handoff(
+                    orca_bin,
+                    updated["bot"],
+                    alert_subject,
+                    alert_body,
+                    env=env,
+                    cmd_runner=cmd_runner,
+                )
+                alert_sent = ok
+                if ok:
+                    updated["error_alerted"] = True
+                else:
+                    send_err = detail
+
+        return {
+            "key": key,
+            "event": "observer_cli_error" if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD else "transient_cli_error",
+            "remove": False,
+            "woke_bot": alert_sent,
+            "would_wake": alert_subject is not None,
+            "subject": alert_subject,
+            "body": alert_body,
+            "updated_entry": updated,
+            "error": send_err or err_text,
+        }
+
+    updated["consecutive_errors"] = 0
+    updated["error_alerted"] = False
+    updated["last_error"] = None
+
+    analysis = analyze_status(mr_data)
+
+    def _wake_and_remove(
+        event: str,
+        *,
+        failed_details: list[dict[str, Any]] | None = None,
+        probe_result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        subject, body = format_notification(
+            event,
+            updated,
+            now=now,
+            analysis=analysis,
+            failed_details=failed_details,
+            probe_result=probe_result,
+        )
+        woke = False
+        send_err = None
+        should_remove = True
+        if live:
+            ok, detail = send_handoff(
+                orca_bin,
+                updated["bot"],
+                subject,
+                body,
+                env=env,
+                cmd_runner=cmd_runner,
+            )
+            woke = ok
+            if not ok:
+                should_remove = False
+                send_err = f"send_handoff failed: {detail}"
+                updated["last_error"] = send_err
+        updated["last_status_summary"] = event
+        return {
+            "key": key,
+            "event": event,
+            "remove": should_remove,
+            "woke_bot": woke,
+            "would_wake": True,
+            "subject": subject,
+            "body": body,
+            "updated_entry": updated,
+            "error": send_err,
+        }
+
+    if analysis["mr_status"] in CLOSED_MR_STATUSES:
+        return _wake_and_remove("mr_closed_or_merged")
+
+    if analysis["head_sha"] and not shas_match(analysis["head_sha"], sha):
+        return _wake_and_remove("head_sha_changed")
+
+    if analysis["conflict"] is True:
+        return _wake_and_remove("conflict_detected")
+
+    if analysis["failed_required"]:
+        failed_details = enrich_failed_checks(
+            provider,
+            repo,
+            mr,
+            analysis["failed_required"],
+            sha,
+            env=env,
+            cmd_runner=cmd_runner,
+        )
+        return _wake_and_remove("ci_failed", failed_details=failed_details)
+
+    if (
+        not analysis["running_required"]
+        and not analysis["unknown_required"]
+        and len(analysis["passed_required"]) > 0
+        and not analysis["truncated"]
+        and analysis["no_conflict_ok"]
+    ):
+        return _wake_and_remove("ci_passed_ready")
+
+    created_dt = parse_iso(updated.get("created_at")) or now
+    last_change_dt = parse_iso(updated.get("last_change_at")) or created_dt
+    prev_fp = updated.get("last_fingerprint")
+    curr_fp = analysis["fingerprint"]
+
+    if prev_fp is None:
+        updated["last_fingerprint"] = curr_fp
+    elif prev_fp != curr_fp:
+        updated["last_fingerprint"] = curr_fp
+        updated["last_change_at"] = now_iso
+        last_change_dt = now
+
+    max_wait_hours = float(updated.get("max_wait_hours") or DEFAULT_MAX_WAIT_HOURS)
+    stale_minutes = float(updated.get("stale_minutes") or DEFAULT_STALE_MINUTES)
+    total_wait_min = (now - created_dt).total_seconds() / 60.0
+    stale_elapsed_min = (now - last_change_dt).total_seconds() / 60.0
+
+    if total_wait_min >= max_wait_hours * 60.0:
+        return _wake_and_remove("ci_watch_timeout")
+
+    if stale_elapsed_min < stale_minutes:
+        updated["last_status_summary"] = (
+            f"running(passed={len(analysis['passed_required'])},"
+            f"running={len(analysis['running_required'])},"
+            f"stale={stale_elapsed_min:.1f}m)"
+        )
+        return {
+            "key": key,
+            "event": "running_quiet",
+            "remove": False,
+            "woke_bot": False,
+            "would_wake": False,
+            "subject": None,
+            "body": None,
+            "updated_entry": updated,
+            "error": None,
+        }
+
+    probe_candidates = analysis["running_required"] + analysis["unknown_required"]
+    probe_result = probe_checks(
+        provider,
+        repo,
+        mr,
+        analysis["source_branch"],
+        sha,
+        probe_candidates,
+        env=env,
+        cmd_runner=cmd_runner,
+    )
+    updated["last_probe_check_at"] = now_iso
+    updated["last_probe_summary"] = f"{probe_result['verdict']}: {probe_result['summary']}"
+
+    if probe_result["verdict"] == "terminal":
+        return _wake_and_remove("probe_terminal_mr_stale", probe_result=probe_result)
+
+    updated["last_status_summary"] = (
+        f"stale_probe_{probe_result['verdict']}(stale={stale_elapsed_min:.1f}m,"
+        f"wait={total_wait_min / 60.0:.2f}h)"
+    )
+    return {
+        "key": key,
+        "event": f"probe_{probe_result['verdict']}_quiet",
+        "remove": False,
+        "woke_bot": False,
+        "would_wake": False,
+        "subject": None,
+        "body": None,
+        "updated_entry": updated,
+        "error": None,
+    }
+
+
+def poll_watches(
+    *,
+    state_file: str,
+    live: bool,
+    now: dt.datetime | None = None,
+    env: dict[str, str] | None = None,
+    provider: BaseProvider | None = None,
+    cmd_runner: CmdRunner = run_cmd_default,
+) -> dict[str, Any]:
+    run_env = env if env is not None else build_cron_env(strip_session_id=True)
+    provider_obj = provider if provider is not None else GitHubProvider({})
+    now_dt = now if now is not None else utc_now()
+    now_cst_str = now_dt.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+
+    snapshot = load_state(state_file)
+    entries = list(snapshot["watches"].values())
+    entries.sort(key=lambda e: (str(e.get("created_at") or ""), str(e.get("key") or "")))
+
+    results: list[dict[str, Any]] = []
+    for entry in entries:
+        res = evaluate_entry(
+            entry,
+            live=live,
+            now=now_dt,
+            env=run_env,
+            provider=provider_obj,
+            cmd_runner=cmd_runner,
+        )
+        results.append(res)
+
+    if live and results:
+        def _commit(cur_state: dict[str, Any]) -> None:
+            watches = cur_state["watches"]
+            for res in results:
+                key = res["key"]
+                orig_sha = res["updated_entry"]["sha"]
+                cur_entry = watches.get(key)
+                if cur_entry is None:
+                    continue
+                if cur_entry.get("sha") != orig_sha:
+                    continue
+                if res["remove"]:
+                    watches.pop(key, None)
+                else:
+                    watches[key] = res["updated_entry"]
+
+        mutate_state(state_file, _commit)
+
+    woke_count = sum(1 for r in results if r["woke_bot"])
+    would_wake_count = sum(1 for r in results if r["would_wake"])
+    removed_count = sum(1 for r in results if r["remove"])
+    error_count = sum(1 for r in results if r["error"])
+
+    return {
+        "ok": True,
+        "mode": "live" if live else "dry-run",
+        "timestamp": now_cst_str,
+        "state_file": state_file,
+        "checked": len(results),
+        "woke": woke_count,
+        "would_wake": would_wake_count,
+        "removed": removed_count,
+        "errors": error_count,
+        "results": [
+            {
+                "key": r["key"],
+                "event": r["event"],
+                "remove": r["remove"],
+                "woke_bot": r["woke_bot"],
+                "would_wake": r["would_wake"],
+                "subject": r["subject"],
+                "error": r["error"],
+                "summary": r["updated_entry"].get("last_status_summary"),
+            }
+            for r in results
+        ],
+    }
+
+
+def format_poll_log(summary: dict[str, Any]) -> str:
+    lines = [
+        f"[{summary['timestamp']}] [ci_watch] mode={summary['mode']} "
+        f"checked={summary['checked']} woke={summary['woke']} "
+        f"would_wake={summary['would_wake']} removed={summary['removed']} "
+        f"errors={summary['errors']}"
+    ]
+    for r in summary.get("results") or []:
+        parts = [f"  - {r['key']}: event={r['event']} summary={r['summary']}"]
+        if r.get("woke_bot"):
+            parts.append("woke=true")
+        elif r.get("would_wake"):
+            parts.append("would_wake=true")
+        if r.get("remove"):
+            parts.append("remove=true")
+        if r.get("error"):
+            parts.append(f"error={r['error']}")
+        lines.append(" ".join(parts))
+    return "\n".join(lines) + "\n"
+
+
+def write_log_if_needed(text: str, log_file: str) -> None:
+    _ensure_parent_dir(log_file, mode=0o700)
+    try:
+        stdout_stat = os.fstat(sys.stdout.fileno())
+        if os.path.exists(log_file):
+            log_stat = os.stat(log_file)
+            if (stdout_stat.st_dev, stdout_stat.st_ino) == (log_stat.st_dev, log_stat.st_ino):
+                return
+    except Exception:
+        pass
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def format_watch_table(watches: list[dict[str, Any]]) -> str:
+    if not watches:
+        return "(no active CI watches)\n"
+    lines = [
+        "KEY | ITEM | BOT | SHA | MAX_H | STALE_M | STATUS | LAST_POLLED",
+        "-" * 96,
+    ]
+    for w in watches:
+        lines.append(
+            f"{w.get('key')} | #{w.get('item')} | {w.get('bot')} | "
+            f"{str(w.get('sha') or '')[:10]} | {w.get('max_wait_hours')} | "
+            f"{w.get('stale_minutes')} | {w.get('last_status_summary')} | "
+            f"{w.get('last_polled_at') or '-'}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ci_watch.py",
+        description="Generic 0-Token CI / MR observer with pluggable providers.",
+    )
+    parser.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="State JSON path")
+    parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE, help="Poll flock path")
+    parser.add_argument("--log-file", default=DEFAULT_LOG_FILE, help="Poll log file path")
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help="CI provider: github (default) or cli (overrides config provider)",
+    )
+    parser.add_argument(
+        "--provider-config",
+        default=None,
+        help="Provider JSON config path (or inline JSON); defaults to CI_WATCH_PROVIDER_CONFIG",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_add = sub.add_parser("add", help="Register or overwrite a CI watch for (repo, mr)")
+    p_add.add_argument("--repo", required=True, help="Repository path, e.g. owner/repo")
+    p_add.add_argument("--mr", required=True, help="Merge request / pull request number")
+    p_add.add_argument("--sha", required=True, help="Commit SHA to watch")
+    p_add.add_argument("--item", required=True, type=int, help="Orca Item number")
+    p_add.add_argument("--bot", required=True, help="Target Bot name")
+    p_add.add_argument("--max-wait-hours", type=float, default=DEFAULT_MAX_WAIT_HOURS)
+    p_add.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES)
+    p_add.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rm = sub.add_parser("remove", help="Remove a CI watch for (repo, mr)")
+    p_rm.add_argument("--repo", required=True)
+    p_rm.add_argument("--mr", required=True)
+    p_rm.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ls = sub.add_parser("list", help="List active CI watches")
+    p_ls.add_argument("--json", action="store_true", dest="as_json")
+
+    p_poll = sub.add_parser("poll", help="Poll all active CI watches")
+    mode = p_poll.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Read-only preview (default)")
+    mode.add_argument("--live", action="store_true", help="Update state and send wake-ups")
+    p_poll.add_argument("--json", action="store_true", dest="as_json")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "add":
+        res = add_watch(
+            args.state_file,
+            repo=args.repo,
+            mr=args.mr,
+            sha=args.sha,
+            item=args.item,
+            bot=args.bot,
+            max_wait_hours=args.max_wait_hours,
+            stale_minutes=args.stale_minutes,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        else:
+            e = res["entry"]
+            extra = f" (replaced sha={res['replaced_sha'][:10]})" if res.get("replaced_sha") else ""
+            sys.stdout.write(
+                f"{res['action']}: {e['key']} sha={e['sha'][:10]} item=#{e['item']} "
+                f"bot={e['bot']} max_wait={e['max_wait_hours']}h stale={e['stale_minutes']}m{extra}\n"
+            )
+        return 0
+
+    if args.command == "remove":
+        res = remove_watch(args.state_file, repo=args.repo, mr=args.mr)
+        if args.as_json:
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(f"removed={res['removed']}: {res['key']}\n")
+        return 0
+
+    if args.command == "list":
+        watches = list_watches(args.state_file)
+        if args.as_json:
+            sys.stdout.write(
+                json.dumps({"ok": True, "count": len(watches), "watches": watches}, ensure_ascii=False, indent=2)
+                + "\n"
+            )
+        else:
+            sys.stdout.write(format_watch_table(watches))
+        return 0
+
+    if args.command == "poll":
+        live = bool(args.live)
+        env = build_cron_env(strip_session_id=True)
+        provider = build_provider(args.provider, args.provider_config)
+        os.makedirs(os.path.dirname(os.path.abspath(args.lock_file)) or "/tmp", exist_ok=True)
+        with open(args.lock_file, "a+", encoding="utf-8") as lock_fp:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+                msg = f"[{now_str}] [ci_watch] skipped: another instance holds {args.lock_file}\n"
+                if args.as_json:
+                    sys.stdout.write(
+                        json.dumps({"ok": True, "skipped": True, "reason": "lock_held", "lock_file": args.lock_file})
+                        + "\n"
+                    )
+                else:
+                    sys.stdout.write(msg)
+                if live:
+                    write_log_if_needed(msg, args.log_file)
+                return 0
+
+            try:
+                summary = poll_watches(
+                    state_file=args.state_file,
+                    live=live,
+                    env=env,
+                    provider=provider,
+                )
+                log_text = format_poll_log(summary)
+                if args.as_json:
+                    sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+                else:
+                    sys.stdout.write(log_text)
+                if live:
+                    write_log_if_needed(log_text, args.log_file)
+                return 0
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

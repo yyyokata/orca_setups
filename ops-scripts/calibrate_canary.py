@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Zero-token canary health checker for gray-release model × effort routing.
+"""Zero-token canary health checker for gray-release model x effort routing.
 
-Inspects recent Magpie ``usage.jsonl`` records and emits alerts when a routing
-bucket crosses cache-hit or error-rate thresholds. Healthy runs stay silent
-(`STATUS=OK` + `NO_REPLY`) unless `--verbose` is passed; abnormal runs emit
-`STATUS=ALERT` with actionable details.
+Reads recent Magpie ``usage.jsonl`` records (including rotated gzip archives)
+and emits alerts when a routing bucket crosses cache-hit, error-rate or
+observation-window thresholds. Healthy runs stay silent (``STATUS=OK`` +
+``NO_REPLY``) unless ``--verbose`` is passed; abnormal runs emit
+``STATUS=ALERT`` with actionable details.
 
-All machine-specific paths and observation deadlines are configurable through
-CLI flags or environment variables.
+All machine-specific paths, bot names and observation deadlines are
+configurable through CLI flags or environment variables.
 
 Example:
   python3 calibrate_canary.py --hours 4 --obs-end "2026-12-29 22:00:00"
@@ -18,19 +19,23 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import json
 import os
 import re
 import statistics
 import subprocess
 import sys
+import time
 from collections import defaultdict
+from pathlib import Path
 
 DEFAULT_USAGE_PATH = "~/.config/magpie/usage.jsonl"
+DEFAULT_USAGE_ARCHIVE_DIR = ""
 DEFAULT_MAGPIE_CLI = "magpie"
 DEFAULT_ORCA_CLI = "orca"
-DEFAULT_BOTS = "planner,lead,coder,utility"
-TAG_RE = re.compile(r"\[tier:[^\]\s]+\|bucket:[^\]\s]+[^\]]*\]")
+DEFAULT_BOTS = "planner,lead,utility"
+TAG_RE = re.compile(r"\[tier:[^\]\s\"']+\|bucket:[^\]\s\"']+[^\]\"']*\]")
 
 
 def run_cmd(cmd, timeout=25):
@@ -81,6 +86,27 @@ def parse_obs_end(value):
         raise SystemExit(f"ERROR: invalid --obs-end value: {value!r} (expected YYYY-MM-DD[ HH:MM:SS])")
 
 
+def iter_usage_lines(usage_path: str, archive_dir: str = "", max_archive_days: int = 3):
+    """Yield lines from rotated ``usage-*.jsonl.gz`` archives plus live usage."""
+    cutoff = time.time() - max(0, max_archive_days) * 86400
+    if archive_dir:
+        archive_root = Path(os.path.expanduser(archive_dir))
+        if archive_root.is_dir():
+            for gz in sorted(archive_root.glob("usage-*.jsonl.gz")):
+                try:
+                    if gz.stat().st_mtime < cutoff:
+                        continue
+                    with gzip.open(gz, "rt", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            yield line
+                except Exception:  # noqa: BLE001 - skip unreadable rotated archives
+                    continue
+    if os.path.exists(usage_path):
+        with open(usage_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                yield line
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Check recent gray-release routing health from Magpie usage.jsonl; silent when healthy.",
@@ -88,12 +114,17 @@ def parse_args(argv=None):
     parser.add_argument("--hours", type=float, default=4.0, help="lookback window in hours (default: 4)")
     parser.add_argument("--usage-path", default=os.environ.get("MAGPIE_USAGE_PATH", DEFAULT_USAGE_PATH),
                         help=f"path to usage.jsonl (default: {DEFAULT_USAGE_PATH})")
+    parser.add_argument("--usage-archive-dir",
+                        default=os.environ.get("MAGPIE_USAGE_ARCHIVE_DIR", DEFAULT_USAGE_ARCHIVE_DIR),
+                        help="optional rotated usage-*.jsonl.gz directory (default: <usage-dir>/usage-archive)")
+    parser.add_argument("--archive-days", type=int, default=3,
+                        help="only scan rotated archives newer than this many days (default: 3)")
     parser.add_argument("--magpie-cli", default=os.environ.get("MAGPIE_CLI", DEFAULT_MAGPIE_CLI),
                         help="Magpie CLI executable (default: magpie)")
     parser.add_argument("--orca-cli", default=os.environ.get("ORCA_CLI_COMMAND", DEFAULT_ORCA_CLI),
                         help="Orca CLI executable (default: orca)")
     parser.add_argument("--bots", default=os.environ.get("REVIEW_BOTS", DEFAULT_BOTS),
-                        help="comma-separated bot names for routing-tag scans (default: planner,lead,coder,utility)")
+                        help="comma-separated bot names for routing-tag scans (default: planner,lead,utility)")
     parser.add_argument("--canary-log", default=os.environ.get("CANARY_LOG_PATH", ""),
                         help="optional JSONL file containing gray-release routing tags")
     parser.add_argument("--obs-end", default=os.environ.get("CANARY_OBS_END", ""),
@@ -107,7 +138,7 @@ def parse_args(argv=None):
     parser.add_argument("--min-calls-model", type=int, default=20,
                         help="minimum per-model/effort calls before error-rate alerting (default: 20)")
     parser.add_argument("--skip-orca", action="store_true",
-                        help="skip Orca CLI tag scans (useful for offline runs)")
+                        help="skip Orca CLI tag scans and Magpie CLI summaries (useful for offline runs)")
     parser.add_argument("--verbose", action="store_true",
                         help="print the full report even when status is OK")
     return parser.parse_args(argv)
@@ -116,6 +147,10 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     usage_path = os.path.expanduser(args.usage_path)
+    archive_dir = args.usage_archive_dir
+    if not archive_dir:
+        archive_dir = os.path.join(os.path.dirname(usage_path), "usage-archive")
+    archive_dir = os.path.expanduser(archive_dir)
     now = dt.datetime.now()
     cutoff = now - dt.timedelta(hours=args.hours)
     obs_end = parse_obs_end(args.obs_end)
@@ -125,36 +160,34 @@ def main(argv=None):
         "cost": 0.0, "ttft": [], "sessions": set(),
     })
 
-    if os.path.exists(usage_path):
-        with open(usage_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:  # noqa: BLE001 - skip corrupted log lines
-                    continue
-                t = parse_ts_naive(d.get("t") or "")
-                if not t or t < cutoff:
-                    continue
-                served = d.get("served") or d.get("model") or "unknown"
-                eff = d.get("effort") or d.get("asked_effort") or "none"
-                st = by_me[(served, eff)]
-                st["calls"] += 1
-                if d.get("status") and _int(d.get("status")) >= 400:
-                    st["err"] += 1
-                st["in"] += _int(d.get("in"))
-                st["cw"] += _int(d.get("cache_write"))
-                st["cr"] += _int(d.get("cache_read"))
-                st["out"] += _int(d.get("out"))
-                st["cost"] += _float(d.get("cost") or d.get("cost_usd") or d.get("usd"))
-                ttft = d.get("ttft_ms")
-                if ttft and _float(ttft) > 0:
-                    st["ttft"].append(_float(ttft))
-                sid = d.get("session") or d.get("native_session")
-                if sid:
-                    st["sessions"].add(sid)
+    for line in iter_usage_lines(usage_path, archive_dir, args.archive_days):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:  # noqa: BLE001 - skip corrupted log lines
+            continue
+        t = parse_ts_naive(d.get("t") or "")
+        if not t or t < cutoff:
+            continue
+        served = d.get("served") or d.get("model") or "unknown"
+        eff = d.get("effort") or d.get("asked_effort") or "none"
+        st = by_me[(served, eff)]
+        st["calls"] += 1
+        if d.get("status") and _int(d.get("status")) >= 400:
+            st["err"] += 1
+        st["in"] += _int(d.get("in"))
+        st["cw"] += _int(d.get("cache_write"))
+        st["cr"] += _int(d.get("cache_read"))
+        st["out"] += _int(d.get("out"))
+        st["cost"] += _float(d.get("cost") or d.get("cost_usd") or d.get("usd"))
+        ttft = d.get("ttft_ms")
+        if ttft and _float(ttft) > 0:
+            st["ttft"].append(_float(ttft))
+        sid = d.get("session") or d.get("native_session")
+        if sid:
+            st["sessions"].add(sid)
 
     alerts = []
     if obs_end and now >= obs_end:
@@ -195,7 +228,7 @@ def main(argv=None):
             with open(canary_log, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     for m in TAG_RE.findall(line):
-                        tags[f"canary:{m}"] += 1
+                        tags[f"patrol:{m}"] += 1
         _, magpie_window, _ = run_cmd([args.magpie_cli, "usage", "--last", f"{args.hours:g}h"], timeout=20)
         _, magpie_quotas, _ = run_cmd([args.magpie_cli, "quota"], timeout=20)
     else:
@@ -207,16 +240,17 @@ def main(argv=None):
         print("NO_REPLY")
         return 0
 
+    window_tag = f"{args.hours:g}H"
     print(f"STATUS={status}")
     print(
-        f"NOW={now.strftime('%Y-%m-%d %H:%M:%S')} WINDOW_{args.hours:g}H_CALLS={total_calls} "
+        f"NOW={now.strftime('%Y-%m-%d %H:%M:%S')} WINDOW_{window_tag}_CALLS={total_calls} "
         f"HIT={overall_hit:.2f}%"
     )
     if alerts:
         print("ALERTS:")
         for a in alerts:
             print(f"- {a}")
-    print("\nBY_MODEL_EFFORT:")
+    print(f"\nBY_MODEL_EFFORT_{window_tag}:")
     for (m, e), st in sorted(by_me.items(), key=lambda kv: -kv[1]["calls"]):
         tot = st["in"] + st["cw"] + st["cr"]
         hit = (st["cr"] / tot * 100) if tot else 0.0
@@ -232,7 +266,7 @@ def main(argv=None):
     else:
         print("- (none yet)")
     if not args.skip_orca:
-        print("\nMAGPIE_WINDOW:\n" + (magpie_window[:1200] if magpie_window else "(empty)"))
+        print(f"\nMAGPIE_{window_tag}:\n" + (magpie_window[:1200] if magpie_window else "(empty)"))
         print("\nMAGPIE_QUOTAS:\n" + (magpie_quotas[:800] if magpie_quotas else "(empty)"))
     return 0
 

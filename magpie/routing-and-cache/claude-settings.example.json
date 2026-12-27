@@ -2,28 +2,33 @@
   "modelPicker": {
     "options": [
       {
-        "description": "via local Magpie (provider A)",
-        "label": "Claude Sonnet 4.5 · Provider A",
-        "model": "provider-a/claude-sonnet-4-5"
+        "description": "Reasoning tier (direct-chat bots, planning, governance)",
+        "label": "Reasoning Model · shared pool",
+        "model": "provider-secondary/reasoning-model"
       },
       {
-        "description": "via local Magpie (provider B)",
-        "label": "Claude Opus 4.1 · Provider B",
-        "model": "provider-b/claude-opus-4-1"
+        "description": "Frontier tier (execution hub, strict review, adjudication; team-pool cap 4 + overflow)",
+        "label": "Frontier Model · auto overflow",
+        "model": "auto-model-a"
+      },
+      {
+        "description": "Fast tier (background execution workers, fact collection, coding)",
+        "label": "Fast Model · personal pool",
+        "model": "provider-primary/fast-model"
       }
     ]
   },
-  "model": "provider-a/claude-sonnet-4-5",
+  "model": "provider-secondary/reasoning-model",
   "env": {
-    "_comment": "Slot mapping template: replace provider-a/provider-b model IDs with models exposed by your own Magpie providers. ANTHROPIC_BASE_URL must point to your local Magpie gateway; 127.0.0.1:3425 is the default loopback endpoint.",
+    "_comment": "Slot mapping template: replace provider-primary/provider-secondary/auto-model-a and the generic tier names with routes exposed by your own Magpie gateway. Configure the auto-model-a group with routing=order, stays=auto, members=[provider-secondary/<frontier-model>, provider-primary/<frontier-model>] and caps={provider-secondary/<frontier-model>: 4} so the shared team pool overflows to the personal pool at the infrastructure layer. ANTHROPIC_BASE_URL must point to your local Magpie loopback endpoint; never commit real gateway hosts, account IDs or credentials. Direct-chat bots default to reasoning-model:high; background-execution workers default to fast-model:max and use strong models only for A3/A4 review and adjudication. Fix model/effort per session at dispatch.",
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
     "ANTHROPIC_AUTH_TOKEN": "YOUR_MAGPIE_TOKEN",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL": "provider-a/claude-sonnet-4-5:high[1m]",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "provider-b/claude-opus-4-1:xhigh[1m]",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "provider-a/claude-sonnet-4-5:max[1m]",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "provider-a/claude-haiku-4-5:max[1m]",
-    "ANTHROPIC_SMALL_FAST_MODEL": "provider-a/claude-haiku-4-5:max[1m]",
-    "CLAUDE_CODE_MODEL_CAPABILITIES": "provider-a/claude-sonnet-4-5=effort,xhigh_effort,max_effort;provider-b/claude-opus-4-1=effort,xhigh_effort,max_effort",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "provider-primary/fast-model:max[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "provider-secondary/reasoning-model:high[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "auto-model-a:high[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "provider-primary/fast-model:max[1m]",
+    "ANTHROPIC_SMALL_FAST_MODEL": "provider-primary/fast-model:max[1m]",
+    "CLAUDE_CODE_MODEL_CAPABILITIES": "provider-primary/fast-model=effort,max_effort;provider-secondary/reasoning-model=effort,high_effort,max_effort;auto-model-a=effort,high_effort,max_effort",
     "ENABLE_TOOL_SEARCH": "true",
     "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "230000",
