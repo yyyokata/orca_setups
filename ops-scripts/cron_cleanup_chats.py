@@ -1106,7 +1106,7 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                         reason_ids.setdefault(reason, []).append(cid_short)
             for reason, cnt in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0])):
                 ids_list = reason_ids.get(reason) or []
-                shown = ", ".join(ids_list[:8]) + (f", +{len(ids_list) - 8}" if len(ids_list) > 8 else "")
+                shown = ", ".join(ids_list)
                 id_note = f" (ids: {shown})" if shown else ""
                 parts.append(f"      REFUSED_SUMMARY: [x{cnt}] {reason}{id_note}")
         if verbose:

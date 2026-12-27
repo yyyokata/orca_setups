@@ -7,9 +7,9 @@
 1. **Ready 前冲突实检**：任何 MR 转 Ready 前必须实时校验 `checkNoConflict == true`。
 2. **终态禁轮询与无关既有单测崩溃处置**：原生 CI 或外部任务进入 `failed` / `cancelled` / `timeout` 终态，或 `checkNoConflict == false`，**严禁再建 `--once` 定时回读**；必须在「授权内立即续修 / 无 rebase 重放对齐（`git reset --hard` + `git cherry-pick`）」或「超界立刻回告上游」二选一退出，禁静默空转或退回 Planned。若确认失败源于**与本 MR 无关的仓内既有单测/CI 崩溃**，**本 MR 正常推进、不扩修范围、不因此阻塞评审**，并**单独开只读溯源任务**查清引入提交、作者/MR 与崩溃根因汇报 Owner 决定后续处置。
 3. **同态 3 次熔断**：即便仍处 `running`/排队态，同一提交连续 **3 次**回读无实质进展，强制停止续建定时器并升级上报。
-4. **CI 0-Token 观察器取代定时轮询**：授权推送后一律用 `~/.orca/bots/shared-rules/ci_watch.py add --repo <owner/repo> --mr <n> --sha <sha> --item <id> --bot <Lead|Planner>` 登记本地 0-Token 巡检（`crontab` 每 8 分钟静默查 `cli-tool ci-platform/bits`，排队/正常跑 **0 Token 不唤醒**，仅全绿无冲突/失败/冲突/假 running/超 5h 时一次性唤醒并摘除）；**严禁再为常规 CI 等待创建 30m `--once` Orca 定时轮询**。单点小提交若无 CI 仅回读 1 次状态简报。
+4. **CI 0-Token 观察器取代定时轮询**：授权推送后一律用 `~/.orca/bots/shared-rules/ci_watch.py add --repo <owner/repo> --mr <n> --sha <sha> --item <id> --bot <Lead|Planner>` 登记本地 0-Token 巡检（`crontab` 每 8 分钟静默查 `cli-tool ci-platform/pipeline`，排队/正常跑 **0 Token 不唤醒**，仅全绿无冲突/失败/冲突/假 running/超 5h 时一次性唤醒并摘除）；**严禁再为常规 CI 等待创建 30m `--once` Orca 定时轮询**。单点小提交若无 CI 仅回读 1 次状态简报。
 5. **跨 Bot 派单带 2～3h SLA 自检**：跨 Bot 派发项目/整改单同步挂 1 次 2～3h 超时自检（收到有效回执即取消）；Planner后台 `:55` 健康度巡检先跑 `detect_stalled_loops.py` 解锁内部假等待，与 `:00` 整点播报彻底解耦。
-6. **门禁脚本上线前干跑 & MR 双条件结案**：门禁/校验脚本上线前必做正反样例异常态干跑；Planner端到端跟踪的 MR Item 仅在关联 MR **已合入目标主干**（或 Owner 明确关闭/取消）且后续阶段已有独立活跃 Item 承接时方可标 `Done`。
+6. **门禁脚本上线前干跑、强模型过审 & MR 双条件结案**：凡涉及脚本/工具/同步代码改动（含 `Utility` 负责的 A0 巡检、监控、`ci_watch` 与脱敏同步脚本），一律按 `code-review-protocol.md` 走独立强模型 A3/A4 审阅（小修 L1 ≥1 席强模型，守护脚本/状态机/同步架构 L2 异构双强）+ 正反样例异常态干跑，清零 P0/P1 后方可挂入 `crontab` 或推送 `orca_setups`；Planner端到端跟踪的 MR Item 仅在关联 MR **已合入目标主干**（或 Owner 明确关闭/取消）且后续阶段已有独立活跃 Item 承接时方可标 `Done`。
 7. **严禁 LLM 当并发交警（消灭跨会话授位死锁）**：任何 Bot（含Planner与Lead）**严禁**在派单 Prompt 中要求多个独立子对话互相发邮件“错峰 / 授位 / 等释放回证”，也严禁靠 LLM 手动调 `acquire/release` 锁实现限流。团队池并发保护统一由基础设施层负责（如 Magpie 网关 `caps` 自动溢出，或基于 OS 真实存活进程数的无状态 A0 队列），绝不由 LLM 充当交通警察。
 8. **主线单一对口升级（Lead先问Planner，禁直弹 Owner 待决卡）**：凡由 `Planner` 派发的主线项目与 MR 专项，`Lead` 遇到任何范围疑问、目标分支不符、超界授权、线上画像缺口或阻塞，**一律先发 `question` 回问 `Planner`，严禁直接在 `Lead` 事项上切 `Needs you` 卡片打扰 Owner**；`Planner` 能在既有授权内核实解锁的当场解决，确需 Owner 拍板的由 `Planner` 补齐完整主线背景后统一向 Owner 提问。仅 Owner 本人直接发给 `Lead` 的独立小活，才允许 `Lead` 直接向 Owner 发起 `Needs you`。
 

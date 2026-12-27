@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -38,6 +39,10 @@ SOURCE_TAG = "cron-sync-setups"
 ALERT_SUBJECT_UNTRACKED = "orca_setups 发现未登记新文件/需手工核对变更"
 ALERT_SUBJECT_FAILURE = "orca_setups 自动同步失败已回滚"
 ALERT_SUBJECT_PUSH_MISMATCH = "orca_setups 自动同步推送校验失败"
+ALERT_SUBJECT_DRIFT_FAILURE = "orca_setups drift 检查异常"
+ALERT_SUBJECT_NOT_READY = "orca_setups 仓库未就绪跳过同步"
+FETCH_TIMEOUT = 30
+ALERT_DEDUPE_SECONDS = 24 * 3600
 PUSH_SUBJECT = "orca_setups 自动同步已推送"
 TEST_DIRS = (
     "claude-hooks/tests",
@@ -225,6 +230,60 @@ def _git_out(repo: Path, env: dict, git_args, timeout=120):
     if res.returncode != 0:
         return None
     return (res.stdout or "").strip()
+
+
+def _alert_state_path(profile: dict) -> Path:
+    raw = _sync_cfg(profile).get("alert_state_file")
+    if raw:
+        return Path(str(raw)).expanduser().resolve()
+    return (_orca_root(profile) / "state" / "cron-sync-setups-alert.json").resolve()
+
+
+def _load_alert_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_alert_state(path: Path, state: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"warning: cannot persist alert state {path}: {exc}")
+
+
+def _should_send_alert(path: Path, fingerprint: str, now_ts: float | None = None) -> bool:
+    now = time.time() if now_ts is None else now_ts
+    state = _load_alert_state(path)
+    last_ts = state.get("ts")
+    last_fp = state.get("fingerprint")
+    try:
+        last_ts = float(last_ts)
+    except (TypeError, ValueError):
+        last_ts = 0.0
+    if last_fp == fingerprint and 0 <= now - last_ts < ALERT_DEDUPE_SECONDS:
+        return False
+    return True
+
+
+def _mark_alert_sent(path: Path, fingerprint: str, now_ts: float | None = None) -> None:
+    now = time.time() if now_ts is None else now_ts
+    _save_alert_state(path, {"fingerprint": fingerprint, "ts": now})
+
+
+def fetch_origin_main(repo: Path, env: dict, timeout: int = FETCH_TIMEOUT) -> tuple[bool, str]:
+    if not repo.is_dir():
+        return False, f"repository directory not found: {repo}"
+    res = _git(repo, env, ["fetch", "origin", "main"], timeout=timeout)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        return False, f"git fetch origin main failed rc={res.returncode}: {detail[:500]}"
+    return True, "ok"
 
 
 def check_repo_ready(repo: Path, env: dict) -> tuple[bool, str]:
@@ -513,14 +572,64 @@ def main(argv=None) -> int:
         return 1
 
     try:
-        ready, reason = check_repo_ready(repo, env)
+        fetch_ok, fetch_reason = fetch_origin_main(repo, env)
+        if not fetch_ok:
+            ready, reason = False, fetch_reason
+        else:
+            ready, reason = check_repo_ready(repo, env)
         if not ready:
-            _log(f"safe skip: {reason}")
+            _log(f"ok=False reason=repo_not_ready detail={reason}")
+            fingerprint = f"repo_not_ready:{reason}"
+            if dry_run:
+                _log(
+                    f"[dry-run] would wake bot:{utility_bot} with repo-not-ready alert "
+                    f"({reason})"
+                )
+                return 0
+            state_path = _alert_state_path(profile)
+            if not _should_send_alert(state_path, fingerprint):
+                _log("repo-not-ready alert suppressed by 24h dedupe")
+                return 0
+            body = (
+                "orca_setups 自动同步已跳过：仓库未就绪，未执行任何同步或推送。\n"
+                f"repo: {repo}\n"
+                f"reason: {reason}\n"
+                "actions: 请检查分支（必须 main）、工作树是否干净、本地是否与 origin/main 分叉，或 git fetch 是否失败。\n"
+            )
+            ok, detail = send_handoff(
+                orca_bin,
+                utility_bot,
+                repo,
+                env,
+                ALERT_SUBJECT_NOT_READY,
+                body,
+            )
+            if ok:
+                _mark_alert_sent(state_path, fingerprint)
+                _log(f"repo-not-ready alert sent to bot:{utility_bot} ({reason})")
+            else:
+                _log(f"failed to send repo-not-ready alert: {detail}")
             return 0
 
         report, error = run_drift_check(repo, config_path, env)
         if report is None:
-            _log(f"drift check failed: {error}")
+            _log(f"ok=False reason=drift_check_failed detail={error}")
+            if not dry_run:
+                body = (
+                    "orca_setups --check-drift 非预期失败，未执行同步或推送。\n"
+                    f"repo: {repo}\n"
+                    f"error: {error}\n"
+                )
+                ok, detail = send_handoff(
+                    orca_bin,
+                    utility_bot,
+                    repo,
+                    env,
+                    ALERT_SUBJECT_DRIFT_FAILURE,
+                    body,
+                )
+                if not ok:
+                    _log(f"failed to send drift-failure alert: {detail}")
             return 1
 
         changed = report.get("changed") or {}

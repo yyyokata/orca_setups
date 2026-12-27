@@ -36,6 +36,7 @@ import argparse
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -171,6 +172,49 @@ def parse_iso_ts(value: Any) -> float | None:
 
 def parse_fields(text: str) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in FIELD_RE.finditer(text or "")}
+
+
+_SHARED_CI_WATCH_CACHE: dict[str, Any] = {}
+
+
+def _load_shared_ci_watch_module() -> Any:
+    cached = sys.modules.get("ci_watch")
+    if cached is not None and callable(getattr(cached, "parse_mergeability_blocking", None)):
+        return cached
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("ORCA_SHARED_RULES_CI_WATCH", ""),
+        os.path.join(here, "ci_watch.py"),
+        os.path.normpath(os.path.join(here, "..", "..", "shared-rules", "ci_watch.py")),
+        os.path.expanduser("~/.orca/bots/shared-rules/ci_watch.py"),
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        if path in _SHARED_CI_WATCH_CACHE:
+            return _SHARED_CI_WATCH_CACHE[path]
+        try:
+            spec = importlib.util.spec_from_file_location("_audit_shared_ci_watch", path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if callable(getattr(mod, "parse_mergeability_blocking", None)):
+                _SHARED_CI_WATCH_CACHE[path] = mod
+                return mod
+        except Exception:
+            continue
+    raise RuntimeError("shared CI mergeability parser unavailable")
+
+
+def _status_version_sig(status_data: dict[str, Any]) -> str:
+    if not isinstance(status_data, dict):
+        return ""
+    try:
+        analysis = _load_shared_ci_watch_module().analyze_status(status_data)
+        return str(analysis.get("fingerprint") or "").strip()
+    except Exception:
+        return ""
 
 
 def parse_log_entries(path: str) -> list[dict[str, Any]]:
@@ -374,6 +418,57 @@ def resolve_runtime(
             paths = [_expand(p) for p in _list(ov.get("paths")) if p]
         elif ov.get("path"):
             paths = [_expand(ov["path"])]
+        dep_paths: list[str] = []
+        if base["probe"] == "ci_watch":
+            pdir = _expand(
+                _str(ci_cfg.get("provider_plugins_dir"), os.path.join(orca_root, "local-providers"))
+            )
+            if os.path.isdir(pdir):
+                try:
+                    for fn in sorted(os.listdir(pdir)):
+                        if fn.startswith("ci_watch_") and fn.endswith(".py"):
+                            dep_paths.append(os.path.join(pdir, fn))
+                except OSError:
+                    pass
+            for p in _list(ci_cfg.get("watch_deps")):
+                if p:
+                    dep_paths.append(_expand(str(p)))
+        elif base["probe"] in ("patrol_health", "patrol_gate") and paths:
+            dep_dir = os.path.dirname(paths[0])
+            dep_names = (
+                ["patrol_common.py"]
+                if base["probe"] == "patrol_health"
+                else ["patrol_common.py", "trigger_stage2.py"]
+            )
+            for fn in dep_names:
+                dep_paths.append(os.path.join(dep_dir, fn))
+        elif base["probe"] == "daily_stage1":
+            dep_paths.append(
+                _expand(
+                    _str(
+                        stage1_cfg.get("collect_script"),
+                        os.path.join(utility_bot_dir, "scripts", "collect_daily_facts.py"),
+                    )
+                )
+            )
+        elif base["probe"] == "canary":
+            dep_paths.append(
+                _expand(
+                    _str(
+                        canary_cfg.get("calibrate_script"),
+                        os.path.join(utility_bot_dir, "scripts", "calibrate_canary.py"),
+                    )
+                )
+            )
+            stall_raw = _str(
+                canary_cfg.get("stall_script"),
+                _str(audit_cfg.get("stall_script"), ""),
+            )
+            if stall_raw:
+                dep_paths.append(_expand(stall_raw))
+        for dep in dep_paths:
+            if dep and os.path.isfile(dep) and dep not in paths:
+                paths.append(dep)
         name = _str(ov.get("name"), base["name"])
         if not ov.get("name") and ov.get("path") and base["probe"] == "patrol_gate":
             name = Path(paths[0]).stem
@@ -482,16 +577,15 @@ def resolve_runtime(
                 spec["archive_dir"] = stage1_archive
             specs.append(spec)
 
-    stage1_receipt_bots = [
-        str(x)
-        for x in (
-            _list(audit_cfg.get("stage1_receipt_bots"))
-            or _list(_dict(profile.get("collect")).get("bots"))
-            or list(bots_map.values())
-            or ["planner", "lead", "utility"]
-        )
-        if x
-    ]
+    stage1_target_roles = _list(stage1_cfg.get("target_roles"))
+    if stage1_target_roles:
+        stage1_receipt_bots = [
+            str(bots_map.get(str(role)) or role) for role in stage1_target_roles if str(role)
+        ]
+    else:
+        stage1_receipt_bots = [
+            str(bots_map.get(role) or role) for role in ("planner", "lead")
+        ]
     stage1_schedule = _dict(audit_cfg.get("stage1_schedule"))
     sync_script = os.path.join(sync_repo, "scripts", "sync-from-local.py") if sync_repo else ""
     sync_config = _str(sync_cfg.get("config"), "sync.config.local.json")
@@ -529,6 +623,16 @@ def resolve_runtime(
         "ci_watch_stale_hours": _parse_float(audit_cfg.get("ci_watch_stale_hours"), DEFAULT_CI_STALE_HOURS),
         "ci_watch_log_stale_minutes": _parse_float(
             audit_cfg.get("ci_watch_log_stale_minutes"), DEFAULT_CI_LOG_STALE_MINUTES
+        ),
+        "ci_watch_provider": _str(ci_cfg.get("default_provider"), "github"),
+        "ci_watch_provider_plugins_dir": _expand(
+            _str(ci_cfg.get("provider_plugins_dir"), os.path.join(orca_root, "local-providers"))
+        ),
+        "ci_watch_extra_env": {
+            str(k): str(v) for k, v in _dict(ci_cfg.get("extra_env")).items()
+        },
+        "ci_watch_removed_sample_limit": max(
+            0, _parse_int(audit_cfg.get("ci_watch_removed_sample_limit"), 3)
         ),
         "canary_windows": [int(x) for x in (_list(audit_cfg.get("canary_windows")) or DEFAULT_CANARY_WINDOWS)],
         "canary_grace_minutes": _parse_float(
@@ -594,6 +698,8 @@ def build_cron_env(runtime: dict[str, Any]) -> dict[str, str]:
         if d not in merged:
             merged.append(d)
     env["PATH"] = ":".join(merged)
+    for k, v in _dict(settings.get("ci_watch_extra_env")).items():
+        env.setdefault(str(k), str(v))
     env["ORCA_CLI_COMMAND"] = settings["orca_bin"]
     return env
 
@@ -1053,8 +1159,11 @@ def probe_cleanup(
     home_ids: set[str] = set()
     all_direct_item_ids: set[str] = set()
     residual_samples: list[dict[str, Any]] = []
+    refused_samples: list[dict[str, Any]] = []
+    protected_stale_count = 0
     total_open = 0
     total_open_items = 0
+    last_round_ts = float(last_round["ts"]) if last_round is not None else None
 
     for bot in settings["cleanup_bots"]:
         chats = bot_chats[bot]
@@ -1118,29 +1227,50 @@ def probe_cleanup(
             grp, _ = _periodic_group_key(title)
             is_run = bool(grp and grp.startswith("run:"))
             is_notify = _is_fast_notify_chat(title, settings)
-            stale = age_hours > idle_hours or ((is_run or is_notify) and cross_day)
+            is_sync_or_tmp = title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS)
+            is_fast_rule = (
+                cid in old_periodic
+                or cid in inactive_or_oneshot
+                or is_sync_or_tmp
+                or is_notify
+                or bot in internal_bots
+            )
+
+            # Check policy redlines / intentional keep rules first (never count as cleanup misses).
+            item_reason = _match_open_item_reason(bot, c, item_ctx, age_ms=age_ms, settings=settings)
+            is_owner = _is_owner_participated_chat(bot, c, person_ids, automation_ids, settings)
+            is_auto_target = cid in targeted_ids
+            is_latest_periodic = cid in active_latest_periodic
+            if item_reason or is_owner or is_auto_target or is_latest_periodic:
+                if age_hours > idle_hours or ((is_run or is_notify) and cross_day):
+                    protected_stale_count += 1
+                continue
+
+            if is_fast_rule:
+                stale = age_hours > idle_hours or ((is_run or is_notify) and cross_day)
+            else:
+                # General non-protected chat on owner bots follows the 24h idle rule.
+                if last_round_ts is not None:
+                    age_at_last_round_hours = (last_round_ts - int(raw_act) / 1000.0) / 3600.0
+                    stale = age_hours > 24.0 and age_at_last_round_hours > 24.0
+                else:
+                    stale = age_hours > max(24.0 + idle_hours, idle_hours)
             if not stale:
                 continue
-            reasons: list[str] = []
-            item_reason = _match_open_item_reason(bot, c, item_ctx, age_ms=age_ms, settings=settings)
-            if item_reason:
-                reasons.append(item_reason)
-            if _is_owner_participated_chat(bot, c, person_ids, automation_ids, settings):
-                reasons.append("owner_participated")
-            if cid in targeted_ids:
-                reasons.append("automation_target")
-            if cid in active_latest_periodic:
-                reasons.append("latest_periodic_run")
-            if cid in old_periodic:
-                reasons.append("old_periodic_run")
-            if cid in inactive_or_oneshot:
-                reasons.append("inactive_or_oneshot_run")
+
             if cid[:8] in refused_map:
-                reasons.append("orca_refused:" + refused_map[cid[:8]])
-            if not reasons and age_hours <= 24 and not is_run and not is_notify:
-                reasons.append("general_idle_under_24h_rule")
-            if not reasons:
-                reasons.append("no_known_protection")
+                refused_samples.append(
+                    {
+                        "type": "orca_refused",
+                        "bot": bot,
+                        "chat_id": cid,
+                        "idle_hours": round(age_hours, 2),
+                        "title": title[:160],
+                        "reason": refused_map[cid[:8]],
+                    }
+                )
+                continue
+
             residual_samples.append(
                 {
                     "type": "stale_residual",
@@ -1148,11 +1278,13 @@ def probe_cleanup(
                     "chat_id": cid,
                     "idle_hours": round(age_hours, 2),
                     "title": title[:160],
-                    "suspected_protection": ",".join(reasons),
+                    "suspected_protection": "no_known_protection",
                 }
             )
     residual_samples.sort(key=lambda s: -float(s.get("idle_hours") or 0))
+    refused_samples.sort(key=lambda s: -float(s.get("idle_hours") or 0))
     stale_count = len(residual_samples)
+    refused_stale_count = len(refused_samples)
 
     # Mis-kill check across recent rounds: closed records matching Home or open-item chats.
     miskill_samples: list[dict[str, Any]] = []
@@ -1210,7 +1342,10 @@ def probe_cleanup(
     else:
         status = "PASS"
 
-    metric = f"recall={recall_pct:.1f}% (closed={closed_total}, stale={stale_count}, mis_kill={len(miskill_samples)})"
+    metric = (
+        f"recall={recall_pct:.1f}% (closed={closed_total}, stale={stale_count}, "
+        f"refused={refused_stale_count}, protected={protected_stale_count}, mis_kill={len(miskill_samples)})"
+    )
     return _result(
         status=status,
         recall_pct=recall_pct,
@@ -1225,6 +1360,9 @@ def probe_cleanup(
         details={
             "closed": closed_total,
             "stale_residual": stale_count,
+            "refused_stale": refused_stale_count,
+            "protected": protected_stale_count,
+            "protected_stale": protected_stale_count,
             "mis_kill": len(miskill_samples),
             "total_open_chats": total_open,
             "total_open_items": total_open_items,
@@ -1234,6 +1372,165 @@ def probe_cleanup(
             "internal_bots": sorted(internal_bots),
         },
     )
+
+
+def _load_local_ci_watch_provider(settings: dict[str, Any]) -> tuple[Any | None, str]:
+    name = str(settings.get("ci_watch_provider") or "").strip().lower()
+    if not name or name in {"github", "cli"}:
+        return None, "non-local provider"
+    plugins_dir = str(settings.get("ci_watch_provider_plugins_dir") or "")
+    if not plugins_dir or not os.path.isdir(plugins_dir):
+        return None, "provider plugin directory unavailable"
+    try:
+        filenames = sorted(
+            fn for fn in os.listdir(plugins_dir)
+            if fn.startswith("ci_watch_") and fn.endswith(".py")
+        )
+    except OSError:
+        return None, "provider plugin directory unreadable"
+    for filename in filenames:
+        path = os.path.join(plugins_dir, filename)
+        try:
+            mod_name = f"_audit_ci_watch_plugin_{re.sub(r'[^A-Za-z0-9_]', '_', filename[:-3])}"
+            spec = importlib.util.spec_from_file_location(mod_name, path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception:  # noqa: BLE001
+            continue
+        providers = getattr(mod, "PROVIDERS", None)
+        if not isinstance(providers, dict):
+            continue
+        cls = providers.get(name)
+        if not callable(cls):
+            continue
+        try:
+            provider = cls({})
+        except TypeError:
+            try:
+                provider = cls()
+            except Exception:  # noqa: BLE001
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        if hasattr(provider, "fetch_status"):
+            return provider, ""
+    return None, f"provider '{name}' not found in local plugins"
+
+
+def _parse_recent_removed_watches(
+    recent_entries: list[dict[str, Any]],
+    state_data: dict[str, Any],
+    limit: int,
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for rec in _list(state_data.get("recent_removed")):
+        if not isinstance(rec, dict):
+            continue
+        key = str(rec.get("key") or "")
+        repo = str(rec.get("repo") or "")
+        mr = str(rec.get("mr") or "")
+        if not repo or not mr:
+            if "#" not in key:
+                continue
+            repo, mr = key.rsplit("#", 1)
+        records.append(
+            {
+                "key": key or f"{repo}#{mr}",
+                "repo": repo,
+                "mr": mr,
+                "event": str(rec.get("event") or ""),
+                "ts": str(rec.get("ts") or ""),
+                "sha": str(rec.get("sha") or "").strip().lower(),
+                "cause": str(rec.get("cause") or "").strip().lower(),
+                "run_sig": str(rec.get("run_sig") or "").strip(),
+                "extra_runs": str(rec.get("extra_runs") or "").strip(),
+            }
+        )
+    for entry in reversed(recent_entries):
+        for line in entry.get("lines") or []:
+            m = re.match(r"^\s*-\s+([^\s:]+#\d+):\s*(.*)$", line)
+            if not m:
+                continue
+            key, rest = m.group(1), m.group(2)
+            fields = parse_fields(rest)
+            if not _parse_bool(fields.get("remove")):
+                continue
+            repo, mr = key.rsplit("#", 1)
+            records.append(
+                {
+                    "key": key,
+                    "repo": repo,
+                    "mr": mr,
+                    "event": str(fields.get("event") or ""),
+                    "ts": entry.get("ts_str", ""),
+                    "sha": str(fields.get("sha") or "").strip().lower(),
+                    "cause": str(fields.get("cause") or "").strip().lower(),
+                    "run_sig": str(fields.get("run_sig") or "").strip(),
+                    "extra_runs": str(fields.get("extra_runs") or "").strip(),
+                }
+            )
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        sig = (rec["key"], rec["event"])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(rec)
+        if len(out) >= max(0, limit):
+            break
+    return out
+
+
+def _removed_mr_truth(data: dict[str, Any]) -> dict[str, Any]:
+    parser = _load_shared_ci_watch_module().parse_mergeability_blocking
+    raw_merge = data.get("mergeability")
+    if isinstance(raw_merge, dict) and raw_merge:
+        merge_truth = parser(raw_merge)
+    else:
+        gates = data.get("failed_gates") if isinstance(data.get("failed_gates"), list) else []
+        merge_failed = data.get("merge_failed_checks")
+        if not isinstance(merge_failed, list):
+            merge_failed = data.get("failed_checks") if isinstance(data.get("failed_checks"), list) else []
+        merge_input: dict[str, Any] = {
+            "failed_gates": gates,
+            "failed_checks": merge_failed,
+        }
+        if isinstance(data.get("blocking_ci_failed"), bool):
+            merge_input["blocking_ci_failed"] = data["blocking_ci_failed"]
+        if isinstance(data.get("merge_checks_pending"), bool):
+            merge_input["merge_checks_pending"] = data["merge_checks_pending"]
+        merge_truth = parser(merge_input)
+    blocking = bool(merge_truth.get("blocking_ci_failed"))
+    explicit_failed = bool(data.get("failed_required"))
+    running = False
+    for item in data.get("checks") if isinstance(data.get("checks"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        req = item.get("required")
+        if req is False:
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        conclusion = str(item.get("conclusion") or "").strip().lower()
+        if status in {"queued", "queuing", "in_progress", "pending", "running", "waiting", "created", "blocking", "requested"}:
+            running = True
+            continue
+        if req is True and conclusion != "warning":
+            if conclusion in {"failed", "failure", "cancelled", "canceled", "timed_out", "timeout", "action_required", "error", "startup_failure", "stale"}:
+                explicit_failed = True
+            elif conclusion and conclusion not in {"success", "succeeded", "passed", "neutral", "skipped"}:
+                explicit_failed = True
+    mr = data.get("merge_request") if isinstance(data.get("merge_request"), dict) else {}
+    return {
+        "blocking_failed": blocking or explicit_failed,
+        "explicit_failed": explicit_failed,
+        "conflict": data.get("conflict") is True,
+        "running": running,
+        "mr_status": str(mr.get("status") or "").strip().lower(),
+        "head_sha": str(mr.get("head_sha") or data.get("head_sha") or "").strip().lower(),
+    }
 
 
 def probe_ci_watch(
@@ -1250,10 +1547,13 @@ def probe_ci_watch(
     samples: list[dict[str, Any]] = []
 
     watches: dict[str, Any] = {}
+    state_data: dict[str, Any] = {}
     state_exists = bool(spec.get("state_file")) and os.path.isfile(spec["state_file"])
     if state_exists:
         try:
             data = json.loads(Path(spec["state_file"]).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                state_data = data
             if isinstance(data, dict) and isinstance(data.get("watches"), dict):
                 watches = data["watches"]
             else:
@@ -1366,10 +1666,127 @@ def probe_ci_watch(
         issue_codes.append("escape_automation")
         issues.append(f"{len(escape_automations)} enabled recurring CI polling automation(s) escaped")
 
+    removed_limit = max(0, _parse_int(settings.get("ci_watch_removed_sample_limit"), 3))
+    removed_candidates = _parse_recent_removed_watches(recent, state_data, removed_limit)
+    removed_sampled: list[dict[str, Any]] = []
+    removed_mismatches: list[dict[str, Any]] = []
+    removed_skipped: list[dict[str, Any]] = []
+    removed_skip_reason = ""
+    if removed_candidates:
+        provider, skip_reason = _load_local_ci_watch_provider(settings)
+        if provider is None:
+            removed_skip_reason = skip_reason
+            samples.append({"type": "removed_sample_skipped", "reason": skip_reason})
+        else:
+            started = time.monotonic()
+
+            def _skip_record(rec: dict[str, Any], reason: str, detail: str = "") -> None:
+                row = {
+                    "type": "removed_sample_skipped",
+                    "key": rec["key"],
+                    "event": rec["event"],
+                    "reason": reason,
+                    "skip_reason": reason,
+                }
+                if detail:
+                    row["detail"] = detail
+                removed_skipped.append(row)
+                samples.append(row)
+
+            for rec in removed_candidates:
+                if time.monotonic() - started > 60.0:
+                    removed_skip_reason = "sample_time_budget_exceeded"
+                    break
+                removed_sha = str(rec.get("sha") or "").strip().lower()
+                cause = str(rec.get("cause") or "").strip().lower()
+                run_sig = str(rec.get("run_sig") or "").strip()
+                if not removed_sha or not cause or not run_sig:
+                    _skip_record(rec, "skipped_unverifiable", "missing removal sha/cause/run_sig evidence")
+                    continue
+                if cause in {"extra_run", "required_check"}:
+                    _skip_record(rec, "skipped_non_mr_cause", f"cause={cause}")
+                    continue
+                if rec["event"] in {"ci_failed", "ci_passed_ready"} and cause != "mr_checks":
+                    _skip_record(rec, "skipped_non_mr_cause", f"cause={cause}")
+                    continue
+                if rec["event"] == "conflict_detected" and cause != "conflict":
+                    _skip_record(rec, "skipped_non_mr_cause", f"cause={cause}")
+                    continue
+                try:
+                    status_data = provider.fetch_status(
+                        rec["repo"], rec["mr"], env=env, cmd_runner=runner
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    samples.append(
+                        {
+                            "type": "removed_probe_error",
+                            "key": rec["key"],
+                            "event": rec["event"],
+                            "detail": str(exc)[:200],
+                        }
+                    )
+                    continue
+                if not isinstance(status_data, dict):
+                    _skip_record(rec, "skipped_unverifiable", "empty provider status")
+                    continue
+                truth = _removed_mr_truth(status_data)
+                current_status = str(truth.get("mr_status") or "").strip().lower()
+                current_sha = str(truth.get("head_sha") or "").strip().lower()
+                if current_status and current_status != "open":
+                    _skip_record(
+                        rec, "skipped_lifecycle_changed", f"current mr_status={current_status}"
+                    )
+                    continue
+                if not current_sha:
+                    _skip_record(rec, "skipped_unverifiable", "missing current head_sha")
+                    continue
+                if not (
+                    removed_sha.startswith(current_sha) or current_sha.startswith(removed_sha)
+                ):
+                    _skip_record(rec, "skipped_lifecycle_changed", "head_sha changed")
+                    continue
+                current_sig = _status_version_sig(status_data)
+                if not current_sig:
+                    _skip_record(rec, "skipped_unverifiable", "missing current version fingerprint")
+                    continue
+                if current_sig != run_sig:
+                    _skip_record(
+                        rec, "skipped_lifecycle_changed", "same-sha version fingerprint changed"
+                    )
+                    continue
+                sampled_row = {
+                    "key": rec["key"],
+                    "event": rec["event"],
+                    "removed_ts": rec.get("ts", ""),
+                    "removed_sha": removed_sha,
+                    "cause": cause,
+                    "run_sig": run_sig,
+                    **truth,
+                }
+                removed_sampled.append(sampled_row)
+                mismatch_type = ""
+                if rec["event"] == "ci_failed" and not truth["blocking_failed"]:
+                    mismatch_type = "removed_false_failure"
+                elif rec["event"] == "ci_passed_ready" and (
+                    truth["blocking_failed"] or truth["conflict"] or truth["running"]
+                ):
+                    mismatch_type = "removed_false_ready"
+                elif rec["event"] == "conflict_detected" and not truth["conflict"]:
+                    mismatch_type = "removed_false_conflict"
+                if mismatch_type:
+                    item = {"type": mismatch_type, **sampled_row}
+                    removed_mismatches.append(item)
+                    samples.append(item)
+    if removed_mismatches:
+        issue_codes.append("removed_mr_mismatch")
+        issues.append(
+            f"{len(removed_mismatches)} recently removed MR(s) disagree with current mergeability/check truth"
+        )
+
     total_watches = len(watches)
     escape_count = len(escape_automations)
-    misses = len(stale_watches) + escape_count
-    denom = total_watches + escape_count
+    misses = len(stale_watches) + escape_count + len(removed_mismatches)
+    denom = total_watches + escape_count + len(removed_sampled)
     if misses == 0:
         recall_pct = 100.0
     else:
@@ -1383,7 +1800,8 @@ def probe_ci_watch(
         status = "PASS"
     metric = (
         f"watches={total_watches}, stale={len(stale_watches)}, "
-        f"log_errors={errors_total}, escape_automations={escape_count}"
+        f"log_errors={errors_total}, escape_automations={escape_count}, "
+        f"removed_sampled={len(removed_sampled)}, removed_mismatch={len(removed_mismatches)}"
     )
     return _result(
         status=status,
@@ -1402,6 +1820,12 @@ def probe_ci_watch(
             "log_errors": errors_total,
             "escape_automations": escape_count,
             "recent_polls": len(recent),
+            "removed_candidates": len(removed_candidates),
+            "removed_sampled": len(removed_sampled),
+            "removed_mismatches": len(removed_mismatches),
+            "removed_skipped": len(removed_skipped),
+            "removed_skip_reasons": sorted({str(r.get("reason") or "") for r in removed_skipped if r.get("reason")}),
+            "removed_skip_reason": removed_skip_reason,
         },
     )
 
@@ -1597,19 +2021,34 @@ def probe_canary(
 
     stall_script = settings.get("canary_stall_script") or ""
     stalled_live: int | None = None
-    if stall_script and os.path.isfile(stall_script):
-        rc, out, err = runner([sys.executable or "python3", stall_script], timeout=60, env=env)
-        if rc != 0 or not out.strip():
-            samples.append({"type": "live_stalled_probe_error", "detail": (err or out).strip()[:200]})
+    live_probe_errors: list[str] = []
+    if stall_script:
+        if not os.path.isfile(stall_script):
+            detail = f"stall detector missing: {stall_script}"
+            live_probe_errors.append(detail)
+            samples.append({"type": "live_stalled_probe_error", "detail": detail[:200]})
         else:
             try:
-                payload = json.loads(out)
-                if isinstance(payload, dict) and payload.get("ok") is True:
-                    stalled_live = len(_list(payload.get("findings")))
-                else:
-                    samples.append({"type": "live_stalled_probe_error", "detail": "stall detector returned ok!=true"})
+                rc, out, err = runner([sys.executable or "python3", stall_script], timeout=60, env=env)
             except Exception as exc:  # noqa: BLE001
-                samples.append({"type": "live_stalled_probe_error", "detail": f"invalid JSON: {exc}"})
+                rc, out, err = -1, "", str(exc)
+            if rc != 0 or not out.strip():
+                detail = (err or out).strip()[:200] or f"rc={rc}"
+                live_probe_errors.append(f"stall detector failed: {detail}")
+                samples.append({"type": "live_stalled_probe_error", "detail": detail})
+            else:
+                try:
+                    payload = json.loads(out)
+                    if isinstance(payload, dict) and payload.get("ok") is True:
+                        stalled_live = len(_list(payload.get("findings")))
+                    else:
+                        detail = "stall detector returned ok!=true"
+                        live_probe_errors.append(detail)
+                        samples.append({"type": "live_stalled_probe_error", "detail": detail})
+                except Exception as exc:  # noqa: BLE001
+                    detail = f"invalid JSON: {exc}"
+                    live_probe_errors.append(f"stall detector invalid JSON: {exc}")
+                    samples.append({"type": "live_stalled_probe_error", "detail": detail})
     if stalled_live is not None and stalled_live > 0:
         if not last or latest_stalled == 0 or not latest_stalled_alert:
             item = {
@@ -1626,14 +2065,19 @@ def probe_canary(
     spend_probe_error = ""
     if magpie_cli:
         window_hours = settings["canary_window_hours"]
-        rc, out, err = runner([magpie_cli, "usage", "--last", f"{window_hours:g}h"], timeout=30, env=env)
+        try:
+            rc, out, err = runner([magpie_cli, "usage", "--last", f"{window_hours:g}h"], timeout=30, env=env)
+        except Exception as exc:  # noqa: BLE001
+            rc, out, err = -1, "", str(exc)
         if rc != 0 or not out.strip():
             spend_probe_error = (err or out).strip()[:200] or f"rc={rc}"
+            live_probe_errors.append(f"usage command failed: {spend_probe_error}")
             samples.append({"type": "spend_probe_error", "detail": spend_probe_error})
         else:
             spend_live = _parse_magpie_account_usd(out, settings["canary_primary_pool_match"])
             if spend_live is None:
                 spend_probe_error = "primary account spend not found in usage output"
+                live_probe_errors.append(f"usage parse failed: {spend_probe_error}")
                 samples.append({"type": "spend_probe_error", "detail": spend_probe_error})
     if spend_live is not None and spend_live > float(settings["canary_max_usd"]):
         reported = latest_triggers > 0 and latest_alert_sent
@@ -1651,13 +2095,18 @@ def probe_canary(
     if anomalies:
         issue_codes.append("unreported_anomaly")
         issues.append(f"{len(anomalies)} live anomaly(ies) not reported by latest canary run")
+    if live_probe_errors:
+        issue_codes.append("live_probe_failed")
+        issues.append(f"live canary probe failed: {'; '.join(live_probe_errors[:3])}")
 
     covered = sched["covered"]
     if sched["expected"] == 0 and sched["fresh"] and log_entries:
         covered = 1
     missed_slots = len(sched["missed"]) + (1 if log_entries and not sched["fresh"] else 0)
     miss_count = missed_slots + len(anomalies) + (1 if log_entries and not latest_ok else 0)
-    if covered + miss_count == 0:
+    if live_probe_errors:
+        recall_pct = None
+    elif covered + miss_count == 0:
         recall_pct = 100.0 if log_entries else 0.0
     else:
         recall_pct = round(100.0 * covered / (covered + miss_count), 1)
@@ -1693,6 +2142,7 @@ def probe_canary(
             "live_stalled": stalled_live,
             "latest_log_ts": last["ts_str"] if last else None,
             "consecutive_errors": consecutive_errors,
+            "live_probe_errors": live_probe_errors,
         },
     )
 
@@ -2043,6 +2493,11 @@ def _latest_expected_date(now_ts: float, hour: int, minute: int, grace_minutes: 
     return candidate.strftime("%Y-%m-%d")
 
 
+def _expected_slot_ts(expected_date: str, hour: int, minute: int) -> float:
+    year, month, day = (int(part) for part in expected_date.split("-"))
+    return dt.datetime(year, month, day, hour, minute, tzinfo=CST).timestamp()
+
+
 def probe_daily_stage1(
     runtime: dict[str, Any],
     spec: dict[str, Any],
@@ -2063,10 +2518,12 @@ def probe_daily_stage1(
         except OSError:
             facts_dates = []
     latest_date = max(facts_dates) if facts_dates else None
+    sched_hour = settings["stage1_schedule_hour"]
+    sched_minute = settings["stage1_schedule_minute"]
     expected_date = _latest_expected_date(
         now_ts,
-        settings["stage1_schedule_hour"],
-        settings["stage1_schedule_minute"],
+        sched_hour,
+        sched_minute,
         settings["stage1_grace_minutes"],
     )
     facts_fresh = bool(latest_date and latest_date >= expected_date)
@@ -2084,6 +2541,48 @@ def probe_daily_stage1(
     log_entries = [
         e for e in parse_log_entries(spec.get("log_file", "")) if "cron_daily_stage1" in e["head"]
     ]
+    script_mtimes: list[float] = []
+    for p in spec.get("paths") or []:
+        if p and os.path.isfile(p):
+            try:
+                script_mtimes.append(os.path.getmtime(p))
+            except OSError:
+                pass
+    script_cutover_ts = min(script_mtimes) if script_mtimes else None
+    expected_slot_ts = _expected_slot_ts(expected_date, sched_hour, sched_minute)
+    awaiting_first_run = (
+        not log_entries
+        and script_cutover_ts is not None
+        and script_cutover_ts > expected_slot_ts
+    )
+
+    if awaiting_first_run:
+        metric = (
+            f"facts={latest_date or 'none'} fresh={'yes' if facts_fresh else 'no'}, "
+            f"awaiting first scheduled run (installed after {expected_date} {sched_hour:02d}:{sched_minute:02d})"
+        )
+        return _result(
+            status="pending",
+            recall_pct=100.0,
+            miss_count=0,
+            samples=[],
+            effectiveness_metric=metric,
+            run_ok_rate=1.0,
+            issue_codes=[],
+            issues=[],
+            live_runs_new=0,
+            last_log_ts=None,
+            details={
+                "latest_facts_date": latest_date,
+                "expected_date": expected_date,
+                "receipt_bots": receipt_bots,
+                "present_receipts": present_receipts,
+                "missing_receipts": missing_receipts,
+                "collect_failures": 0,
+                "log_entries": 0,
+                "awaiting_first_run": True,
+            },
+        )
     recent = [e for e in log_entries if e["ts"] >= now_ts - 2 * 86400] or log_entries[-5:]
     failure_entries: list[dict[str, Any]] = []
     ok_count = 0
@@ -2240,6 +2739,8 @@ def probe_sync_setups(
             samples.append({"type": "drift_probe_error", "detail": probe_error})
     else:
         samples.append({"type": "drift_probe_skipped", "detail": "sync repo/script not configured"})
+        issue_codes.append("config_missing")
+        issues.append("sync drift check config missing (sync repo or sync script not configured/found)")
 
     if probe_error:
         issue_codes.append("probe_error")
@@ -2266,6 +2767,9 @@ def probe_sync_setups(
     elif probe_error:
         recall_pct = 0.0
         miss_count = 1
+    elif not repo or not sync_script or not os.path.isfile(sync_script):
+        recall_pct = None
+        miss_count = len(failure_entries) + 1
     else:
         recall_pct = 100.0
         miss_count = len(failure_entries)
@@ -2647,6 +3151,8 @@ def run_audit(
         if state_changed:
             save_state_atomic(settings["state_file"], state)
         write_log_if_needed(report["log_text"], settings["log_file"])
+    if alert_error:
+        report["ok"] = False
     return report
 
 
@@ -3139,7 +3645,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps(printable, ensure_ascii=False, indent=2) + "\n")
     else:
         sys.stdout.write(format_log_entry(report, verbose=args.verbose))
-    return 0
+    return 0 if report.get("ok", True) else 1
 
 
 if __name__ == "__main__":

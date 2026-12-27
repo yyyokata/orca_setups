@@ -126,9 +126,9 @@ class TestCleanupClassification(unittest.TestCase):
 
     def test_periodic_run_and_broadcast_grouping_keeps_latest_only(self):
         chats = [
-            {"id": "r15", "title": "成本盯防 [tier:T0|m:dpsk-max] run 15", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 1 * HOUR_MS},
-            {"id": "r13", "title": "成本盯防 [tier:T0|m:dpsk-max] run 13", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 3 * HOUR_MS},
-            {"id": "r12", "title": "成本盯防 [tier:T0|m:dpsk-low] run 12", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 4 * HOUR_MS},
+            {"id": "r15", "title": "成本盯防 [tier:T0|m:fast-max] run 15", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 1 * HOUR_MS},
+            {"id": "r13", "title": "成本盯防 [tier:T0|m:fast-max] run 13", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 3 * HOUR_MS},
+            {"id": "r12", "title": "成本盯防 [tier:T0|m:fast-low] run 12", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 4 * HOUR_MS},
             {"id": "b10", "title": "10:00 全队事务播报", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 1 * HOUR_MS},
             {"id": "b09", "title": "09:00 全队事务播报", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 2 * HOUR_MS},
             {"id": "b08", "title": "08:00 全队事务播报", "home": False, "self": False, "closed": False, "lastActivityAt": NOW_MS - 3 * HOUR_MS},

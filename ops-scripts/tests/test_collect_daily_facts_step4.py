@@ -38,11 +38,11 @@ class DailyFactsStep4Tests(unittest.TestCase):
 
     def test_primary_reference_equivalence_classes(self):
         for value, expected in [
-            ("Item #162 and MR !13974", "Item #162"),
+            ("Item #162 and MR !10042", "Item #162"),
             ("item 162", "Item #162"),
             ("#162", "Item #162"),
-            ("MR !13974", "MR !13974"),
-            ("https://host/project/merge_requests/13974", "MR !13974"),
+            ("MR !10042", "MR !10042"),
+            ("https://host/project/merge_requests/10042", "MR !10042"),
             ("daily chat", None),
             ("src/item162.py", None),
         ]:
@@ -53,14 +53,14 @@ class DailyFactsStep4Tests(unittest.TestCase):
         path = self.transcript(
             "first",
             "<system-reminder>MEMORY Item #666</system-reminder>\n"
-            "──── From: ORCA ──── Subject: MR !13974 fix\nbody Item 162",
+            "──── From: ORCA ──── Subject: MR !10042 fix\nbody Item 162",
         )
         _, body, _ = facts.first_session_context(path)
-        self.assertEqual(facts.primary_work_ref(body), "MR !13974")
+        self.assertEqual(facts.primary_work_ref(body), "MR !10042")
         path = self.transcript(
             "worker",
             "You are working inside Orca, a multi-agent IDE.\n"
-            "=== TASK ===\nItem 162: do work and compare MR !13974",
+            "=== TASK ===\nItem 162: do work and compare MR !10042",
         )
         _, body, _ = facts.first_session_context(path)
         self.assertEqual(facts.primary_work_ref(body), "Item #162")
@@ -87,8 +87,8 @@ class DailyFactsStep4Tests(unittest.TestCase):
         )
 
     def test_attribution_no_double_count_unallocated_reconciles(self):
-        self.transcript("a", "MR !13974 other reference", title="Item 162 Step 4")
-        self.transcript("b", "MR !13974 and Item #162")
+        self.transcript("a", "MR !10042 other reference", title="Item 162 Step 4")
+        self.transcript("b", "MR !10042 and Item #162")
         self.transcript("c", "daily chat")
         self.transcript("d", "no number", title="Single topic")
         self.transcript("e", "no number", title="Home")
@@ -119,7 +119,7 @@ class DailyFactsStep4Tests(unittest.TestCase):
         self.assertEqual(sum(r["calls"] for r in result["rows"]), 6)
         self.assertEqual(next(r for r in result["rows"] if r["key"] == "Item #162")["status"], "Active")
         self.assertEqual(next(r for r in result["rows"] if r["key"] == "Item #10")["status"], "Done")
-        self.assertEqual(contexts["b"]["key"], "MR !13974")
+        self.assertEqual(contexts["b"]["key"], "MR !10042")
         rendered = "\n".join(facts.render_item_mr_costs(result))
         self.assertIn("### 3.3", rendered)
         self.assertIn("$6.0000", rendered)

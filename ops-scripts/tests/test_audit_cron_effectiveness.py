@@ -175,7 +175,7 @@ class CleanupProbeTests(unittest.TestCase):
                     "home": False,
                     "self": False,
                     "closed": False,
-                    "lastActivityAt": now_ms - 10 * 3600 * 1000,
+                    "lastActivityAt": now_ms - 30 * 3600 * 1000,
                 },
                 {
                     "id": "ffffffff-1111-2222-3333-444444444444",
@@ -241,12 +241,166 @@ class CleanupProbeTests(unittest.TestCase):
         by_id = {s["chat_id"]: s for s in stale_samples}
         self.assertIn("eeeeeeee-1111-2222-3333-444444444444", by_id)
         self.assertAlmostEqual(
-            by_id["eeeeeeee-1111-2222-3333-444444444444"]["idle_hours"], 10.0, places=1
+            by_id["eeeeeeee-1111-2222-3333-444444444444"]["idle_hours"], 30.0, places=1
         )
         self.assertIn("suspected_protection", by_id["eeeeeeee-1111-2222-3333-444444444444"])
         self.assertNotIn("cccccccc-1111-2222-3333-444444444444", by_id)
         self.assertNotIn("ffffffff-1111-2222-3333-444444444444", by_id)
         self.assertIn("stale_residual", res["issue_codes"])
+
+    def test_cleanup_excludes_protected_under24h_and_orca_refused(self):
+        log_file = self._write_log(
+            [
+                "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=3",
+                "- Utility: open=5 protected=3 kept=1 close_candidates=1 closed=1 refused=0",
+                "  CLOSE [rule3_idle_over_24h] aaaaaaaa (30.0h) Old closed chat",
+                "- Lead: open=2 protected=1 kept=0 close_candidates=1 closed=0 refused=1",
+                "  CLOSE [rule2_bot_internal_collab_15m] rrrrrrrr (40.0h) Planner: unanswered handoff",
+                "      REFUSED_SUMMARY: [x1] It has running workers, unread mail or an unanswered request. (ids: rrrrrrrr)",
+            ]
+        )
+        runtime, spec = make_cleanup_runtime(self.tmp, log_file, ["Utility", "Lead"])
+        now_ms = int(NOW_TS * 1000)
+        chats = {
+            "Utility": [
+                {
+                    "id": "11111111-1111-2222-3333-444444444444",
+                    "title": "好奇问一下这个工具能接入吗？",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 30 * 3600 * 1000,
+                },
+                {
+                    "id": "22222222-1111-2222-3333-444444444444",
+                    "title": "General owner bot topic under 24h",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 18 * 3600 * 1000,
+                },
+                {
+                    "id": "33333333-1111-2222-3333-444444444444",
+                    "title": "Daily recurring review run 3",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 14 * 3600 * 1000,
+                },
+                {
+                    "id": "55555555-1111-2222-3333-444444444444",
+                    "title": "Daily recurring review run 1",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 50 * 3600 * 1000,
+                },
+                {
+                    "id": "66666666-1111-2222-3333-444444444444",
+                    "title": "One-off audit run 1",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 40 * 3600 * 1000,
+                },
+                {
+                    "id": "77777777-1111-2222-3333-444444444444",
+                    "title": "Home",
+                    "home": True,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 100 * 3600 * 1000,
+                },
+            ],
+            "Lead": [
+                {
+                    "id": "rrrrrrrr-1111-2222-3333-444444444444",
+                    "title": "Planner: unanswered handoff",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 40 * 3600 * 1000,
+                },
+                {
+                    "id": "44444444-1111-2222-3333-444444444444",
+                    "title": "MR13974 review work",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 10 * 3600 * 1000,
+                },
+                {
+                    "id": "88888888-1111-2222-3333-444444444444",
+                    "title": "Open item #153 old direct chat",
+                    "home": False,
+                    "self": False,
+                    "closed": False,
+                    "lastActivityAt": now_ms - 50 * 3600 * 1000,
+                },
+            ],
+        }
+        items = {
+            "Utility": [],
+            "Lead": [
+                {
+                    "number": 153,
+                    "title": "Fix MR !13974",
+                    "status": "in_progress",
+                    "chat": {
+                        "id": "88888888-1111-2222-3333-444444444444",
+                        "kind": "subchat",
+                        "title": "Open item #153 old direct chat",
+                    },
+                    "links": [],
+                }
+            ],
+        }
+
+        def runner(cmd, timeout=60, env=None):
+            if cmd[1:3] == ["worktree", "ps"]:
+                return ok_json({"worktrees": []})
+            if cmd[1:3] == ["automations", "list"]:
+                return ok_json(
+                    {
+                        "automations": [
+                            {
+                                "id": "auto-1",
+                                "name": "Daily recurring review",
+                                "enabled": True,
+                                "schedule": "30 23 * * *",
+                            }
+                        ]
+                    }
+                )
+            if cmd[1:3] == ["bot", "chats"]:
+                bot = cmd[cmd.index("--bot") + 1]
+                return ok_json({"bot": bot, "chats": chats[bot]})
+            if cmd[1:4] == ["bot", "item", "list"]:
+                bot = cmd[cmd.index("--bot") + 1]
+                return ok_json({"items": items[bot]})
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        res = audit.probe_cleanup(
+            runtime, spec, runtime["settings"], NOW_TS, NOW_TS - 3600, runner, {}
+        )
+        self.assertEqual(res["status"], "WARN")
+        self.assertAlmostEqual(res["recall_pct"], 33.3, places=1)
+        self.assertEqual(res["miss_count"], 2)
+        self.assertEqual(res["details"]["stale_residual"], 2)
+        self.assertEqual(res["details"]["refused_stale"], 1)
+        self.assertEqual(res["details"]["protected_stale"], 3)
+        stale_ids = {
+            s.get("chat_id")
+            for s in res["samples"]
+            if s.get("type") == "stale_residual"
+        }
+        self.assertEqual(
+            stale_ids,
+            {
+                "55555555-1111-2222-3333-444444444444",
+                "66666666-1111-2222-3333-444444444444",
+            },
+        )
 
     def test_cleanup_zero_closed_zero_stale_is_100pct(self):
         log_file = self._write_log(
@@ -762,6 +916,563 @@ class AlertAndDryRunTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "cli-state.json")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "cli-effectiveness.log")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "cli-lock")))
+
+
+class DailyStage1ProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = self.td.name
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _make_stage1_runtime(self, script_mtime: float, log_exists: bool = False):
+        archive_dir = os.path.join(self.tmp, "archive")
+        os.makedirs(archive_dir, exist_ok=True)
+        script_path = os.path.join(self.tmp, "cron_daily_stage1.py")
+        Path(script_path).write_text("# stage1\n", encoding="utf-8")
+        os.utime(script_path, (script_mtime, script_mtime))
+        log_path = os.path.join(archive_dir, "cron-stage1.log")
+        if log_exists:
+            Path(log_path).write_text(
+                "[2026-12-27 23:20:10] [cron_daily_stage1] mode=live ok=True date=2026-12-27 collect=ok sendCount=2\n",
+                encoding="utf-8",
+            )
+        profile = {
+            "home": self.tmp,
+            "orca_root": os.path.join(self.tmp, ".orca"),
+            "utility_bot_dir": os.path.join(self.tmp, "bot-4"),
+            "bots": {"planner": "Planner", "lead": "Lead", "utility": "Utility"},
+            "stage1": {
+                "log_file": log_path,
+                "archive_dir": archive_dir,
+                "target_roles": ["planner", "lead"],
+            },
+            "collect": {
+                "bots": ["Planner", "Lead", "Utility"],
+            },
+            "effectiveness_audit": {
+                "state_file": os.path.join(self.tmp, "state.json"),
+                "log_file": os.path.join(self.tmp, "effectiveness.log"),
+                "lock_file": os.path.join(self.tmp, "lock"),
+                "archive_dir": archive_dir,
+                "scripts": {
+                    "cron_daily_stage1": {"path": script_path, "log_file": log_path}
+                },
+            },
+        }
+        runtime = audit.resolve_runtime(profile, None)
+        spec = next(s for s in runtime["scripts"] if s["probe"] == "daily_stage1")
+        return runtime, spec, archive_dir
+
+    def test_stage1_receipt_bots_follow_target_roles_and_pre_cutover_passes(self):
+        # Installed on 2026-12-27 11:20 (after 2026-12-26 23:20 slot); audited at 2026-12-27 14:00
+        installed_ts = dt.datetime(2026, 12, 27, 11, 20, 0, tzinfo=CST).timestamp()
+        runtime, spec, archive_dir = self._make_stage1_runtime(installed_ts, log_exists=False)
+        self.assertEqual(runtime["settings"]["stage1_receipt_bots"], ["Planner", "Lead"])
+        Path(os.path.join(archive_dir, "daily-facts-2026-12-26.md")).write_text("facts\n", encoding="utf-8")
+
+        res = audit.probe_daily_stage1(
+            runtime, spec, runtime["settings"], NOW_TS, NOW_TS - 3600, lambda *a, **kw: (0, "", ""), {}
+        )
+        self.assertEqual(res["status"], "pending")
+        self.assertEqual(res["recall_pct"], 100.0)
+        self.assertEqual(res["miss_count"], 0)
+        self.assertEqual(res["live_runs_new"], 0)
+        self.assertTrue(res["details"]["awaiting_first_run"])
+
+    def test_stage1_warns_after_first_scheduled_slot_if_log_or_receipt_missing(self):
+        # Installed on 2026-12-27 11:20; audited after 2026-12-27 23:55 (past 23:20 + 30m grace)
+        installed_ts = dt.datetime(2026, 12, 27, 11, 20, 0, tzinfo=CST).timestamp()
+        after_slot_ts = dt.datetime(2026, 12, 27, 23, 55, 0, tzinfo=CST).timestamp()
+        runtime, spec, archive_dir = self._make_stage1_runtime(installed_ts, log_exists=False)
+        Path(os.path.join(archive_dir, "daily-facts-2026-12-26.md")).write_text("facts\n", encoding="utf-8")
+
+        res = audit.probe_daily_stage1(
+            runtime, spec, runtime["settings"], after_slot_ts, after_slot_ts - 3600, lambda *a, **kw: (0, "", ""), {}
+        )
+        self.assertEqual(res["status"], "WARN")
+        self.assertIn("log_missing", res["issue_codes"])
+        self.assertIn("missing_receipt", res["issue_codes"])
+        self.assertEqual(res["details"]["missing_receipts"], ["Planner", "Lead"])
+
+    def test_stage1_passes_with_two_target_role_receipts_only(self):
+        installed_ts = dt.datetime(2026, 12, 27, 11, 20, 0, tzinfo=CST).timestamp()
+        after_slot_ts = dt.datetime(2026, 12, 27, 23, 55, 0, tzinfo=CST).timestamp()
+        runtime, spec, archive_dir = self._make_stage1_runtime(installed_ts, log_exists=True)
+        Path(os.path.join(archive_dir, "daily-facts-2026-12-27.md")).write_text("facts\n", encoding="utf-8")
+        Path(os.path.join(archive_dir, "stage1-reply-2026-12-27-Planner.md")).write_text("p\n", encoding="utf-8")
+        Path(os.path.join(archive_dir, "stage1-reply-2026-12-27-Lead.md")).write_text("l\n", encoding="utf-8")
+
+        res = audit.probe_daily_stage1(
+            runtime, spec, runtime["settings"], after_slot_ts, after_slot_ts - 3600, lambda *a, **kw: (0, "", ""), {}
+        )
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["recall_pct"], 100.0)
+        self.assertEqual(res["miss_count"], 0)
+        self.assertEqual(res["live_runs_new"], 1)
+
+
+class AuditHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = self.td.name
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _sync_spec(self):
+        log_path = os.path.join(self.tmp, "cron-sync.log")
+        Path(log_path).write_text(
+            "[2026-12-27 13:00:00] [cron_sync_setups] mode=live ok=True reason=clean\n",
+            encoding="utf-8",
+        )
+        return {
+            "name": "cron_sync_setups",
+            "probe": "sync_setups",
+            "kind": "daily",
+            "paths": [],
+            "log_file": log_path,
+            "state_file": "",
+            "policy": {},
+            "schedule": None,
+        }
+
+    def test_canary_live_probe_failures_degrade_and_recall_none(self):
+        runtime = make_min_runtime(self.tmp)
+        log_path = os.path.join(self.tmp, "cron-canary.log")
+        Path(log_path).write_text(
+            "[2026-12-27 10:00:10] [cron_canary_gate] mode=live ok=True stalled=0 "
+            "stalled_alert_sent=False triggers=0 canary_alert_sent=False spend=$0.20\n",
+            encoding="utf-8",
+        )
+        stall = os.path.join(self.tmp, "detect_stalled_loops.py")
+        Path(stall).write_text("print('{}')\n", encoding="utf-8")
+        settings = dict(runtime["settings"])
+        settings.update(
+            {
+                "canary_stall_script": stall,
+                "canary_magpie": "magpie-cli",
+                "canary_primary_pool_match": "primary",
+            }
+        )
+        spec = {
+            "name": "cron_canary_gate",
+            "probe": "canary",
+            "kind": "hourly",
+            "paths": [],
+            "log_file": log_path,
+            "state_file": "",
+            "policy": {},
+            "schedule": None,
+        }
+
+        def stall_ok(cmd, timeout=60, env=None):
+            return 0, json.dumps({"ok": True, "findings": []}), ""
+
+        def magpie_ok(cmd, timeout=60, env=None):
+            return 0, "accounts\nprimary $0.10\nmodels\nprimary/m $0.02\n", ""
+
+        def mixed(stall_resp, magpie_resp, stall_raises=False):
+            def runner(cmd, timeout=60, env=None):
+                if "magpie-cli" in cmd:
+                    return magpie_resp
+                if stall_raises:
+                    raise TimeoutError("stall timeout")
+                return stall_resp
+
+            return runner
+
+        clean = audit.probe_canary(
+            runtime, spec, settings, NOW_TS, NOW_TS - 3600, mixed(stall_ok(None), magpie_ok(None)), {}
+        )
+        self.assertEqual(clean["status"], "PASS")
+        self.assertEqual(clean["recall_pct"], 100.0)
+
+        cases = [
+            ("stall_rc", mixed((-1, "", "timeout(60s)"), magpie_ok(None))),
+            ("stall_bad_json", mixed((0, "not json", ""), magpie_ok(None))),
+            ("stall_ok_false", mixed((0, json.dumps({"ok": False}), ""), magpie_ok(None))),
+            ("stall_timeout_exc", mixed(None, magpie_ok(None), stall_raises=True)),
+            ("magpie_rc", mixed(stall_ok(None), (1, "", "usage failed"))),
+            ("magpie_unparseable", mixed(stall_ok(None), (0, "garbage output", ""))),
+        ]
+        for label, runner in cases:
+            with self.subTest(label=label):
+                res = audit.probe_canary(
+                    runtime, spec, settings, NOW_TS, NOW_TS - 3600, runner, {}
+                )
+                self.assertIn(res["status"], ("WARN", "FAIL"), label)
+                self.assertIn("live_probe_failed", res["issue_codes"], label)
+                self.assertIsNone(res["recall_pct"], label)
+
+    def test_sync_missing_config_warns_not_pass_and_env_deps_in_watch_files(self):
+        runtime = make_min_runtime(self.tmp)
+        settings = dict(runtime["settings"])
+        settings.update({"sync_repo": "", "sync_config": "", "sync_script": ""})
+        res = audit.probe_sync_setups(
+            runtime, self._sync_spec(), settings, NOW_TS, NOW_TS - 3600, lambda *a, **kw: (0, "", ""), {}
+        )
+        self.assertEqual(res["status"], "WARN")
+        self.assertIn("config_missing", res["issue_codes"])
+        self.assertIsNone(res["recall_pct"])
+
+        orca = os.path.join(self.tmp, ".orca")
+        util = os.path.join(self.tmp, "bot-4")
+        planner = os.path.join(self.tmp, "bot")
+        shared = os.path.join(orca, "bots", "shared-rules")
+        plugins = os.path.join(orca, "local-providers")
+        for d in (os.path.join(util, "scripts"), os.path.join(planner, "patrol", "scripts"), shared, plugins):
+            os.makedirs(d, exist_ok=True)
+        files = [
+            os.path.join(shared, "ci_watch.py"),
+            os.path.join(plugins, "ci_watch_local.py"),
+            os.path.join(planner, "patrol", "scripts", "cron_health_patrol.py"),
+            os.path.join(planner, "patrol", "scripts", "patrol_common.py"),
+            os.path.join(util, "scripts", "cron_daily_stage1.py"),
+            os.path.join(util, "scripts", "collect_daily_facts.py"),
+        ]
+        for f in files:
+            Path(f).write_text("# dep\n", encoding="utf-8")
+        profile = {
+            "home": self.tmp,
+            "orca_root": orca,
+            "utility_bot_dir": util,
+            "planner_bot_dir": planner,
+            "bots": {"planner": "Planner", "lead": "Lead", "utility": "Utility"},
+            "stage1": {
+                "target_roles": ["planner", "lead"],
+                "bot_dirs": [["Planner", planner], ["Lead", os.path.join(self.tmp, "bot-3")]],
+            },
+            "ci_watch": {"provider_plugins_dir": plugins},
+            "effectiveness_audit": {
+                "shared_rules_dir": shared,
+                "state_file": os.path.join(self.tmp, "s.json"),
+            },
+        }
+        rt = audit.resolve_runtime(profile, None)
+        by_probe = {s["probe"]: s for s in rt["scripts"]}
+        self.assertIn(os.path.join(plugins, "ci_watch_local.py"), by_probe["ci_watch"]["paths"])
+        self.assertIn(
+            os.path.join(planner, "patrol", "scripts", "patrol_common.py"),
+            by_probe["patrol_health"]["paths"],
+        )
+        self.assertIn(
+            os.path.join(util, "scripts", "collect_daily_facts.py"),
+            by_probe["daily_stage1"]["paths"],
+        )
+        self.assertEqual(rt["settings"]["stage1_receipt_bots"], ["Planner", "Lead"])
+
+    def test_alert_error_sets_ok_false_and_main_returns_nonzero(self):
+        runtime = make_min_runtime(self.tmp)
+
+        def warn_probe(runtime_, spec, settings_, now_ts, since_ts, runner, env):
+            return audit._result(
+                status="WARN",
+                recall_pct=50.0,
+                miss_count=1,
+                samples=[],
+                effectiveness_metric="recall=50%",
+                run_ok_rate=1.0,
+                issue_codes=["stale_residual"],
+                issues=["stale"],
+            )
+
+        def failing_runner(cmd, timeout=60, env=None):
+            return 1, "", "send boom"
+
+        with mock.patch.dict(audit.PROBES, {"fake": warn_probe}):
+            report = audit.run_audit(
+                runtime, live=True, now_ts=NOW_TS, cmd_runner=failing_runner
+            )
+            self.assertIn("send boom", report["alert_error"])
+            self.assertFalse(report["ok"])
+
+            buf = io.StringIO()
+            with mock.patch.object(audit, "load_profile", return_value={}), mock.patch.object(
+                audit, "resolve_runtime", return_value=runtime
+            ), mock.patch.object(
+                audit, "send_handoff", return_value=(False, "send boom")
+            ), contextlib.redirect_stdout(buf):
+                rc = audit.main(["--live", "--json"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertIn("send boom", payload["alert_error"])
+
+    def _ci_watch_fixture(self, provider_name="localci", limit=10):
+        state_path = os.path.join(self.tmp, "ci-watch.json")
+        log_path = os.path.join(self.tmp, "ci-watch.log")
+        Path(state_path).write_text(
+            json.dumps(
+                {
+                    "watches": {
+                        "acme/app#1": {
+                            "last_status_summary": "ready",
+                            "last_polled_at": "2026-12-27T13:50:00+08:00",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        CW = audit._load_shared_ci_watch_module()
+
+        def status(
+            *,
+            sha: str,
+            mr_status: str = "open",
+            conflict: bool = False,
+            mergeability: dict | None = None,
+            checks: list[dict] | None = None,
+        ) -> dict:
+            return {
+                "mergeability": mergeability if mergeability is not None else {
+                    "failed_gates": [], "failed_checks": []
+                },
+                "merge_request": {"status": mr_status, "head_sha": sha},
+                "conflict": conflict,
+                "checks": checks or [],
+            }
+
+        def check_row(cid: str, row_status: str, conclusion: str, updated_at: str) -> dict:
+            return {
+                "id": cid,
+                "name": "Unit Tests",
+                "status": row_status,
+                "conclusion": conclusion,
+                "required": True,
+                "updated_at": updated_at,
+            }
+
+        current_statuses = {
+            "13984": status(
+                sha="aaaa1111",
+                checks=[{
+                    "name": "LineChecker",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "required": True,
+                }],
+            ),
+            "13985": status(
+                sha="bbbb2222",
+                mergeability={
+                    "failed_gates": [
+                        {"name": "checkAutomaticCheckPassed", "reason": "checks_failed"}
+                    ],
+                    "failed_checks": [],
+                },
+            ),
+            "13986": status(sha="cccc3333"),
+            "13990": status(sha="9999aaaa"),
+            "13991": status(sha="1111aaaa", mr_status="merged"),
+            "13992": status(
+                sha="2222bbbb",
+                checks=[check_row("run-new", "in_progress", "", "2026-12-27T13:30:00Z")],
+            ),
+        }
+        log_statuses = {
+            "13984": current_statuses["13984"],
+            "13985": current_statuses["13985"],
+            "13986": current_statuses["13986"],
+            "13988": status(
+                sha="dddd4444",
+                mergeability={
+                    "failed_gates": [
+                        {"name": "checkAutomaticCheckPassed", "reason": "checks_failed"}
+                    ],
+                    "failed_checks": [],
+                },
+            ),
+            "13989": status(
+                sha="eeee5555",
+                mergeability={
+                    "failed_gates": [
+                        {"name": "checkAutomaticCheckPassed", "reason": "checks_failed"}
+                    ],
+                    "failed_checks": [],
+                },
+            ),
+            "13990": status(sha="ffff6666"),
+            "13991": current_statuses["13991"],
+            "13992": status(
+                sha="2222bbbb",
+                checks=[check_row("run-old", "completed", "succeeded", "2026-12-27T13:00:00Z")],
+            ),
+        }
+        log_sigs = {
+            mr: str(CW.analyze_status(st).get("fingerprint") or "")
+            for mr, st in log_statuses.items()
+        }
+        self._ci_watch_removed_statuses = current_statuses
+        self._ci_watch_removed_log_sigs = log_sigs
+
+        def poll_row(
+            mr: str,
+            event: str,
+            *,
+            sha: str = "",
+            cause: str = "",
+            run_sig: str = "",
+        ) -> dict:
+            return {
+                "key": f"acme/app#{mr}",
+                "event": event,
+                "summary": event,
+                "remove": True,
+                "woke_bot": False,
+                "would_wake": True,
+                "sha": sha,
+                "cause": cause,
+                "run_sig": run_sig,
+                "extra_runs": "",
+                "error": None,
+            }
+
+        poll_results = [
+            poll_row("13984", "ci_failed", sha="aaaa1111", cause="mr_checks", run_sig=log_sigs["13984"]),
+            poll_row("13985", "ci_passed_ready", sha="bbbb2222", cause="mr_checks", run_sig=log_sigs["13985"]),
+            poll_row("13986", "conflict_detected", sha="cccc3333", cause="conflict", run_sig=log_sigs["13986"]),
+            poll_row("13987", "ci_failed"),
+            poll_row("13988", "ci_failed", sha="dddd4444", cause="extra_run", run_sig=log_sigs["13988"]),
+            poll_row("13989", "ci_failed", sha="eeee5555", cause="required_check", run_sig=log_sigs["13989"]),
+            poll_row("13990", "ci_failed", sha="ffff6666", cause="mr_checks", run_sig=log_sigs["13990"]),
+            poll_row("13991", "ci_passed_ready", sha="1111aaaa", cause="mr_checks", run_sig=log_sigs["13991"]),
+            poll_row("13992", "ci_failed", sha="2222bbbb", cause="mr_checks", run_sig=log_sigs["13992"]),
+        ]
+        Path(log_path).write_text(
+            CW.format_poll_log(
+                {
+                    "timestamp": "2026-12-27 13:50:00",
+                    "mode": "live",
+                    "checked": len(poll_results),
+                    "woke": 0,
+                    "would_wake": 0,
+                    "removed": len(poll_results),
+                    "errors": 0,
+                    "results": poll_results,
+                }
+            ),
+            encoding="utf-8",
+        )
+        runtime = make_min_runtime(self.tmp)
+        settings = dict(runtime["settings"])
+        settings.update(
+            {
+                "ci_watch_provider": provider_name,
+                "ci_watch_provider_plugins_dir": os.path.join(self.tmp, "no-plugins"),
+                "ci_watch_removed_sample_limit": limit,
+                "ci_watch_log_stale_minutes": 30.0,
+            }
+        )
+        spec = {
+            "name": "ci_watch",
+            "probe": "ci_watch",
+            "kind": "hourly",
+            "paths": [],
+            "log_file": log_path,
+            "state_file": state_path,
+            "policy": {},
+            "schedule": None,
+        }
+        return runtime, spec, settings
+
+    def test_ci_watch_removed_sampling_flags_false_failure_ready_conflict(self):
+        runtime, spec, settings = self._ci_watch_fixture()
+        fetched: list[str] = []
+
+        current_statuses = self._ci_watch_removed_statuses
+
+        class FakeProvider:
+            def fetch_status(self, repo, mr, *, env, cmd_runner):
+                fetched.append(mr)
+                return current_statuses[mr]
+
+        def runner(cmd, timeout=60, env=None):
+            return ok_json({"automations": []})
+
+        with mock.patch.object(
+            audit, "_load_local_ci_watch_provider", return_value=(FakeProvider(), "")
+        ):
+            res = audit.probe_ci_watch(
+                runtime, spec, settings, NOW_TS, NOW_TS - 3600, runner, {}
+            )
+        self.assertEqual(res["details"]["removed_sampled"], 3)
+        self.assertEqual(res["details"]["removed_mismatches"], 3)
+        self.assertEqual(res["details"]["removed_skipped"], 6)
+        self.assertEqual(
+            res["details"]["removed_skip_reasons"],
+            ["skipped_lifecycle_changed", "skipped_non_mr_cause", "skipped_unverifiable"],
+        )
+        self.assertIn("removed_mr_mismatch", res["issue_codes"])
+        sample_types = {s.get("type") for s in res["samples"]}
+        self.assertIn("removed_false_failure", sample_types)
+        self.assertIn("removed_false_ready", sample_types)
+        self.assertIn("removed_false_conflict", sample_types)
+        skip_reasons = {
+            s.get("skip_reason")
+            for s in res["samples"]
+            if s.get("type") == "removed_sample_skipped"
+        }
+        self.assertEqual(
+            skip_reasons,
+            {"skipped_lifecycle_changed", "skipped_non_mr_cause", "skipped_unverifiable"},
+        )
+        self.assertEqual(fetched, ["13984", "13985", "13986", "13990", "13991", "13992"])
+        for mr in ("13984", "13985", "13986"):
+            self.assertEqual(
+                audit._status_version_sig(self._ci_watch_removed_statuses[mr]),
+                self._ci_watch_removed_log_sigs[mr],
+            )
+        for mr in ("13984", "13985", "13986", "13988", "13989", "13990", "13991", "13992"):
+            self.assertRegex(self._ci_watch_removed_log_sigs[mr], r"^[0-9a-f]{24}$")
+        self.assertNotEqual(
+            audit._status_version_sig(self._ci_watch_removed_statuses["13992"]),
+            self._ci_watch_removed_log_sigs["13992"],
+        )
+
+    def test_ci_watch_removed_sampling_graceful_without_recent_removals_or_local_provider(self):
+        runtime, spec, settings = self._ci_watch_fixture(provider_name="github")
+        log_path = spec["log_file"]
+        Path(log_path).write_text(
+            "[2026-12-27 13:50:00] [ci_watch] mode=live ok=True watches=1 errors=0\n",
+            encoding="utf-8",
+        )
+        called = []
+
+        class FakeProvider:
+            def fetch_status(self, *a, **kw):
+                called.append(True)
+                return {}
+
+        with mock.patch.object(
+            audit, "_load_local_ci_watch_provider", return_value=(FakeProvider(), "")
+        ):
+            clean = audit.probe_ci_watch(
+                runtime, spec, settings, NOW_TS, NOW_TS - 3600, lambda *a, **kw: ok_json({"automations": []}), {}
+            )
+        self.assertEqual(called, [])
+        self.assertEqual(clean["status"], "PASS")
+
+        Path(log_path).write_text(
+            "\n".join(
+                [
+                    "[2026-12-27 13:50:00] [ci_watch] mode=live ok=True watches=1 errors=0",
+                    "- acme/app#13984: remove=true event=ci_failed",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        non_local = audit.probe_ci_watch(
+            runtime, spec, settings, NOW_TS, NOW_TS - 3600, lambda *a, **kw: ok_json({"automations": []}), {}
+        )
+        self.assertEqual(called, [])
+        self.assertEqual(non_local["details"]["removed_sampled"], 0)
+        self.assertTrue(non_local["details"]["removed_skip_reason"])
+        self.assertNotIn("removed_mr_mismatch", non_local["issue_codes"])
+        self.assertEqual(non_local["status"], "PASS")
 
 
 if __name__ == "__main__":

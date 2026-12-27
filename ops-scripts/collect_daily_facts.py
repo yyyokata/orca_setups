@@ -33,6 +33,9 @@ def _load_local_profile():
 _PROFILE = _load_local_profile()
 _CFG = _PROFILE.get("collect") if isinstance(_PROFILE.get("collect"), dict) else {}
 _BOTS_MAP = _PROFILE.get("bots") if isinstance(_PROFILE.get("bots"), dict) else {}
+_MODEL_ALIASES = _CFG.get("model_family_aliases") if isinstance(_CFG.get("model_family_aliases"), dict) else {}
+MODEL_FAMILY_GEMINI = str(_MODEL_ALIASES.get("gemini") or "gemini")
+MODEL_FAMILY_DEEPSEEK = str(_MODEL_ALIASES.get("deepseek") or "deepseek")
 HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
 ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca"))
 MAGPIE = str(_CFG.get("magpie") or os.environ.get("MAGPIE_CLI", "magpie"))
@@ -161,10 +164,10 @@ def _fmt_tok(n):
 
 def _model_family(served):
     s = (served or "").lower()
-    if "deepseek" in s or "dpsk" in s:
-        return "dpsk"
-    if "gemini" in s or "neon" in s:
-        return "neon"
+    if "deepseek" in s or MODEL_FAMILY_DEEPSEEK.lower() in s:
+        return MODEL_FAMILY_DEEPSEEK
+    if "gemini" in s or MODEL_FAMILY_GEMINI.lower() in s:
+        return MODEL_FAMILY_GEMINI
     if "gpt" in s:
         return "gpt"
     if "claude" in s:
@@ -767,7 +770,7 @@ def parse_usage(date_str, compact_ts_map=None):
         "drop_cause_model_tokens": Counter(),
     }
 
-    # Family-level cache rebuild / cr_drop decomposition (covers gpt via cache_write AND neon/dpsk via uncached in)
+    # Family-level cache rebuild / cr_drop decomposition (covers gpt via cache_write AND other families via uncached in)
     def _new_fam_bucket():
         return {
             "turn1": 0, "append": 0, "rebuild": 0,
@@ -779,8 +782,8 @@ def parse_usage(date_str, compact_ts_map=None):
 
     fam_split = {
         "gpt": _new_fam_bucket(),
-        "neon": _new_fam_bucket(),
-        "dpsk": _new_fam_bucket(),
+        MODEL_FAMILY_GEMINI: _new_fam_bucket(),
+        MODEL_FAMILY_DEEPSEEK: _new_fam_bucket(),
     }
 
     for sid, evs in sess_events.items():
@@ -823,7 +826,7 @@ def parse_usage(date_str, compact_ts_map=None):
                 cw_split["append"] += cw
 
             # 2) Unified per-family uncached prompt split:
-            #    gpt/claude bill cache creation in `cache_write`; neon/dpsk bill uncached prompt in `in`.
+            #    gpt/claude bill cache creation in `cache_write`; other families bill uncached prompt in `in`.
             if fam in fam_split:
                 fb = fam_split[fam]
                 uncached = cw if cw > 0 else vin
@@ -2018,9 +2021,9 @@ def main():
     if omitted_calls > 0:
         lines.append(f"- 其余零星调用（`<5 calls` 且 `<$0.50`）：{omitted_calls} calls，估算 `${omitted_usd:.2f}`")
 
-    # Compact effort comparison callout for gpt / neon / dpsk
+    # Compact effort comparison callout for gpt / configured model family aliases
     comp_parts = []
-    for fam_tag in ("gpt", "neon", "dpsk"):
+    for fam_tag in ("gpt", MODEL_FAMILY_GEMINI, MODEL_FAMILY_DEEPSEEK):
         f_rows = [r for r in effort_summary_rows if r[0] == fam_tag]
         if f_rows:
             segs = [
@@ -2139,9 +2142,9 @@ def main():
             f"- Orca `other chats (48h)` 动态块当日注入 {len(oc)} 次（单次 P50={oc[len(oc)//2]:,} B / ~{int(oc[len(oc)//2]/3.2):,} tok）"
         )
 
-    # 6.5 Three-way cache_write + unified gpt & neon mid-session rebuild / drop decomposition
+    # 6.5 Three-way cache_write + unified gpt & configured family mid-session rebuild / drop decomposition
     cw_tot = (cw_split.get("turn1", 0) + cw_split.get("append", 0) + cw_split.get("rebuild", 0)) if cw_split else 0
-    lines.extend(["", "### 6.5 当日缓存重建与骤降拆解（`gpt` `cache_write` + `neon` 未命中 `in` 同步统计）"])
+    lines.extend(["", f"### 6.5 当日缓存重建与骤降拆解（`gpt` `cache_write` + `{MODEL_FAMILY_GEMINI}` 未命中 `in` 同步统计）"])
     if cw_tot > 0:
         t1, ap, rb = cw_split["turn1"], cw_split["append"], cw_split["rebuild"]
         top_rb_mod = ", ".join(
@@ -2178,19 +2181,19 @@ def main():
     else:
         lines.append("- 当日无显式 `cache_write` 记录")
 
-    # Unified gpt vs neon (and dpsk) mid-session rebuild / cr_drop table
+    # Unified gpt vs configured family aliases mid-session rebuild / cr_drop table
     fam_split = cw_split.get("fam_split") or {}
     lines.extend([
         "",
-        "- **`gpt` vs `neon`（及 `dpsk`）中途缓存重建/骤降对照**（`gpt` 计 `cache_write`，`neon`/`dpsk` 因 `cache_write=0` 计未命中 `in ≥15k`）：",
+        f"- **`gpt` vs `{MODEL_FAMILY_GEMINI}`（及 `{MODEL_FAMILY_DEEPSEEK}`）中途缓存重建/骤降对照**（`gpt` 计 `cache_write`，`{MODEL_FAMILY_GEMINI}`/`{MODEL_FAMILY_DEEPSEEK}` 因 `cache_write=0` 计未命中 `in ≥15k`）：",
         "| 模型族 | 计费口径 | Turn-1 冷启 | 中途重建 `≥15k` | 缓存骤降 `cr_drop` | `TTL_EXPIRED` | `COMPACT_REBUILD` | `PREFIX_MUTATED` | 单轮巨型新增 | 单次最大重建 |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    for fam_key, metric_lbl in (("gpt", "`cache_write`"), ("neon", "uncached `in`"), ("dpsk", "uncached `in`")):
+    for fam_key, metric_lbl in (("gpt", "`cache_write`"), (MODEL_FAMILY_GEMINI, "uncached `in`"), (MODEL_FAMILY_DEEPSEEK, "uncached `in`")):
         fb = fam_split.get(fam_key)
         if not fb:
             continue
-        if fam_key == "dpsk" and fb["rebuild_cnt"] == 0 and fb["turn1"] == 0:
+        if fam_key == MODEL_FAMILY_DEEPSEEK and fb["rebuild_cnt"] == 0 and fb["turn1"] == 0:
             continue
         f_dc = fb["drop_causes"]
         f_mx = f"{fb['max_rebuild'][0]:,} ({fb['max_rebuild'][2]}s)" if fb["max_rebuild"][0] else "0"

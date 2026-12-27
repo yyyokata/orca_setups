@@ -111,6 +111,7 @@ PROVIDER_PLUGINS_DIR = os.environ.get("ORCA_CI_WATCH_PROVIDERS_DIR") or str(
     _CFG.get("provider_plugins_dir") or os.path.expanduser("~/.orca/local-providers")
 )
 EXTRA_ENV = _CFG.get("extra_env") if isinstance(_CFG.get("extra_env"), dict) else {}
+WAKE_NOTICE_FIRST_LINE = "单向 0-Token 通知，无有效发件邮箱，请勿回复 `ci-watcher`。"
 
 DEFAULT_MAX_WAIT_HOURS = 5.0
 DEFAULT_STALE_MINUTES = 45.0
@@ -403,6 +404,24 @@ def mutate_state(
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
+def _probe_state_keys(prefix: str | None = None) -> tuple[str, str]:
+    pref = str(prefix or PROBE_STATE_PREFIX)
+    return f"last_{pref}_check_at", f"last_{pref}_summary"
+
+
+def _normalize_str_list(values: Any) -> list[str]:
+    if not values:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    out: list[str] = []
+    for value in values:
+        text = str(value or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
 def add_watch(
     state_file: str,
     *,
@@ -413,6 +432,9 @@ def add_watch(
     bot: str,
     max_wait_hours: float = DEFAULT_MAX_WAIT_HOURS,
     stale_minutes: float = DEFAULT_STALE_MINUTES,
+    extra_runs: list[str] | None = None,
+    require_checks: list[str] | None = None,
+    chat: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     norm_repo = normalize_repo(repo)
@@ -425,9 +447,13 @@ def add_watch(
         raise ValueError("--max-wait-hours must be > 0")
     if stale_minutes <= 0:
         raise ValueError("--stale-minutes must be > 0")
+    norm_extra_runs = _normalize_str_list(extra_runs)
+    norm_require_checks = _normalize_str_list(require_checks)
+    norm_chat = str(chat).strip() if chat is not None and str(chat).strip() else None
 
     now_iso = format_iso(now or utc_now())
     key = watch_key(norm_repo, norm_mr)
+    probe_key_at, probe_key_summary = _probe_state_keys()
 
     def _apply(state: dict[str, Any]) -> dict[str, Any]:
         prev = state["watches"].get(key)
@@ -441,6 +467,10 @@ def add_watch(
             "bot": norm_bot,
             "max_wait_hours": float(max_wait_hours),
             "stale_minutes": float(stale_minutes),
+            "extra_runs": norm_extra_runs,
+            "extra_run_pipelines": {},
+            "require_checks": norm_require_checks,
+            "chat": norm_chat,
             "created_at": now_iso,
             "last_change_at": now_iso,
             "last_polled_at": None,
@@ -451,8 +481,8 @@ def add_watch(
             "last_error": None,
             "last_probe_check_at": None,
             "last_probe_summary": None,
-            "last_bits_check_at": None,
-            "last_bits_summary": None,
+            probe_key_at: None,
+            probe_key_summary: None,
         }
         state["watches"][key] = entry
         return {
@@ -588,8 +618,13 @@ def normalize_status_payload(data: Any, *, required_checks: list[str] | None = N
                 conclusion = status
             status = "completed"
         req = item.get("required")
+        has_req = "required" in item
         if required_set is not None:
             required = name in required_set
+        elif not has_req:
+            required = True
+        elif req is None:
+            required = None
         else:
             required = _parse_bool(req, default=True)
         checks.append({
@@ -658,6 +693,28 @@ class BaseProvider:
         cmd_runner: CmdRunner = run_cmd_default,
     ) -> dict[str, Any]:
         return {"state": "unknown", "status": "probe_unavailable", "detail": "", "url": ""}
+
+    def fetch_extra_run(
+        self,
+        repo: str,
+        mr: str,
+        run_id: str,
+        *,
+        branch: str = "",
+        pipeline_hint: str = "",
+        watched_sha: str = "",
+        env: dict[str, str],
+        cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any]:
+        return {
+            "state": "unknown",
+            "status": "unsupported",
+            "passed": False,
+            "failed": False,
+            "detail": "provider does not support extra run queries",
+            "url": "",
+            "run_id": str(run_id),
+        }
 
     def fetch_log(
         self,
@@ -1014,6 +1071,150 @@ def build_provider(
     raise ValueError(f"unknown CI provider '{name}': expected one of {known}")
 
 
+def _gate_detail_entries(raw: Any) -> list[tuple[str, str, bool]]:
+    """Normalize gate detail containers into (name, reason, legacy_no_reason) tuples."""
+    out: list[tuple[str, str, bool]] = []
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            name = str(key or "").strip()
+            if not name:
+                continue
+            if isinstance(value, dict):
+                reason = str(value.get("reason") or value.get("Reason") or "").strip().lower()
+            else:
+                reason = str(value or "").strip().lower()
+            out.append((name, reason, not reason))
+        return out
+    if isinstance(raw, (list, tuple)):
+        for entry in raw:
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or entry.get("Name") or "").strip()
+                if not name:
+                    continue
+                reason = str(entry.get("reason") or entry.get("Reason") or "").strip().lower()
+                out.append((name, reason, not reason))
+            elif isinstance(entry, str):
+                name, _, reason = entry.partition(":")
+                name = name.strip()
+                if not name:
+                    continue
+                reason = reason.strip().lower()
+                out.append((name, reason, not reason))
+    return out
+
+
+def parse_mergeability_blocking(mergeability: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the single CI blocking truth from compact or non-compact mergeability.
+
+    Supports compact ``failed_gates``/``pending_gates`` and non-compact
+    ``checks`` entries with ``{name, passed, reason}``. Detailed gate/check
+    reasons other than ``checks_failed`` (for example ``thread_unresolved`` or
+    ``checks_pending``) never fall back to ``failed_checks`` as blocking.
+    """
+    merge = mergeability if isinstance(mergeability, dict) else {}
+    auto_name = "checkAutomaticCheckPassed"
+    pending_reasons = {"checks_pending", "pending"}
+    top_reason = str(
+        merge.get("reason") or merge.get("merge_reason") or ""
+    ).strip().lower()
+
+    checks = merge.get("checks")
+    detail_auto: list[tuple[bool | None, str]] = []
+    checks_present = False
+    if isinstance(checks, list):
+        for item in checks:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("Name") or "").strip()
+            if not name:
+                continue
+            checks_present = True
+            if name != auto_name:
+                continue
+            raw_passed = item.get("passed") if "passed" in item else item.get("Passed")
+            if raw_passed is None:
+                passed_val: bool | None = None
+            elif isinstance(raw_passed, bool):
+                passed_val = raw_passed
+            else:
+                text = str(raw_passed).strip().lower()
+                if text in {"true", "1", "yes", "passed"}:
+                    passed_val = True
+                elif text in {"false", "0", "no"}:
+                    passed_val = False
+                else:
+                    passed_val = None
+            reason = str(item.get("reason") or item.get("Reason") or "").strip().lower()
+            detail_auto.append((passed_val, reason))
+
+    gate_failed = _gate_detail_entries(merge.get("failed_gates"))
+    gate_pending = _gate_detail_entries(merge.get("pending_gates"))
+    auto_failed_gates = [
+        (reason, legacy)
+        for name, reason, legacy in gate_failed
+        if name == auto_name
+    ]
+    auto_pending_gates = [
+        (reason, legacy)
+        for name, reason, legacy in gate_pending
+        if name == auto_name
+    ]
+    detailed_entries_present = checks_present or bool(gate_failed) or bool(gate_pending)
+
+    blocked = False
+    pending = top_reason in pending_reasons
+
+    if detail_auto:
+        for passed_val, reason in detail_auto:
+            if passed_val is None or reason in pending_reasons:
+                pending = True
+            elif passed_val is False and reason == "checks_failed":
+                blocked = True
+    elif auto_failed_gates or auto_pending_gates:
+        for reason, legacy in auto_failed_gates:
+            if reason == "checks_failed":
+                blocked = True
+            elif reason in pending_reasons:
+                pending = True
+            elif legacy:
+                blocked = True
+        if auto_pending_gates:
+            pending = True
+    elif detailed_entries_present:
+        if top_reason == "checks_failed":
+            blocked = True
+    else:
+        if top_reason == "checks_failed":
+            blocked = True
+        elif top_reason in pending_reasons:
+            pending = True
+        elif top_reason not in {"thread_unresolved", "warning"}:
+            failed_names = merge.get("failed_checks")
+            if not isinstance(failed_names, list):
+                failed_names = merge.get("merge_failed_checks")
+            if isinstance(failed_names, list):
+                for name in failed_names:
+                    entry_name = str(name).split(":", 1)[0].strip()
+                    if entry_name == auto_name:
+                        blocked = True
+                        break
+
+    if not detailed_entries_present:
+        if merge.get("merge_checks_pending") is True:
+            pending = True
+        if (
+            merge.get("blocking_ci_failed") is True
+            and not pending
+            and top_reason not in {"thread_unresolved", "warning"}
+        ):
+            blocked = True
+
+    return {
+        "blocking_ci_failed": blocked,
+        "merge_checks_pending": pending,
+    }
+
+
 def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
     mr = data.get("merge_request") or {}
     checks = data.get("checks") if isinstance(data.get("checks"), list) else []
@@ -1031,12 +1232,22 @@ def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
     running_required: list[dict[str, Any]] = []
     passed_required: list[dict[str, Any]] = []
     unknown_required: list[dict[str, Any]] = []
+    non_blocking_notes: list[dict[str, Any]] = []
+    pending_failed: list[dict[str, Any]] = []
 
     fingerprint_rows: list[tuple[str, str, str, str, str]] = []
     for item in checks:
         if not isinstance(item, dict):
             continue
-        if not item.get("required", True):
+        has_required = "required" in item or "Required" in item
+        req_raw = item.get("required") if "required" in item else item.get("Required")
+        if not has_required:
+            required: bool | None = True
+        elif req_raw is None:
+            required = None
+        else:
+            required = _parse_bool(req_raw, default=True)
+        if required is False:
             continue
         status = str(item.get("status") or "").strip().lower()
         conclusion = str(item.get("conclusion") or "").strip().lower()
@@ -1046,14 +1257,64 @@ def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
 
         if status in RUNNING_CHECK_STATUSES:
             running_required.append(item)
+        elif conclusion == "warning":
+            non_blocking_notes.append(item)
         elif conclusion in FAILURE_CHECK_CONCLUSIONS or (
             conclusion and conclusion not in SUCCESS_CHECK_CONCLUSIONS
         ):
-            failed_required.append(item)
+            if required is True:
+                failed_required.append(item)
+            else:
+                pending_failed.append(item)
         elif conclusion in SUCCESS_CHECK_CONCLUSIONS:
             passed_required.append(item)
         else:
             unknown_required.append(item)
+
+    failed_gates = data.get("failed_gates") if isinstance(data.get("failed_gates"), list) else []
+    gate_names = [str(g.get("name") or "") for g in failed_gates if isinstance(g, dict)]
+    auto_gates = [
+        g
+        for g in failed_gates
+        if isinstance(g, dict) and str(g.get("name") or "") == "checkAutomaticCheckPassed"
+    ]
+    raw_mergeability = data.get("mergeability")
+    if isinstance(raw_mergeability, dict) and raw_mergeability:
+        merge_truth = parse_mergeability_blocking(raw_mergeability)
+    else:
+        merge_failed_checks = data.get("merge_failed_checks")
+        if not isinstance(merge_failed_checks, list):
+            merge_failed_checks = data.get("failed_checks") if isinstance(data.get("failed_checks"), list) else []
+        merge_input: dict[str, Any] = {
+            "failed_gates": failed_gates,
+            "failed_checks": merge_failed_checks,
+        }
+        if isinstance(data.get("blocking_ci_failed"), bool):
+            merge_input["blocking_ci_failed"] = data["blocking_ci_failed"]
+        if isinstance(data.get("merge_checks_pending"), bool):
+            merge_input["merge_checks_pending"] = data["merge_checks_pending"]
+        merge_truth = parse_mergeability_blocking(merge_input)
+    merge_pending = bool(merge_truth.get("merge_checks_pending"))
+    merge_blocking = bool(merge_truth.get("blocking_ci_failed"))
+
+    if merge_blocking:
+        if pending_failed:
+            failed_required.extend(pending_failed)
+            pending_failed = []
+        if not failed_required:
+            auto_gate = auto_gates[0] if auto_gates else {}
+            failed_required.append({
+                "id": "",
+                "name": str(auto_gate.get("name") or "checkAutomaticCheckPassed"),
+                "status": "completed",
+                "conclusion": str(auto_gate.get("reason") or "checks_failed"),
+                "required": True,
+                "details_url": "",
+                "description": str(data.get("merge_reason_detail") or ""),
+            })
+    else:
+        non_blocking_notes.extend(pending_failed)
+        pending_failed = []
 
     fingerprint_rows.sort()
     fp_payload = json.dumps(
@@ -1062,6 +1323,9 @@ def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
             "head_sha": head_sha,
             "conflict": conflict,
             "truncated": bool(data.get("truncated")),
+            "merge_blocking": merge_blocking,
+            "merge_pending": merge_pending,
+            "gate_names": gate_names,
             "rows": fingerprint_rows,
         },
         sort_keys=True,
@@ -1083,10 +1347,13 @@ def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
         "running_required": running_required,
         "passed_required": passed_required,
         "unknown_required": unknown_required,
+        "non_blocking_notes": non_blocking_notes,
+        "blocking_ci_failed": merge_blocking,
+        "merge_checks_pending": merge_pending,
         "failed_count_meta": int(data.get("failed_count_meta") or 0),
         "failed_names_meta": list(data.get("failed_names_meta") or []),
         "merge_reason_detail": str(data.get("merge_reason_detail") or ""),
-        "failed_gates": list(data.get("failed_gates") or []),
+        "failed_gates": list(failed_gates),
         "fingerprint": fingerprint,
     }
 
@@ -1117,7 +1384,7 @@ def enrich_failed_checks(
             "log_url": details_url or None,
             "log_tail": "",
         }
-        if idx < 3:
+        if idx < 3 and (cid or details_url):
             try:
                 log_res = provider.fetch_log(
                     repo, mr, item, sha, env=env, cmd_runner=cmd_runner
@@ -1215,20 +1482,38 @@ def probe_checks(
     }
 
 
+def _is_closed_or_missing_chat_error(out: str, err: str) -> bool:
+    text = f"{err or ''}\n{out or ''}".lower()
+    markers = (
+        "bot_chat_not_found",
+        "session_caller_not_live",
+        "session_caller_unknown",
+        "chat was closed",
+        "its chat was closed",
+        "has no chat",
+        "chat not found",
+        "chat_not_found",
+        "takes no mail",
+        "target chat closed",
+        "closed chat",
+    )
+    return any(marker in text for marker in markers)
+
+
 def send_handoff(
     orca_bin: str,
     bot_name: str,
     subject: str,
     body: str,
     *,
+    chat: str | None = None,
     env: dict[str, str],
     cmd_runner: CmdRunner = run_cmd_default,
 ) -> tuple[bool, str]:
     to_addr = bot_name if bot_name.startswith("bot:") else f"bot:{bot_name}"
-    fd, tmp_path = tempfile.mkstemp(prefix="orca_ci_watch_", suffix=".md")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(body)
+    chat_target = str(chat).strip() if chat is not None and str(chat).strip() else "new"
+
+    def _send(target: str) -> tuple[int, str, str]:
         cmd = [
             orca_bin,
             "orchestration",
@@ -1238,7 +1523,7 @@ def send_handoff(
             "--to",
             to_addr,
             "--chat",
-            "new",
+            target,
             "--type",
             "handoff",
             "--subject",
@@ -1247,7 +1532,23 @@ def send_handoff(
             tmp_path,
             "--json",
         ]
-        rc, out, err = cmd_runner(cmd, 30, env)
+        return cmd_runner(cmd, 30, env)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="orca_ci_watch_", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        rc, out, err = _send(chat_target)
+        if rc != 0 and chat_target != "new" and _is_closed_or_missing_chat_error(out, err):
+            first_err = (err or out).strip()[:200]
+            rc, out, err = _send("new")
+            if rc != 0:
+                return (
+                    False,
+                    f"rc={rc} chat=new: {(err or out).strip()[:200]} "
+                    f"(retry after chat={chat_target}: {first_err})",
+                )
+            return True, f"chat=new fallback: {out.strip()[:260]}"
         if rc != 0:
             return False, f"rc={rc}: {(err or out).strip()[:300]}"
         return True, out.strip()[:300]
@@ -1256,6 +1557,160 @@ def send_handoff(
             os.unlink(tmp_path)
         except OSError:
             pass
+
+
+def _pipeline_hint_for_run(checks: list[dict[str, Any]], run_id: str) -> str:
+    rid = str(run_id)
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("details_url") or item.get("log_url") or "")
+        if rid not in url:
+            continue
+        name = str(item.get("name") or "")
+        m = re.match(r"^\[Pipeline\]\s*(.+?)\s*-\s*.+$", name)
+        if m:
+            return m.group(1).strip()
+        ext = str(item.get("external_id") or "").strip()
+        if ext:
+            return ext
+    return ""
+
+
+def _normalize_extra_run_result(raw: Any, run_id: str) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    state = str(data.get("state") or "unknown").strip().lower()
+    status = str(data.get("status") or "unknown").strip().lower()
+    passed = bool(data.get("passed"))
+    failed = bool(data.get("failed"))
+    if state in ACTIVE_PROBE_STATES:
+        state = "active"
+    if state in {"succeeded", "success", "passed"}:
+        state, status, passed = "terminal", state, True
+    elif state in {
+        "failed", "failure", "cancelled", "canceled", "rollbacked", "timed_out",
+        "timeout", "rollback_failed", "cancel_failed", "skip_failed", "error",
+    }:
+        state, status, failed = "terminal", state, True
+    elif state in {"completed", "done", "finished"}:
+        state = "terminal"
+    if state != "terminal":
+        if status in ACTIVE_PROBE_STATES or status in RUNNING_CHECK_STATUSES:
+            state = "active"
+        elif status in {"succeeded", "success", "passed"}:
+            state, passed = "terminal", True
+        elif status in {
+            "failed", "failure", "cancelled", "canceled", "rollbacked", "timed_out",
+            "timeout", "rollback_failed", "cancel_failed", "skip_failed", "error",
+        }:
+            state, failed = "terminal", True
+    if state == "terminal":
+        if status in {"succeeded", "success", "passed"}:
+            passed = True
+        elif status in {
+            "failed", "failure", "cancelled", "canceled", "rollbacked", "timed_out",
+            "timeout", "rollback_failed", "cancel_failed", "skip_failed", "error",
+        } or data.get("fail_reason") or data.get("failed_job") or data.get("failed_step"):
+            failed = True
+    return {
+        "run_id": str(data.get("run_id") or run_id),
+        "pipeline": str(data.get("pipeline") or ""),
+        "state": state,
+        "status": status,
+        "passed": passed and not failed,
+        "failed": failed,
+        "query_error": bool(data.get("query_error")) or status == "query_error",
+        "detail": str(data.get("detail") or ""),
+        "url": str(data.get("url") or ""),
+        "fail_reason": str(data.get("fail_reason") or ""),
+        "failed_job": str(data.get("failed_job") or ""),
+        "failed_step": str(data.get("failed_step") or ""),
+    }
+
+
+def evaluate_extra_runs(
+    provider: BaseProvider,
+    repo: str,
+    mr: str,
+    run_ids: list[str],
+    *,
+    branch: str,
+    checks: list[dict[str, Any]],
+    watched_sha: str,
+    env: dict[str, str],
+    cmd_runner: CmdRunner = run_cmd_default,
+    pipeline_cache: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    cache = pipeline_cache if isinstance(pipeline_cache, dict) else {}
+    for run_id in run_ids:
+        rid = str(run_id)
+        hinted = _pipeline_hint_for_run(checks, rid) or str(cache.get(rid) or "")
+        try:
+            raw = provider.fetch_extra_run(
+                repo,
+                mr,
+                rid,
+                branch=branch,
+                pipeline_hint=hinted,
+                watched_sha=watched_sha,
+                env=env,
+                cmd_runner=cmd_runner,
+            )
+        except Exception as exc:
+            raw = {
+                "state": "unknown",
+                "status": "query_error",
+                "passed": False,
+                "failed": False,
+                "query_error": True,
+                "detail": str(exc)[:300],
+                "run_id": rid,
+            }
+        norm = _normalize_extra_run_result(raw, rid)
+        if norm.get("pipeline"):
+            cache[rid] = str(norm["pipeline"])
+        results[rid] = norm
+    return results
+
+
+def evaluate_require_checks(
+    patterns: list[str],
+    checks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for pattern in patterns:
+        pat = str(pattern or "").strip()
+        if not pat:
+            continue
+        try:
+            rx = re.compile(pat, re.IGNORECASE)
+            matched = [
+                c for c in checks
+                if isinstance(c, dict) and rx.search(str(c.get("name") or ""))
+            ]
+        except re.error:
+            matched = [
+                c for c in checks
+                if isinstance(c, dict) and pat.lower() in str(c.get("name") or "").lower()
+            ]
+        row = {"pattern": pat, "status": "missing", "passed": False, "matched": []}
+        if matched:
+            row["matched"] = [str(c.get("name") or "") for c in matched]
+            statuses = [(str(c.get("status") or "").lower(), str(c.get("conclusion") or "").lower()) for c in matched]
+            if any(st in RUNNING_CHECK_STATUSES for st, _ in statuses):
+                row["status"] = "running"
+            elif all(concl in SUCCESS_CHECK_CONCLUSIONS for _, concl in statuses):
+                row["status"] = "passed"
+                row["passed"] = True
+            elif any(concl in FAILURE_CHECK_CONCLUSIONS for _, concl in statuses):
+                row["status"] = "failed"
+            elif any(concl == "warning" for _, concl in statuses):
+                row["status"] = "warning"
+            else:
+                row["status"] = "unknown"
+        out.append(row)
+    return out
 
 
 def format_notification(
@@ -1267,6 +1722,8 @@ def format_notification(
     failed_details: list[dict[str, Any]] | None = None,
     probe_result: dict[str, Any] | None = None,
     error_detail: str | None = None,
+    extra_result: dict[str, dict[str, Any]] | None = None,
+    require_results: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     repo = entry["repo"]
     mr = entry["mr"]
@@ -1315,7 +1772,15 @@ def format_notification(
         ]
     elif event == "ci_failed":
         details = failed_details or []
-        cnt = len(details) or 1
+        extra_failed = [
+            v for v in (extra_result or {}).values()
+            if v.get("failed") or (v.get("state") == "terminal" and not v.get("passed"))
+        ]
+        require_failed = [
+            r for r in (require_results or [])
+            if isinstance(r, dict) and r.get("status") == "failed"
+        ]
+        cnt = len(details) + len(extra_failed) + len(require_failed) or 1
         subject = f"[CI终态] Item {item} {repo_ref} CI失败({cnt}项)"
         body_lines = [
             *header_lines,
@@ -1335,6 +1800,28 @@ def format_notification(
                     body_lines.append("```text")
                     body_lines.append(str(d["log_tail"])[:1200])
                     body_lines.append("```")
+        if extra_failed:
+            body_lines.extend(["", "### 绑定 Run 失败明细"])
+            for v in extra_failed[:10]:
+                parts = [f"run_id=`{v.get('run_id')}`", f"status={v.get('status')}"]
+                if v.get("detail"):
+                    parts.append(f"detail={v['detail']}")
+                if v.get("fail_reason"):
+                    parts.append(f"fail_reason={v['fail_reason']}")
+                if v.get("failed_job"):
+                    parts.append(f"failed_job={v['failed_job']}")
+                if v.get("failed_step"):
+                    parts.append(f"failed_step={v['failed_step']}")
+                if v.get("url"):
+                    parts.append(f"url={v['url']}")
+                body_lines.append("- " + " · ".join(parts))
+        if require_failed:
+            body_lines.extend(["", "### 必过 Check 失败明细"])
+            for r in require_failed[:10]:
+                matched = ", ".join(str(x) for x in (r.get("matched") or [])[:6]) or "(none)"
+                body_lines.append(
+                    f"- pattern=`{r.get('pattern')}` · status={r.get('status')} · matched={matched}"
+                )
         body_lines.extend([
             "",
             "本地 CI 监控已自动摘除（终态禁轮询）。请核查失败根因，区分本 MR 引入还是仓内既有问题后处置。",
@@ -1348,10 +1835,26 @@ def format_notification(
             "- **冲突状态**: `conflict=false`",
             "- **checkNoConflict**: `true`",
             f"- **Checks**: 全部必过项通过（passed={passed_n}, total={total_n}）",
+        ]
+        if extra_result:
+            passed_runs = ", ".join(
+                f"{rid}({v.get('status')})" for rid, v in extra_result.items() if v.get("passed")
+            )
+            body_lines.append(f"- **绑定 Run**: 全部终态通过（{passed_runs}）")
+        if require_results:
+            body_lines.append(
+                "- **必过 Check**: 全部匹配通过（"
+                + ", ".join(
+                    f"{r.get('pattern')}->{','.join(str(x) for x in (r.get('matched') or [])[:2]) or 'matched'}"
+                    for r in require_results
+                )
+                + "）"
+            )
+        body_lines.extend([
             "",
             "本地 CI 监控已自动摘除，可按流程继续推进或转 Ready。",
-        ]
-    elif event in ("probe_terminal_mr_stale", "bits_terminal_mr_stale"):
+        ])
+    elif event in ("probe_terminal_mr_stale", f"{PROBE_EVENT_PREFIX}_terminal_mr_stale"):
         subject = f"[CI终态] Item {item} {repo_ref} {PROBE_LABEL}已终态但MR仍假running"
         body_lines = [
             *header_lines,
@@ -1385,12 +1888,23 @@ def format_notification(
             str(x.get("name") or "")
             for x in ((analysis or {}).get("running_required") or [])
         ]
+        pending_extra = [
+            f"run:{rid}({v.get('state')}/{v.get('status')})"
+            for rid, v in (extra_result or {}).items()
+            if not (v.get("state") == "terminal" and v.get("passed"))
+        ]
+        pending_require = [
+            f"require:{r.get('pattern')}({r.get('status')}:{','.join(str(x) for x in (r.get('matched') or [])[:2]) or 'none'})"
+            for r in (require_results or [])
+            if isinstance(r, dict) and not r.get("passed")
+        ]
+        probe_at_key, probe_summary_key = _probe_state_keys(entry.get("probe_state_prefix"))
         subject = f"[CI终态] Item {item} {repo_ref} 等待超时熔断"
         body_lines = [
             *header_lines,
             f"- **已等待时长**: {elapsed_h:.2f}h（上限 {entry.get('max_wait_hours', DEFAULT_MAX_WAIT_HOURS)}h）",
-            f"- **仍未完成项**: {', '.join(running_names[:6]) or '(pending/no_checks)'}",
-            f"- **最近 {PROBE_LABEL} 探针**: {entry.get('last_probe_summary') or entry.get('last_bits_summary') or '(none)'}",
+            f"- **仍未完成项**: {', '.join((running_names + pending_extra + pending_require)[:10]) or '(pending/no_checks)'}",
+            f"- **最近 {PROBE_LABEL} 探针**: {entry.get('last_probe_summary') or entry.get(probe_summary_key) or '(none)'}",
             "",
             "已达最大等待熔断阈值，本地监控已自动摘除，请人工/Bot 介入升级排查。",
         ]
@@ -1405,7 +1919,18 @@ def format_notification(
             "本地观察器保留该监控条目（fail-safe 未摘除），请检查 Provider CLI 登录态或网络连通性。",
         ]
 
-    return subject, "\n".join(body_lines).strip() + "\n"
+    non_blocking_notes = [
+        n for n in ((analysis or {}).get("non_blocking_notes") or []) if isinstance(n, dict)
+    ]
+    if non_blocking_notes:
+        body_lines.extend(["", "### 非阻断提示（不触发撤单）"])
+        for n in non_blocking_notes[:10]:
+            body_lines.append(
+                f"- `{n.get('name') or 'unknown'}` ({str(n.get('conclusion') or n.get('status') or 'unknown')}, required={n.get('required')})"
+            )
+
+    final_lines = [WAKE_NOTICE_FIRST_LINE, "", *body_lines]
+    return subject, "\n".join(final_lines).strip() + "\n"
 
 
 def evaluate_entry(
@@ -1455,6 +1980,7 @@ def evaluate_entry(
                     updated["bot"],
                     alert_subject,
                     alert_body,
+                    chat=updated.get("chat"),
                     env=env,
                     cmd_runner=cmd_runner,
                 )
@@ -1476,17 +2002,55 @@ def evaluate_entry(
             "error": send_err or err_text,
         }
 
+    prev_streak = int(updated.get("consecutive_errors") or 0)
+    prev_error_alerted = bool(updated.get("error_alerted"))
     updated["consecutive_errors"] = 0
     updated["error_alerted"] = False
     updated["last_error"] = None
 
     analysis = analyze_status(mr_data)
+    checks_raw = mr_data.get("checks") if isinstance(mr_data.get("checks"), list) else []
+    extra_run_ids = [str(x) for x in (updated.get("extra_runs") or []) if str(x).strip()]
+    require_patterns = [str(x) for x in (updated.get("require_checks") or []) if str(x).strip()]
+    notes_names = [
+        str(n.get("name") or "unknown")
+        for n in analysis["non_blocking_notes"]
+        if isinstance(n, dict)
+    ]
+
+    def _watch_suffix(
+        extra_statuses: dict[str, dict[str, Any]],
+        require_results: list[dict[str, Any]],
+    ) -> str:
+        parts: list[str] = []
+        if extra_statuses:
+            parts.append(
+                "extra[" + ",".join(
+                    f"{rid}:{v.get('state')}/{v.get('status')}"
+                    for rid, v in extra_statuses.items()
+                ) + "]"
+            )
+        if require_results:
+            parts.append(
+                "require[" + ",".join(
+                    f"{r.get('pattern')}:{r.get('status')}" for r in require_results
+                ) + "]"
+            )
+        if notes_names:
+            notes_preview = []
+            for n in analysis["non_blocking_notes"][:4]:
+                notes_preview.append(f"{n.get('name') or 'unknown'}:{n.get('conclusion') or n.get('status') or 'unknown'}")
+            parts.append("nonblocking[" + ",".join(notes_preview) + "]")
+        return (" " + " ".join(parts)) if parts else ""
 
     def _wake_and_remove(
         event: str,
         *,
         failed_details: list[dict[str, Any]] | None = None,
         probe_result: dict[str, Any] | None = None,
+        extra_result: dict[str, dict[str, Any]] | None = None,
+        require_results: list[dict[str, Any]] | None = None,
+        cause: str | None = None,
     ) -> dict[str, Any]:
         subject, body = format_notification(
             event,
@@ -1495,6 +2059,8 @@ def evaluate_entry(
             analysis=analysis,
             failed_details=failed_details,
             probe_result=probe_result,
+            extra_result=extra_result,
+            require_results=require_results,
         )
         woke = False
         send_err = None
@@ -1505,6 +2071,7 @@ def evaluate_entry(
                 updated["bot"],
                 subject,
                 body,
+                chat=updated.get("chat"),
                 env=env,
                 cmd_runner=cmd_runner,
             )
@@ -1514,6 +2081,18 @@ def evaluate_entry(
                 send_err = f"send_handoff failed: {detail}"
                 updated["last_error"] = send_err
         updated["last_status_summary"] = event
+        cause_val = cause or {
+            "mr_closed_or_merged": "merged" if analysis["mr_status"] == "merged" else "closed",
+            "head_sha_changed": "head_sha_changed",
+            "conflict_detected": "conflict",
+            "ci_watch_timeout": "timeout",
+            "ci_failed": "mr_checks",
+            "ci_passed_ready": "mr_checks",
+        }.get(event, "probe" if event.endswith("_terminal_mr_stale") else event)
+        extra_sig = ",".join(
+            f"{rid}:{v.get('state')}:{v.get('status')}:{'passed' if v.get('passed') else 'failed' if v.get('failed') else 'unknown'}"
+            for rid, v in sorted((extra_result or {}).items())
+        ) or "none"
         return {
             "key": key,
             "event": event,
@@ -1524,6 +2103,11 @@ def evaluate_entry(
             "body": body,
             "updated_entry": updated,
             "error": send_err,
+            "non_blocking": notes_names,
+            "sha": analysis.get("head_sha") or sha,
+            "cause": cause_val,
+            "run_sig": analysis.get("fingerprint") or "",
+            "extra_runs": extra_sig,
         }
 
     if analysis["mr_status"] in CLOSED_MR_STATUSES:
@@ -1535,7 +2119,102 @@ def evaluate_entry(
     if analysis["conflict"] is True:
         return _wake_and_remove("conflict_detected")
 
-    if analysis["failed_required"]:
+    extra_pipeline_cache = updated.get("extra_run_pipelines")
+    if not isinstance(extra_pipeline_cache, dict):
+        extra_pipeline_cache = {}
+    else:
+        extra_pipeline_cache = dict(extra_pipeline_cache)
+    extra_statuses = evaluate_extra_runs(
+        provider,
+        repo,
+        mr,
+        extra_run_ids,
+        branch=analysis["source_branch"],
+        checks=checks_raw,
+        watched_sha=sha,
+        env=env,
+        cmd_runner=cmd_runner,
+        pipeline_cache=extra_pipeline_cache,
+    ) if extra_run_ids else {}
+    if extra_run_ids:
+        updated["extra_run_pipelines"] = extra_pipeline_cache
+    require_results = evaluate_require_checks(require_patterns, checks_raw) if require_patterns else []
+
+    extra_query_errors = [
+        (rid, v) for rid, v in extra_statuses.items() if v.get("query_error")
+    ]
+    if extra_query_errors:
+        err_text = "; ".join(
+            f"extra run {rid}: {v.get('detail') or v.get('status')}"
+            for rid, v in extra_query_errors
+        )[:300]
+        streak = prev_streak + 1
+        updated["consecutive_errors"] = streak
+        updated["last_error"] = err_text
+        updated["last_status_summary"] = f"extra_query_error({streak})"
+        updated["error_alerted"] = prev_error_alerted
+        alert_sent = False
+        alert_subject = None
+        alert_body = None
+        send_err = None
+        if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD and not prev_error_alerted:
+            alert_subject, alert_body = format_notification(
+                "observer_cli_error",
+                updated,
+                now=now,
+                error_detail=err_text,
+            )
+            if live:
+                ok, detail = send_handoff(
+                    orca_bin,
+                    updated["bot"],
+                    alert_subject,
+                    alert_body,
+                    chat=updated.get("chat"),
+                    env=env,
+                    cmd_runner=cmd_runner,
+                )
+                alert_sent = ok
+                if ok:
+                    updated["error_alerted"] = True
+                else:
+                    send_err = detail
+        return {
+            "key": key,
+            "event": "observer_cli_error" if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD else "transient_cli_error",
+            "remove": False,
+            "woke_bot": alert_sent,
+            "would_wake": alert_subject is not None,
+            "subject": alert_subject,
+            "body": alert_body,
+            "updated_entry": updated,
+            "error": send_err or err_text,
+        }
+
+    extra_failed = [
+        v for v in extra_statuses.values()
+        if v.get("state") == "terminal" and v.get("failed")
+    ]
+    extra_active = [v for v in extra_statuses.values() if v.get("state") == "active"]
+    extra_all_passed = all(
+        v.get("state") == "terminal" and v.get("passed") for v in extra_statuses.values()
+    )
+    require_failed = [r for r in require_results if r.get("status") == "failed"]
+    require_running = [r for r in require_results if r.get("status") == "running"]
+    require_all_passed = all(r.get("passed") for r in require_results)
+    blocking_failed = (
+        bool(analysis["failed_required"])
+        or bool(extra_failed)
+        or bool(require_failed)
+    )
+    has_running = (
+        bool(analysis["running_required"])
+        or bool(extra_active)
+        or bool(require_running)
+    )
+    blocking_wait = blocking_failed and (has_running or analysis["merge_checks_pending"])
+
+    if blocking_failed and not blocking_wait:
         failed_details = enrich_failed_checks(
             provider,
             repo,
@@ -1545,7 +2224,21 @@ def evaluate_entry(
             env=env,
             cmd_runner=cmd_runner,
         )
-        return _wake_and_remove("ci_failed", failed_details=failed_details)
+        if analysis["failed_required"]:
+            failure_cause = "mr_checks"
+        elif extra_failed:
+            failure_cause = "extra_run"
+        elif require_failed:
+            failure_cause = "required_check"
+        else:
+            failure_cause = "mr_checks"
+        return _wake_and_remove(
+            "ci_failed",
+            failed_details=failed_details,
+            extra_result=extra_statuses,
+            require_results=require_results,
+            cause=failure_cause,
+        )
 
     if (
         not analysis["running_required"]
@@ -1553,13 +2246,36 @@ def evaluate_entry(
         and len(analysis["passed_required"]) > 0
         and not analysis["truncated"]
         and analysis["no_conflict_ok"]
+        and not analysis["merge_checks_pending"]
+        and not extra_active
+        and ((not extra_run_ids) or extra_all_passed)
+        and require_all_passed
     ):
-        return _wake_and_remove("ci_passed_ready")
+        return _wake_and_remove(
+            "ci_passed_ready",
+            extra_result=extra_statuses,
+            require_results=require_results,
+        )
 
     created_dt = parse_iso(updated.get("created_at")) or now
     last_change_dt = parse_iso(updated.get("last_change_at")) or created_dt
     prev_fp = updated.get("last_fingerprint")
     curr_fp = analysis["fingerprint"]
+    if extra_statuses or require_results:
+        extra_fp_payload = {
+            "base": curr_fp,
+            "extra": {
+                rid: [v.get("state"), v.get("status"), bool(v.get("passed")), bool(v.get("failed"))]
+                for rid, v in sorted(extra_statuses.items())
+            },
+            "require": [
+                [r.get("pattern"), r.get("status"), bool(r.get("passed"))]
+                for r in require_results
+            ],
+        }
+        curr_fp = hashlib.sha256(
+            json.dumps(extra_fp_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:24]
 
     if prev_fp is None:
         updated["last_fingerprint"] = curr_fp
@@ -1572,15 +2288,20 @@ def evaluate_entry(
     stale_minutes = float(updated.get("stale_minutes") or DEFAULT_STALE_MINUTES)
     total_wait_min = (now - created_dt).total_seconds() / 60.0
     stale_elapsed_min = (now - last_change_dt).total_seconds() / 60.0
+    suffix = _watch_suffix(extra_statuses, require_results)
 
     if total_wait_min >= max_wait_hours * 60.0:
-        return _wake_and_remove("ci_watch_timeout")
+        return _wake_and_remove(
+            "ci_watch_timeout",
+            extra_result=extra_statuses,
+            require_results=require_results,
+        )
 
-    if stale_elapsed_min < stale_minutes:
+    if blocking_wait:
         updated["last_status_summary"] = (
-            f"running(passed={len(analysis['passed_required'])},"
-            f"running={len(analysis['running_required'])},"
-            f"stale={stale_elapsed_min:.1f}m)"
+            f"blocking_failed_waiting_running(passed={len(analysis['passed_required'])},"
+            f"running={len(analysis['running_required'])},extra_active={len(extra_active)},"
+            f"stale={stale_elapsed_min:.1f}m){suffix}"
         )
         return {
             "key": key,
@@ -1592,6 +2313,26 @@ def evaluate_entry(
             "body": None,
             "updated_entry": updated,
             "error": None,
+            "non_blocking": notes_names,
+        }
+
+    if stale_elapsed_min < stale_minutes:
+        updated["last_status_summary"] = (
+            f"running(passed={len(analysis['passed_required'])},"
+            f"running={len(analysis['running_required'])},"
+            f"stale={stale_elapsed_min:.1f}m){suffix}"
+        )
+        return {
+            "key": key,
+            "event": "running_quiet",
+            "remove": False,
+            "woke_bot": False,
+            "would_wake": False,
+            "subject": None,
+            "body": None,
+            "updated_entry": updated,
+            "error": None,
+            "non_blocking": notes_names,
         }
 
     probe_candidates = analysis["running_required"] + analysis["unknown_required"]
@@ -1606,17 +2347,23 @@ def evaluate_entry(
         cmd_runner=cmd_runner,
     )
     probe_summary_text = f"{probe_result['verdict']}: {probe_result['summary']}"
+    probe_at_key, probe_summary_key = _probe_state_keys()
     updated["last_probe_check_at"] = now_iso
     updated["last_probe_summary"] = probe_summary_text
-    updated["last_bits_check_at"] = now_iso
-    updated["last_bits_summary"] = probe_summary_text
+    updated[probe_at_key] = now_iso
+    updated[probe_summary_key] = probe_summary_text
 
     if probe_result["verdict"] == "terminal":
-        return _wake_and_remove(f"{PROBE_EVENT_PREFIX}_terminal_mr_stale", probe_result=probe_result)
+        return _wake_and_remove(
+            f"{PROBE_EVENT_PREFIX}_terminal_mr_stale",
+            probe_result=probe_result,
+            extra_result=extra_statuses,
+            require_results=require_results,
+        )
 
     updated["last_status_summary"] = (
         f"stale_{PROBE_EVENT_PREFIX}_{probe_result['verdict']}(stale={stale_elapsed_min:.1f}m,"
-        f"wait={total_wait_min / 60.0:.2f}h)"
+        f"wait={total_wait_min / 60.0:.2f}h){suffix}"
     )
     return {
         "key": key,
@@ -1628,6 +2375,7 @@ def evaluate_entry(
         "body": None,
         "updated_entry": updated,
         "error": None,
+        "non_blocking": notes_names,
     }
 
 
@@ -1704,6 +2452,10 @@ def poll_watches(
                 "subject": r["subject"],
                 "error": r["error"],
                 "summary": r["updated_entry"].get("last_status_summary"),
+                "sha": r.get("sha", ""),
+                "cause": r.get("cause", ""),
+                "run_sig": r.get("run_sig", ""),
+                "extra_runs": r.get("extra_runs", ""),
             }
             for r in results
         ],
@@ -1725,6 +2477,9 @@ def format_poll_log(summary: dict[str, Any]) -> str:
             parts.append("would_wake=true")
         if r.get("remove"):
             parts.append("remove=true")
+            for field in ("sha", "cause", "run_sig", "extra_runs"):
+                if r.get(field):
+                    parts.append(f"{field}={r[field]}")
         if r.get("error"):
             parts.append(f"error={r['error']}")
         lines.append(" ".join(parts))
@@ -1791,6 +2546,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--bot", required=True, help="Target Bot name")
     p_add.add_argument("--max-wait-hours", type=float, default=DEFAULT_MAX_WAIT_HOURS)
     p_add.add_argument("--stale-minutes", type=float, default=DEFAULT_STALE_MINUTES)
+    extra_run_flags = ["--extra-run"]
+    raw_aliases = _CFG.get("extra_run_aliases") or _CFG.get("extra_run_alias") or []
+    if isinstance(raw_aliases, str):
+        raw_aliases = [raw_aliases]
+    for alias in raw_aliases if isinstance(raw_aliases, list) else []:
+        text = str(alias or "").strip()
+        if text.startswith("--") and text not in extra_run_flags:
+            extra_run_flags.append(text)
+    p_add.add_argument(
+        *extra_run_flags,
+        dest="extra_runs",
+        action="append",
+        default=[],
+        help="Optional external pipeline run id bound to this watch (repeatable)",
+    )
+    p_add.add_argument(
+        "--require-check",
+        dest="require_checks",
+        action="append",
+        default=[],
+        help="Optional check-name pattern that must appear and pass before ready (repeatable)",
+    )
+    p_add.add_argument(
+        "--chat",
+        default=None,
+        help="Optional wake-up chat/session id; defaults to new",
+    )
     p_add.add_argument("--json", action="store_true", dest="as_json")
 
     p_rm = sub.add_parser("remove", help="Remove a CI watch for (repo, mr)")
@@ -1824,6 +2606,9 @@ def main(argv: list[str] | None = None) -> int:
             bot=args.bot,
             max_wait_hours=args.max_wait_hours,
             stale_minutes=args.stale_minutes,
+            extra_runs=args.extra_runs,
+            require_checks=args.require_checks,
+            chat=args.chat,
         )
         if args.as_json:
             sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
