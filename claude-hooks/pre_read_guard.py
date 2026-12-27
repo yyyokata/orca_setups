@@ -5,8 +5,12 @@ and same-session re-reads of unchanged large files (>6KB).
 Design constraints:
 - Pure Python stdlib, target full-process latency < 30ms.
 - Fail-open: any parse/runtime/state error returns `{}` with exit 0.
-- Allows reads when `offset`, `limit`, or `pages` is specified (still subject
-  to same-session duplicate-read detection for unchanged files > 6KB).
+- Sliced reads (`offset`/`limit`) are byte-accounted by streaming the target
+  line range; slices > 16KB are denied with a suggested smaller `limit`, except
+  `limit <= 1` or an offset past EOF (anti-deadlock / fail-open). A multi-line
+  request whose first line alone exceeds 16KB is denied with a `limit=1`
+  suggestion instead of exempting the whole slice. Still subject to
+  same-session duplicate-read detection for unchanged files > 6KB.
 - Allows binary/media/PDF/ipynb files and core agent doc filenames
   (SKILL.md, SOUL.md, MEMORY.md, AGENTS.md, CLAUDE.md).
 - Duplicate-read state: /tmp/claude-read-guard-<session_id>.json keyed by
@@ -88,6 +92,68 @@ def count_lines_fast(path: str, file_size: int) -> tuple[int, bool]:
         return est, True
     except OSError:
         return 0, True
+
+
+READ_DEFAULT_LIMIT = 2000  # Claude Code Read default when limit is omitted
+SLICE_SKIP_CHUNK = 64 * 1024
+
+
+def _as_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def measure_slice(path: str, start_line: int, max_lines: int):
+    """Stream the requested line range and account real UTF-8 bytes.
+
+    Returns (status, lines_read, total_bytes, first_line_bytes), where status
+    is "allow" or "deny". Reads are bounded to SIZE_LIMIT_BYTES + 1 per step
+    and stop immediately once the threshold is exceeded, so huge files or
+    huge single lines never get loaded into memory.
+    """
+    try:
+        with open(path, "rb") as f:
+            remaining_skip = start_line - 1
+            while remaining_skip > 0:
+                buf = f.read(SLICE_SKIP_CHUNK)
+                if not buf:
+                    return ("allow", 0, 0, 0)  # offset past EOF
+                parts = buf.split(b"\n", remaining_skip)
+                if len(parts) <= remaining_skip:
+                    remaining_skip -= len(parts) - 1
+                    continue
+                f.seek(-len(parts[remaining_skip]), os.SEEK_CUR)
+                remaining_skip = 0
+
+            first = f.readline(SIZE_LIMIT_BYTES + 1)
+            if not first:
+                return ("allow", 0, 0, 0)  # offset past EOF
+            first_line = len(first)
+            if first_line > SIZE_LIMIT_BYTES:
+                # Huge first line: do not exempt a multi-line request. The
+                # caller handles limit<=1 without measuring; a multi-line
+                # request is denied with a limit=1 suggestion without scanning
+                # the rest of the huge line or file.
+                if max_lines <= 1:
+                    return ("allow", 1, first_line, first_line)
+                return ("deny", 1, first_line, first_line)
+            total = first_line
+            lines = 1
+            while lines < max_lines:
+                budget = SIZE_LIMIT_BYTES - total + 1
+                line = f.readline(budget)
+                if not line:
+                    break
+                lines += 1
+                total += len(line)
+                if total > SIZE_LIMIT_BYTES:
+                    return ("deny", lines, total, first_line)
+                if not line.endswith(b"\n"):
+                    break  # EOF on final line without newline
+            return ("allow", lines, total, first_line)
+    except OSError:
+        return ("allow", 0, 0, 0)
 
 
 def _safe_session_id(payload: dict) -> str | None:
@@ -307,6 +373,40 @@ def main() -> int:
                 f"（例如查看文件头：`offset=1, limit=200`）。"
             )
             return _deny(reason)
+
+        # Slice rule: stream the target line range and deny only when the real
+        # byte size exceeds the threshold and a smaller limit can make progress.
+        if has_slice and pages is None:
+            off_val = offset if offset is None else _as_int(offset)
+            lim_val = limit if limit is None else _as_int(limit)
+            valid_slice = (offset is None or off_val is not None) and (
+                limit is None or lim_val is not None
+            )
+            if valid_slice:
+                max_lines = READ_DEFAULT_LIMIT if lim_val is None else lim_val
+                if max_lines > 1:
+                    start_line = off_val if off_val is not None and off_val > 1 else 1
+                    status, lines_read, total_bytes, _ = measure_slice(
+                        resolved_path, start_line, max_lines
+                    )
+                    if status == "deny" and not is_binary_file(resolved_path):
+                        avg_width = max(1, total_bytes // max(1, lines_read))
+                        suggested = max(
+                            1, (SIZE_LIMIT_BYTES * lines_read) // total_bytes
+                        )
+                        suggested = min(suggested, max_lines - 1)
+                        req = (
+                            f"offset={start_line} 起 {max_lines} 行"
+                            if limit is not None
+                            else f"offset={start_line} 起默认 {READ_DEFAULT_LIMIT} 行"
+                        )
+                        reason = (
+                            f"[pre_read_guard] 拦截大切片读取：`{base}` 的 {req} 在 {lines_read} 行内"
+                            f"累计至少 {total_bytes:,} B（超过 {SIZE_LIMIT_BYTES:,} B 阈值，"
+                            f"平均约 {avg_width:,} B/行）。请缩小切片，例如 "
+                            f"`Read(file_path=..., offset={start_line}, limit={suggested})`。"
+                        )
+                        return _deny(reason)
 
         # Duplicate-read rule: unchanged files > 6KB read again in the same
         # session with the same (path, offset, limit) are denied.
