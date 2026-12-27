@@ -1,25 +1,14 @@
-# Team Shared-Rules SSOT Index (single directory entry)
+# 全队共享规范 SSOT 索引（唯一目录入口）
 
-> Applies to the 3-bot team (**Planner / Lead / Utility**) and all dispatched workers.
-> **Pull-on-read update model**: edit files in this directory in place and the whole team sees the change. Each bot keeps only a single versionless dumb pointer in `SOUL.md` / `MEMORY.md`. Do not copy version numbers or rule summaries into bot files, and do not broadcast "rule sync" messages when a rule changes.
+> 适用范围：全队 **3 个 Bot（Planner / Lead / Utility）** 与所有 Worker。
+> **更新机制（Pull 按需现读）**：本目录下文件原地改写即全队生效；各 Bot 仅在 `SOUL.md` / `MEMORY.md` 留 1 行无版本号哑指针，**禁止在各 Bot 文档中抄写版本号或条款摘要，禁止因改规则群发「规则同步」邮件**。
 
-| File | When to read on demand |
+| 文件 | 适用场景（按需现读） |
 |---|---|
-| `model-tier-table.md` | Dual-pool budgets, model placeholders and legal `effort` red lines, A0–A5 actions, 3-bot boundaries, T0–T4 and gray-release tags |
-| `code-review-protocol.md` | 3 orthogonal Subjects × 4 Actions, L1–L3, P0–P3 and simplification discipline |
-| `production-reality-profile.md` | Online-reality profile template: the only reference for A4 probability filtering; ask the Owner one concrete question when a dimension is missing |
-| `ops-and-ci-gates.md` | Anti-deadlock hard gates, 0-Token CI observer (`ci_watch.py`), ban on LLM concurrency traffic cops, external-write authorization boundary |
-| `context-noise-rules.md` | Conversation noise reduction, rollover thresholds, Home 1-compaction new-chat rule, immediate sub-chat close |
-| `handoff-protocol.md` | Standard `<=40`-line handoff card for rollover / cross-bot / stall relay |
-| `doc-hygiene-and-ssot.md` | Three-layer fact-source boundaries, `<=8KB` per-file ceiling, versionless dumb pointers and Pull-on-read |
-
-## Companion tools
-
-The four shared tool scripts live in the repository's `ops-scripts/` directory (single source, no duplicate copies):
-
-- `ops-scripts/prep_review_pack.py` — A0 static evidence pack and pre-entry gate
-- `ops-scripts/ci_watch.py` — pluggable 0-Token CI / merge-request observer
-- `ops-scripts/extract_handoff_card.py` — zero-token handoff card extractor
-- `ops-scripts/repomap.py` — compact repository map helper
-
-In a local deployment these are commonly installed under `~/.orca/bots/shared-rules/`.
+| `model-tier-table.md` | 双池预算、模型与合法 `effort` 红线、Action（A0–A5）、3 Bot 边界、T0–T4 与灰度打标 |
+| `code-review-protocol.md` | 3 正交 Subject × 4 Action、L1–L3、P0–P3 与精简纪律；同目录 `prep_review_pack.py` 为 A0 静态证据包与准入门禁入口 |
+| `production-reality-profile.md` | 线上实际情况画像（A4 概率过滤唯一参照；缺维度时向 Owner 提 1 句问题原地补齐） |
+| `ops-and-ci-gates.md` | 防死锁硬门禁、0-Token CI 观察器（`ci_watch.py`）、严禁 LLM 当并发交警、外部写授权边界表 |
+| `context-noise-rules.md` | 对话降噪纪律、Rollover 阈值、Home 1 次压缩免请示换新、子对话即完即关 |
+| `handoff-protocol.md` | 换新 / 跨 Bot / 停滞 `≤40` 行标准交接卡格式（配套 `extract_handoff_card.py`、`repomap.py`） |
+| `doc-hygiene-and-ssot.md` | 三层事实源边界、单文件 `≤8KB` 天花板、去版本号哑指针与 Pull-on-read 更新纪律 |

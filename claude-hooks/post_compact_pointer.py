@@ -61,7 +61,7 @@ def main() -> None:
                 "(high risk of compaction-amnesia loops and cache rebuild storms). "
                 "Immediately generate a <=40-line Handoff Card "
                 "(`python3 ops-scripts/extract_handoff_card.py --jsonl <transcript_path>`) "
-                "following `orca-multi-agent/handoff-protocol.md` and roll over to a fresh chat (`--chat new`)."
+                "following `orca-multi-agent/shared-rules/handoff-protocol.md` and roll over to a fresh chat (`--chat new`)."
             )
 
         out = {

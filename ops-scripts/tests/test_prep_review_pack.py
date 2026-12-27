@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+os.environ["ORCA_LOCAL_PROFILE"] = "/nonexistent/orca-local-profile.json"
 SPEC = importlib.util.spec_from_file_location('prep_review_pack', Path(__file__).parents[1] / 'prep_review_pack.py')
 pack = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pack)

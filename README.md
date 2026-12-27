@@ -59,6 +59,7 @@ Layers:
 - **Magpie routing/cache/monitor:** local loopback gateway, dual-pool routing groups with infrastructure-layer concurrency caps and overflow, effort slot mapping, provider plugin template, Cache Guard middleware pattern, prompt-cache debugging guide, usage/quota monitoring and Windows Quota HUD.
 - **A0 0-Token automation:** deterministic cron/CLI gates, daily fact packs, canary calibration, review evidence packing and a pluggable CI/MR observer that wake an LLM only on a real delta, redline or terminal event.
 - **Session Relay:** stdlib Python 3.9+ hub with SQLite WAL, Bearer-token auth, bridge CLI, SSH tunnel supervisor and process leases for remote Orca sessions.
+- **Four-layer local-to-public sync:** private-value externalization + provider plugins, controlled-directory manifest with untracked detection, generic-template/local-instance shared-rules layering, and a zero-token auto-sync watchdog.
 
 ---
 
@@ -130,7 +131,8 @@ orca_setups/
 ├── sync.config.example.json           # Example local-sync mappings (generic placeholders)
 ├── scripts/
 │   ├── audit-public-safety.py         # Built-in generic rules + local private rules + git identity checks
-│   └── sync-from-local.py             # Copy/sanitize local sources into this repo, then audit
+│   ├── sync-from-local.py             # Mirror/transform/ignore/diff-only sync + drift/untracked check + audit
+│   └── tests/                         # stdlib unittest coverage for the sync helper
 ├── claude-hooks/                      # Claude Code context-noise hooks (Bash spooler, Read >16KB + duplicate guard, post-compact pointer) + tests
 ├── magpie/
 │   ├── quota-hud/                     # Windows quota HUD (PowerShell + VBS + icon + config example)
@@ -138,10 +140,8 @@ orca_setups/
 │   └── routing-and-cache/             # Dual-pool cap/overflow, slot mapping, bot tiering, Cache Guard, prompt-cache guide
 ├── orca-multi-agent/
 │   ├── README.md                      # 3-bot team, isolation, refresh thresholds, rollover, comms, A0-first automation
-│   ├── roles/                         # Planner / Lead / Utility role contracts (+ retired Coder redirect note)
-│   ├── shared-rules/                  # 8 canonical SSOT docs + INDEX.md versionless Pull-on-read pointer
-│   ├── handoff-protocol.md            # Redirect pointer to shared-rules/handoff-protocol.md
-│   └── model-tier-table.md            # Redirect pointer to shared-rules/model-tier-table.md
+│   ├── roles/                         # Planner / Lead / Utility role contracts
+│   └── shared-rules/                  # 8 canonical SSOT docs + INDEX.md versionless Pull-on-read pointer
 ├── relay/                             # Sanitized Session Relay hub/bridge/tunnel + tests + examples
 └── ops-scripts/
     ├── collect_daily_facts.py         # Daily usage/cost Top 10/Item-MR attribution/SSOT drift fact pack
@@ -149,7 +149,8 @@ orca_setups/
     ├── cron_cleanup_chats.py          # 6h sub-chat cleanup + stalled-loop scan cron gate
     ├── cron_canary_gate.py            # 4h canary calibration + stalled-loop cron gate
     ├── cron_daily_stage1.py           # Daily review Stage 1 local collection + parallel handoffs
-    ├── ci_watch.py                    # Generic 0-Token CI/MR observer (github + cli providers)
+    ├── cron_sync_setups.py            # Layer-4 zero-token auto-sync watchdog (default dry-run; cron --live)
+    ├── ci_watch.py                    # Generic 0-Token CI/MR observer (github + cli providers + plugin dir)
     ├── prep_review_pack.py            # Read-only BASE..HEAD review evidence + pre-entry gate
     ├── extract_handoff_card.py        # Zero-token <=40-line Handoff Card extractor from .jsonl
     ├── repomap.py                     # Zero-LLM pure-stdlib repository symbol map (--budget-tokens)
@@ -186,8 +187,8 @@ Generic Magpie custom provider plugin skeleton.
 - `README.md`: 3-bot division (Planner / Lead / Utility), why the standalone Coder bot was retired, Home vs `--chat new` isolation, quantitative Home refresh thresholds, cross-bot communication, milestone rollover, cleanup and A0-first automation.
 - `shared-rules/INDEX.md`: versionless dumb-pointer entry point for the 8 canonical SSOT documents (Pull-on-read; edit in place, never mass-sync rules by chat/email):
   - `model-tier-table.md`, `code-review-protocol.md`, `production-reality-profile.md`, `ops-and-ci-gates.md`, `context-noise-rules.md`, `handoff-protocol.md`, `doc-hygiene-and-ssot.md`.
-- `roles/*.SOUL.md`: reusable role contracts for Planner, Lead and Utility; `roles/coder.SOUL.md` is a retired redirect note.
-- `model-tier-table.md` and `handoff-protocol.md`: redirect pointers to the canonical `shared-rules/` files.
+  - `production-reality-profile.md` is a generic public framework template; keep the concrete local instance private and mark it `ignore` in `sync.config.local.json` so local edits neither leak nor report false drift.
+- `roles/*.SOUL.md`: reusable role contracts for Planner, Lead and Utility.
 - Quick start: read [`shared-rules/INDEX.md`](orca-multi-agent/shared-rules/INDEX.md), then copy role files into your Orca bot configuration and replace placeholders.
 
 ### 3.5 `relay/`
@@ -213,7 +214,8 @@ Zero-token stdlib scripts following the A0-first pattern (deterministic gate fir
 - `collect_daily_facts.py`: parses Magpie `usage.jsonl`, aggregates calls/errors/tokens/cache/cost/TTFT/sessions/hourly breakdown, reconciles Item/MR primary attribution and unit cost, scans 3-Bot SSOT dumb-pointer drift, optionally reads Orca bot state/tags, writes a Markdown fact pack. Configure via CLI flags or env vars (`MAGPIE_USAGE_PATH`, `MAGPIE_CLI`, `ORCA_CLI`, `REVIEW_BOTS`, `--bot-dir`, etc.).
 - `calibrate_canary.py`: periodic read-only health check on observation-window end, overall cache hit rate and model error rate, with rotated archive support; prints `STATUS=OK` + `NO_REPLY` when healthy, details when alerting.
 - `cron_cleanup_chats.py`, `cron_canary_gate.py`, `cron_daily_stage1.py`: 0-Token cron gates with cron-safe env scrubbing, non-blocking `flock`, dry-run default, `--live` opt-in, stalled-loop alerting and dedupe.
-- `ci_watch.py`: generic CI/MR observer with `github` and `cli` providers, replacing `--once` LLM polling; `add`/`remove`/`list`/`poll`.
+- `ci_watch.py`: generic CI/MR observer with built-in `github` and `cli` providers plus external plugin auto-loading (`~/.orca/local-providers/ci_watch_*.py`, override `ORCA_CI_WATCH_PROVIDERS_DIR`), replacing `--once` LLM polling; `add`/`remove`/`list`/`poll`.
+- `cron_sync_setups.py`: Layer-4 zero-token auto-sync watchdog; default `--dry-run`, cron `--live`, flock, clean-`main` guard, drift check, light tests + audit + git identity gate, rollback and utility-bot handoff on anomalies, optional `--notify-on-push` (default off).
 - `prep_review_pack.py`: read-only `BASE..HEAD` review evidence pack (`<=12 KB`) and pre-entry gate; `extract_handoff_card.py`: `<=40`-line handoff card from `.jsonl`; `repomap.py`: budgeted symbol map.
 - Quick start:
 
@@ -230,7 +232,21 @@ See [`ops-scripts/README.md`](ops-scripts/README.md) for the full script table, 
 
 ## 4. Sync workflow and security gates
 
-Local working copies may contain real usernames, internal paths, platform names, personal identifiers or bridge-specific integration code that must not be published. This repository uses a **sync-from-local + two-layer audit** workflow.
+Local working copies may contain real usernames, internal paths, platform names, personal identifiers or bridge-specific integration code that must not be published. This repository uses a **four-layer local-to-public sync architecture** plus a two-layer audit.
+
+### 4.0 Four-layer sync architecture
+
+1. **Layer 1 — private-value externalization and provider plugin decoupling.**
+   Machine-specific values live in `~/.orca/local-profile.json` (override with `ORCA_LOCAL_PROFILE`); generic scripts read it with safe defaults equivalent to production. `ci_watch.py` keeps a generic core (byte-identical local/public via `mirror`) with built-in `github`/`cli` providers and auto-loads external plugins from `~/.orca/local-providers/ci_watch_*.py` (override `ORCA_CI_WATCH_PROVIDERS_DIR`). Internal CI adapters stay in the private plugin directory and register through the plugin interface; public docs only describe the interface. Hand-maintained files that cannot be safely regenerated (currently only the Windows runtime `magpie/quota-hud/quota-hud.ps1`) use `diff-only` with an explicit `reason`; an optional `acceptedSourceSha256` records an acknowledged baseline so known differences do not alert forever while new local changes still surface.
+2. **Layer 2 — controlled-directory manifest and `UNTRACKED` detection.**
+   `scripts/sync-from-local.py` supports `mirror` (byte-exact copy), `transform` (deterministic literal/regex rules, global plus per-file override), `ignore` (explicit private/temp files) and legacy `diff-only`. `watched_dirs` declares local directories to scan; `default_ignore` plus per-dir/top-level `ignore` suppress caches, logs, local configs and private tests. Any regular file under a watched directory that is not registered in `files`/`mappings` or ignored is reported as `untracked`. `--check-drift --json` reports `changed` by mode, `diff_only_changed`, `untracked`, `missing` and `ok`; `--strict-untracked` returns exit `2` when untracked files exist.
+3. **Layer 3 — shared-rules generic-template / local-instance layering.**
+   The seven pure methodology docs under `shared-rules/` are mapped with `mirror` or deterministic `transform` so in-place edits to the local shared rules auto-sync. `production-reality-profile.md` is deliberately split: the public repo keeps a generic framework template, while the concrete local business instance stays in the private local directory and is registered as `ignore`. This prevents private business facts from leaking and prevents false drift reports.
+4. **Layer 4 — zero-token auto-sync watchdog.**
+   `ops-scripts/cron_sync_setups.py` (mirrored from the utility bot's scripts) runs from cron with `--live` (default `--dry-run`). It acquires a non-blocking `flock`, uses a safe `PATH`, scrubs parent `ORCA_*` session variables and verifies a clean worktree on `main` with `HEAD == origin/main`. It runs `sync-from-local.py --check-drift --json`:
+   - no changes -> silent `rc=0`;
+   - `untracked`, `diff_only_changed` or `missing` -> no auto-push; wake the utility bot with a manual-review handoff;
+   - only known `mirror`/`transform` changes -> run sync; require a real git diff; run the light suites (`claude-hooks/tests`, `ops-scripts/tests`, `scripts/tests`, `relay/tests` + `py_compile`), `scripts/audit-public-safety.py`, and git identity check; any failure rolls back (`git checkout -- .` + `git clean -fd`, preserving gitignored local config) and wakes the utility bot; success commits `chore(sync): auto-sync sanitized local setups (...)` and pushes `origin main` (never force-push), then verifies local and remote SHA match. Post-push notification is opt-in via `--notify-on-push` (default off).
 
 ### 4.1 One-time setup
 
@@ -239,12 +255,14 @@ git config core.hooksPath .githooks
 chmod +x .githooks/pre-commit scripts/audit-public-safety.py scripts/sync-from-local.py
 ```
 
-Local-only files (all gitignored):
+Local-only files (all gitignored, plus private runtime locations):
 
-| File | Purpose |
+| File / location | Purpose |
 | --- | --- |
-| `sync.config.local.json` | Real source-to-repo mappings and sanitization replacements for this machine |
+| `sync.config.local.json` | Real source-to-repo manifest (`files`, `watched_dirs`, `ignore`, replacements, diff-only reasons) for this machine |
 | `.safety-rules.local.json` | Private literals/regexes + allowed git identities for this machine |
+| `~/.orca/local-profile.json` | Machine-specific profile consumed by generic scripts (env `ORCA_LOCAL_PROFILE` override) |
+| `~/.orca/local-providers/ci_watch_*.py` | Private `ci_watch.py` provider plugins (env `ORCA_CI_WATCH_PROVIDERS_DIR` override) |
 | `magpie/quota-hud/quota-hud.config.json` | Local HUD provider config |
 | `magpie/provider-plugin-template/magpie-custom-provider-template/config.json` | Local plugin config |
 
@@ -287,34 +305,38 @@ The pre-commit hook runs the staged audit automatically. Do not bypass it with `
 
 ### 4.3 Sync from local sources
 
-`sync.config.example.json` shows the mapping schema:
+`sync.config.example.json` shows the version-2 manifest schema:
 
-- `mappings[]` with `source`, `target`, `kind` (`file` or `dir`), optional `mode` (`sync` default, or `diff-only`), optional `include` / `exclude` globs, optional per-mapping `replacements` and `extraReplacements`.
-  - `mode: "sync"` redacts and writes matching files into the repository (use for directly mirrorable sources such as code or binary assets that only need redaction).
-  - `mode: "diff-only"` (alias `compare-only`) redacts and reports differences for comparison only; it never writes to the worktree. Use it for hand-abstracted or template-parameterized files (for example `quota-hud.ps1`, `ops-scripts/*.py`, or `shared-rules/*.md`) so a raw local mirror cannot overwrite repository-side generalizations.
-- The example config includes mappings for the relay source, Windows Quota HUD, custom provider plugin template, utility-bot ops scripts, global Claude hooks (`hooks-source`, sync for `pre_read_guard.py`/`pre_bash_guard.py`/`tests/**`), and shared-rules docs (`shared-rules-docs`, diff-only). Local-only configs can add machine-specific cron script and bot paths without committing them.
-- `replacements[]`: `{ "mode": "literal" | "regex", "find": "...", "replace": "...", "flags": "..." }` applied to copied text; replacement statistics are reported.
+- `files[]` (preferred; legacy `mappings[]` is still accepted and defaults to `transform`): `source`, optional `target`, `kind` (`file`/`dir`/`auto`), `mode` (`mirror` / `transform` / `ignore` / `diff-only`; legacy `sync` maps to `transform`), optional `include` / `exclude`, optional per-file `replacements` (`true`/`false`/rule list) and `extraReplacements`, optional `reason` and `acceptedSourceSha256`.
+  - `mirror`: byte-exact copy, no replacement rules.
+  - `transform`: deterministic literal/regex replacements from global `replacements[]` plus per-file overrides.
+  - `ignore`: explicitly registers a private/temp source so it is neither copied nor reported as untracked.
+  - `diff-only` (alias `compare-only`): compares the transformed copy with the tracked target and reports drift, but never writes. Use it only for hand-maintained files (currently `quota-hud.ps1`), with a `reason`; `acceptedSourceSha256` can acknowledge a known baseline.
+- `watched_dirs[]`: local directories scanned for `untracked` files (`path`, optional `name`, optional `ignore` globs). Top-level `ignore[]` accepts globs, paths or objects with `reason`; `default_ignore[]` adds default cache/log/local-config globs.
+- Global `replacements[]`: `{ "mode": "literal" | "regex", "from"/"pattern": "...", "to": "...", "flags": "..." }`; replacement statistics are reported.
 - `audit.rules`: path to local rules file (default `.safety-rules.local.json`).
 
 Commands:
 
 ```bash
-# Dry run: copy sync-mode mappings to a temporary directory, apply redactions,
-# audit, and show diff previews (including diff-only mappings); does not touch
-# the worktree or git index.
+# Read-only drift + untracked check; --strict-untracked returns exit 2 if any untracked file exists.
+python3 scripts/sync-from-local.py --config sync.config.local.json --check-drift --json
+python3 scripts/sync-from-local.py --config sync.config.local.json --check-drift --strict-untracked
+
+# Dry run: plan and audit on a temporary copy; does not touch the worktree or git index.
 python3 scripts/sync-from-local.py --config sync.config.local.json --dry-run
 
-# Real sync: write only mode="sync" mappings, skip diff-only mappings with a
-# report, then force the public-safety audit. Non-zero audit blocks; then prints
-# git status/diff stats.
+# Real sync: write mirror/transform changes, skip diff-only, pre-audit temp copy,
+# post-audit repository, roll back written files on audit failure, then print git summary.
 python3 scripts/sync-from-local.py --config sync.config.local.json
 ```
 
 Safety properties:
 
 - Dry run never modifies the repository worktree; its temporary audit covers the repository plus only mappings that would actually be written (diff-only mappings are skipped).
-- Real sync writes only `mode: "sync"` mappings; `mode: "diff-only"` mappings are reported and skipped so hand-maintained files cannot regress.
-- Real sync audits the resulting files and refuses to leave unsafe content silently; it never creates commits and never pushes.
+- Real sync audits the planned result on a temporary copy before writing, then audits the repository and any new targets after writing; failures roll back written files and block commit/push.
+- Real sync never creates commits and never pushes.
+- `--check-drift` is read-only; `--strict-untracked` makes new unregistered files a distinct exit code (`2`) for automation.
 - Always review `git diff` and the audit output before committing.
 - `.safety-rules.local.json`, `sync.config.local.json`, runtime state, logs, databases, `.env` files, local plugin/HUD configs and Python caches are ignored by `.gitignore` and must never be force-added.
 
@@ -325,7 +347,7 @@ Before any push (only after explicit confirmation from the repository maintainer
 1. `python3 scripts/audit-public-safety.py` exits `0` with local rules and git identity checks enabled.
 2. `git log --all -p` contains no sensitive terms, internal domains, company emails or real identifiers.
 3. `git ls-files` contains none of the local-only configs.
-4. `python3 scripts/sync-from-local.py --config sync.config.local.json --dry-run` exits `0` and leaves `git status` unchanged.
+4. `python3 scripts/sync-from-local.py --config sync.config.local.json --check-drift --strict-untracked` exits `0` (`changed=0`, `untracked=0`), and `--dry-run` exits `0` leaving `git status` unchanged.
 5. No secrets or credentials were ever committed; if one was, rotate it and rewrite history before pushing.
 6. Remote `origin` points to the intended public repository, and pushing is performed only when explicitly authorized.
 
@@ -338,7 +360,7 @@ Before any push (only after explicit confirmation from the repository maintainer
 3. Configure local identity and hooks (`git config core.hooksPath .githooks`), install `claude-hooks/`, and create gitignored local configs from the examples.
 4. Run the audit and dry-run sync before committing; commit locally; do not push until the maintainer confirms.
 5. For remote sessions, set up [`relay/`](relay/README.md) with your own hub/tunnel environment and secrets.
-6. Schedule the A0 0-Token jobs in [`ops-scripts/`](ops-scripts/README.md) for daily KPI facts, sub-chat cleanup, canary calibration and CI observation; run all unit tests before publishing.
+6. Schedule the A0 0-Token jobs in [`ops-scripts/`](ops-scripts/README.md) for daily KPI facts, sub-chat cleanup, canary calibration, CI observation and the Layer-4 sync watchdog; run all unit tests before publishing.
 
 ---
 

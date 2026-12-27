@@ -15,6 +15,7 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
+os.environ["ORCA_LOCAL_PROFILE"] = "/nonexistent/orca-local-profile.json"
 
 import cron_canary_gate as canary  # noqa: E402
 import cron_cleanup_chats as cleanup  # noqa: E402

@@ -31,25 +31,53 @@ import time
 from collections import defaultdict
 from typing import Any, Callable
 
-HOME = os.path.expanduser("~")
-ORCA_ROOT = os.environ.get("ORCA_ROOT", os.path.join(HOME, ".orca"))
-UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "utility"))
+
+
+def _load_local_profile() -> dict[str, Any]:
+    path = os.environ.get("ORCA_LOCAL_PROFILE") or os.path.expanduser("~/.orca/local-profile.json")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_CFG = _PROFILE.get("canary") if isinstance(_PROFILE.get("canary"), dict) else {}
+_BOTS_MAP = _PROFILE.get("bots") if isinstance(_PROFILE.get("bots"), dict) else {}
+
+HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
+ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca"))
+UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR") or str(_PROFILE.get("utility_bot_dir") or os.path.join(ORCA_ROOT, "bots", "utility"))
 DEFAULT_LOG_FILE = os.environ.get(
     "ORCA_CANARY_GATE_LOG",
-    os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-canary.log"),
+    str(_CFG.get("log_file") or os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-canary.log")),
 )
 DEFAULT_LOCK_FILE = "/tmp/orca-cron-canary-gate.lock"
 DEFAULT_STALLED_DEDUPE_FILE = "/tmp/orca-cron-stalled-dedupe.json"
 STALLED_DEDUPE_WINDOW_S = 20 * 60
 CALIBRATE_SCRIPT = os.environ.get(
     "CALIBRATE_CANARY_SCRIPT",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibrate_canary.py"),
+    str(_CFG.get("calibrate_script") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibrate_canary.py")),
 )
 STALL_SCRIPT = os.environ.get(
     "STALL_DETECTOR_SCRIPT",
-    os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py"),
+    str(_CFG.get("stall_script") or os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")),
 )
-SOURCE_TAG = "cron_canary_gate.py"
+SOURCE_TAG = str(_CFG.get("source_tag") or "cron_canary_gate.py")
+PLANNER_BOT = str(_BOTS_MAP.get("planner") or "planner")
+UTILITY_BOT = str(_BOTS_MAP.get("utility") or "utility")
+PLANNER_ADDR = f"bot:{PLANNER_BOT}"
+UTILITY_ADDR = f"bot:{UTILITY_BOT}"
+PRIMARY_POOL_MATCH = str(_CFG.get("primary_pool_match") or "primary-pool")
+METRIC_KEY = str(_CFG.get("metric_key") or "primaryPoolUsd4h")
+SPEND_CATEGORY = str(_CFG.get("spend_category") or "primary_pool_spend")
+SPEND_LABEL = str(_CFG.get("spend_label") or "primary-pool")
+LOG_METRIC_LABEL = str(_CFG.get("log_metric_label") or "primary_pool_4h")
+CALIBRATE_ARGS = list(_CFG.get("calibrate_args") if isinstance(_CFG.get("calibrate_args"), list) else ["--verbose"])
 ORCA_FROM_HANDLE = "cron-canary-gate"
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -64,15 +92,15 @@ def _parse_obs_end(raw: str | None) -> dt.datetime | None:
         return None
 
 
-OBS_END_CST = _parse_obs_end(os.environ.get("CANARY_OBS_END"))
+OBS_END_CST = _parse_obs_end(_CFG.get("obs_end") or os.environ.get("CANARY_OBS_END"))
 
 CACHE_HIT_MIN_PCT = 90.0
 CACHE_HIT_MIN_CALLS = 50
 ERR_RATE_MAX_PCT = 3.0
 ERR_RATE_MIN_CALLS = 20
-PRIMARY_POOL_4H_MAX_USD = 15.0
+PRIMARY_POOL_4H_MAX_USD = float(_CFG.get("max_usd") if _CFG.get("max_usd") is not None else 15.0)
 
-# G1-G4 promotion thresholds per model-tier-table.md
+# G1-G4 promotion thresholds per shared-rules/model-tier-table.md
 G_THRESHOLDS = {
     "G1": {"min_total": 6, "min_arms": 1, "min_per_arm": 0},
     "G2": {"min_total": 10, "min_arms": 1, "min_per_arm": 0},
@@ -181,7 +209,7 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
         "rawAlerts": [],
         "models": [],
         "buckets": {},
-        "primaryPoolUsd4h": None,
+        METRIC_KEY: None,
     }
 
     section = "header"
@@ -271,11 +299,11 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
                 in_accounts = False
                 in_models = False
                 continue
-            if in_accounts and low.startswith("primary-pool"):
+            if in_accounts and low.startswith(PRIMARY_POOL_MATCH):
                 mu = USD_RE.search(line)
                 if mu:
                     primary_account_usd = (primary_account_usd or 0.0) + float(mu.group(1))
-            elif in_models and low.startswith("primary-pool/"):
+            elif in_models and low.startswith(PRIMARY_POOL_MATCH + "/"):
                 mu = USD_RE.search(line)
                 if mu:
                     saw_primary_model = True
@@ -285,9 +313,9 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
         raise RuntimeError("calibrate_canary.py output missing required STATUS/NOW header")
 
     if primary_account_usd is not None:
-        parsed["primaryPoolUsd4h"] = round(primary_account_usd, 3)
+        parsed[METRIC_KEY] = round(primary_account_usd, 3)
     elif saw_primary_model:
-        parsed["primaryPoolUsd4h"] = round(primary_models_usd, 3)
+        parsed[METRIC_KEY] = round(primary_models_usd, 3)
 
     for bucket, arms in bucket_arms.items():
         dedup = {arm: max(counts["direct"], counts["patrol"]) for arm, counts in arms.items()}
@@ -353,12 +381,12 @@ def evaluate_canary_redlines(
                 }
             )
 
-    primary_usd = metrics.get("primaryPoolUsd4h")
+    primary_usd = metrics.get(METRIC_KEY)
     if primary_usd is not None and float(primary_usd) > PRIMARY_POOL_4H_MAX_USD:
         triggers.append(
             {
-                "category": "primary_pool_spend",
-                "detail": f"primary-pool 近4h消耗异常：${float(primary_usd):.2f}（红线 >${PRIMARY_POOL_4H_MAX_USD:.0f}/4h）",
+                "category": SPEND_CATEGORY,
+                "detail": f"{SPEND_LABEL} 近4h消耗异常：${float(primary_usd):.2f}（红线 >${PRIMARY_POOL_4H_MAX_USD:.0f}/4h）",
             }
         )
 
@@ -383,7 +411,7 @@ def format_stalled_alert_body(report: dict[str, Any], source_tag: str, now_str: 
         f"扫描时间：{now_str}（Asia/Shanghai）",
         f"扫描 Waiting Item 数：{report.get('scannedWaitingItems', 0)}，命中异常数：{len(findings)}",
         "",
-        "以下为 4h 灰度校正门控顺带检出的 0-Token 空转死锁 / 守护异常明细，请planner介入核查并解锁（本脚本严格只读，未改代码、未删任务）：",
+        f"以下为 4h 灰度校正门控顺带检出的 0-Token 空转死锁 / 守护异常明细，请{PLANNER_BOT}介入核查并解锁（本脚本严格只读，未改代码、未删任务）：",
         "",
     ]
     for idx, f in enumerate(findings, 1):
@@ -429,10 +457,10 @@ def format_canary_alert_body(
     stalled_count: int,
     now_str: str,
 ) -> str:
-    primary_str = f"${metrics['primaryPoolUsd4h']:.2f}" if metrics.get("primaryPoolUsd4h") is not None else "N/A"
+    primary_str = f"${metrics[METRIC_KEY]:.2f}" if metrics.get(METRIC_KEY) is not None else "N/A"
     lines = [
         f"来源：`{SOURCE_TAG}` · 时间：{now_str} CST",
-        f"近 4h 概览：calls={metrics['windowCalls']} · cache_hit={metrics['overallHitPct']:.2f}% · primary-pool={primary_str} · 空转异常={stalled_count}",
+        f"近 4h 概览：calls={metrics['windowCalls']} · cache_hit={metrics['overallHitPct']:.2f}% · {SPEND_LABEL}={primary_str} · 空转异常={stalled_count}",
         "",
         "命中红线：",
     ]
@@ -586,7 +614,7 @@ def execute_canary_gate(
                 if live:
                     sent, detail = send_handoff(
                         orca_bin,
-                        "bot:planner",
+                        PLANNER_ADDR,
                         "空转死锁告警（4h校正扫描）",
                         body,
                         new_chat=True,
@@ -606,7 +634,7 @@ def execute_canary_gate(
         summary["errors"].append(f"stalled_scan: {exc}")
 
     # 2. Run calibrate_canary.py
-    rc_c, out_c, err_c = cmd_runner([sys.executable, CALIBRATE_SCRIPT, "--verbose"], timeout=90, env=run_env)
+    rc_c, out_c, err_c = cmd_runner([sys.executable, CALIBRATE_SCRIPT, *CALIBRATE_ARGS], timeout=90, env=run_env)
     if rc_c != 0:
         summary["ok"] = False
         summary["errors"].append(
@@ -634,7 +662,7 @@ def execute_canary_gate(
         if live:
             sent, detail = send_handoff(
                 orca_bin,
-                "bot:utility",
+                UTILITY_ADDR,
                 "4h 灰度校正命中红线告警",
                 alert_body,
                 new_chat=False,
@@ -651,7 +679,7 @@ def execute_canary_gate(
 
 def format_log_entry(summary: dict[str, Any]) -> str:
     m = summary.get("metrics") or {}
-    primary = m.get("primaryPoolUsd4h")
+    primary = m.get(METRIC_KEY)
     primary_s = f"${primary:.3f}" if primary is not None else "N/A"
     bucket_s = (
         ", ".join(
@@ -663,7 +691,7 @@ def format_log_entry(summary: dict[str, Any]) -> str:
     lines = [
         f"[{summary['timestamp']}] [cron_canary_gate] mode={summary['mode']} ok={summary['ok']} "
         f"calls={m.get('windowCalls', 'N/A')} hit={m.get('overallHitPct', 'N/A')}% "
-        f"primary_pool_4h={primary_s} buckets=({bucket_s}) "
+        f"{LOG_METRIC_LABEL}={primary_s} buckets=({bucket_s}) "
         f"triggers={len(summary.get('canaryTriggers') or [])} canary_alert_sent={summary['canaryAlertSent']} "
         f"stalled={summary['stalledFindings']} stalled_alert_sent={summary['stalledAlertSent']}"
     ]

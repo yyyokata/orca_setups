@@ -27,22 +27,40 @@ import tempfile
 import time
 from typing import Any, Callable
 
-HOME = os.path.expanduser("~")
-ORCA_ROOT = os.environ.get("ORCA_ROOT", os.path.join(HOME, ".orca"))
-UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "utility"))
-DEFAULT_BOTS = ["utility", "planner", "lead"]
+
+
+def _load_local_profile() -> dict[str, Any]:
+    path = os.environ.get("ORCA_LOCAL_PROFILE") or os.path.expanduser("~/.orca/local-profile.json")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_CFG = _PROFILE.get("cleanup") if isinstance(_PROFILE.get("cleanup"), dict) else {}
+_BOTS_MAP = _PROFILE.get("bots") if isinstance(_PROFILE.get("bots"), dict) else {}
+
+HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
+ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca"))
+UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR") or str(_PROFILE.get("utility_bot_dir") or os.path.join(ORCA_ROOT, "bots", "utility"))
+DEFAULT_BOTS = list(_CFG.get("default_bots") or ["utility", "planner", "lead"])
 DEFAULT_LOG_FILE = os.environ.get(
     "ORCA_CLEANUP_LOG",
-    os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-cleanup.log"),
+    str(_CFG.get("log_file") or os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-cleanup.log")),
 )
 DEFAULT_LOCK_FILE = "/tmp/orca-cron-cleanup-chats.lock"
 DEFAULT_STALLED_DEDUPE_FILE = "/tmp/orca-cron-stalled-dedupe.json"
 STALLED_DEDUPE_WINDOW_S = 20 * 60
 STALL_SCRIPT = os.environ.get(
     "STALL_DETECTOR_SCRIPT",
-    os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py"),
+    str(_CFG.get("stall_script") or os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")),
 )
-SOURCE_TAG = "cron_cleanup_chats.py"
+SOURCE_TAG = str(_CFG.get("source_tag") or "cron_cleanup_chats.py")
 ORCA_FROM_HANDLE = "cron-cleanup-gate"
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -66,7 +84,8 @@ CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
 RUN_SUFFIX_RE = re.compile(r"^(?P<base>.+?)\s+run\s+(?P<num>\d+)\s*$", re.IGNORECASE)
 HOURLY_BROADCAST_RE = re.compile(r"^\d{2}:00\s+全队事务播报")
 TIER_TAG_RE = re.compile(r"\[(?:tier|review):[^\]]+\]", re.IGNORECASE)
-BOT_PREFIX_RE = re.compile(r"^(?:utility|planner|lead|worker|your owner's agent)\s*:\s*", re.IGNORECASE)
+_BOT_PREFIX_NAMES = [str(x) for x in (_CFG.get("bot_prefix_names") or ["utility", "planner", "lead", "worker", "your owner's agent"])]
+BOT_PREFIX_RE = re.compile(r"^(?:" + "|".join(re.escape(x) for x in _BOT_PREFIX_NAMES) + r")\s*:\s*", re.IGNORECASE)
 ITEM_REF_RE = re.compile(r"\bitem\s*[:#]?\s*(\d+)\b", re.IGNORECASE)
 MR_BANG_RE = re.compile(r"(?:^|[^\w])!(\d{2,6})\b")
 MR_WORD_RE = re.compile(r"\bMR\s*#?\s*(\d{2,6})\b", re.IGNORECASE)
@@ -83,7 +102,10 @@ BOT_SYNC_KEYWORDS = (
     "复盘事实征集",
     "轻量同步",
 )
-OWNER_BOTS = {"utility", "planner"}
+OWNER_BOTS = set(str(x) for x in (_CFG.get("owner_bots") or ["utility", "planner"]))
+INTERNAL_COLLAB_BOTS = set(str(x) for x in (_CFG.get("internal_collab_bots") or ["lead", "worker"]))
+PLANNER_BOT = str(_BOTS_MAP.get("planner") or "planner")
+PLANNER_ADDR = f"bot:{PLANNER_BOT}"
 OWNER_PROSE_HINTS = ("我", "你", "一下", "么", "吗", "？", "?", "吧", "说来", "好奇", "刚才", "咱们")
 
 
@@ -511,7 +533,7 @@ def classify_bot_chats(
         if cid in old_periodic_ids:
             close_rule = "rule1_old_periodic_run"
         elif cid not in latest_periodic_ids and age_ms >= BOT_COLLAB_IDLE_MS:
-            if bot in ("lead", "worker"):
+            if bot in INTERNAL_COLLAB_BOTS:
                 close_rule = "rule2_bot_internal_collab_15m"
             else:
                 if title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS):
@@ -555,7 +577,7 @@ def format_stalled_alert_body(report: dict[str, Any], source_tag: str, now_str: 
         f"扫描时间：{now_str}（Asia/Shanghai）",
         f"扫描 Waiting Item 数：{report.get('scannedWaitingItems', 0)}，命中异常数：{len(findings)}",
         "",
-        "以下为 0-Token 空转死锁 / 守护异常扫描命中的结构化明细，请planner介入核查并解锁（本脚本严格只读，未改代码、未删任务，且已自动保护所有命中会话不予清理）：",
+        f"以下为 0-Token 空转死锁 / 守护异常扫描命中的结构化明细，请{PLANNER_BOT}介入核查并解锁（本脚本严格只读，未改代码、未删任务，且已自动保护所有命中会话不予清理）：",
         "",
     ]
     for idx, f in enumerate(findings, 1):
@@ -789,7 +811,7 @@ def execute_cleanup(
             if live:
                 sent, detail = send_handoff(
                     orca_bin,
-                    "bot:planner",
+                    PLANNER_ADDR,
                     "空转死锁告警（6h长期巡检）",
                     alert_body,
                     new_chat=True,

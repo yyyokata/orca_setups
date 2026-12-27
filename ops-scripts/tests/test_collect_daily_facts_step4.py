@@ -1,10 +1,12 @@
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+os.environ["ORCA_LOCAL_PROFILE"] = "/nonexistent/orca-local-profile.json"
 SPEC = importlib.util.spec_from_file_location(
     "collect_daily_facts", Path(__file__).parents[1] / "collect_daily_facts.py"
 )

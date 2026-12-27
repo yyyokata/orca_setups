@@ -66,6 +66,7 @@ import argparse
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -74,16 +75,42 @@ import sys
 import tempfile
 from typing import Any, Callable
 
-HOME = os.path.expanduser("~")
-ORCA_ROOT = os.environ.get("ORCA_ROOT", os.path.join(HOME, ".orca"))
+
+def _load_local_profile() -> dict[str, Any]:
+    path = os.environ.get("ORCA_LOCAL_PROFILE") or os.path.expanduser("~/.orca/local-profile.json")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_CFG = _PROFILE.get("ci_watch") if isinstance(_PROFILE.get("ci_watch"), dict) else {}
+HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
+ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca"))
 
 DEFAULT_STATE_FILE = os.environ.get(
-    "CI_WATCH_STATE_FILE", os.path.join(ORCA_ROOT, "state", "ci-watch.json")
+    "CI_WATCH_STATE_FILE",
+    str(_CFG.get("state_file") or os.path.join(ORCA_ROOT, "state", "ci-watch.json")),
 )
 DEFAULT_LOCK_FILE = "/tmp/orca-ci-watch.lock"
 DEFAULT_LOG_FILE = os.environ.get(
-    "CI_WATCH_LOG_FILE", os.path.join(ORCA_ROOT, "state", "ci-watch.log")
+    "CI_WATCH_LOG_FILE",
+    str(_CFG.get("log_file") or os.path.join(ORCA_ROOT, "state", "ci-watch.log")),
 )
+DEFAULT_PROVIDER = str(_CFG.get("default_provider") or "github")
+PROBE_EVENT_PREFIX = str(_CFG.get("probe_event_prefix") or "probe")
+PROBE_STATE_PREFIX = str(_CFG.get("probe_state_prefix") or "probe")
+PROBE_LABEL = str(_CFG.get("probe_label") or "Provider")
+MR_SEP = str(_CFG.get("mr_separator") or "#")
+PROVIDER_PLUGINS_DIR = os.environ.get("ORCA_CI_WATCH_PROVIDERS_DIR") or str(
+    _CFG.get("provider_plugins_dir") or os.path.expanduser("~/.orca/local-providers")
+)
+EXTRA_ENV = _CFG.get("extra_env") if isinstance(_CFG.get("extra_env"), dict) else {}
 
 DEFAULT_MAX_WAIT_HOURS = 5.0
 DEFAULT_STALE_MINUTES = 45.0
@@ -192,6 +219,8 @@ def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
     if not os.path.exists(orca_bin):
         orca_bin = "orca"
     env["ORCA_CLI_COMMAND"] = orca_bin
+    for k, v in EXTRA_ENV.items():
+        env.setdefault(str(k), str(v))
 
     if strip_session_id:
         for key in list(env.keys()):
@@ -422,6 +451,8 @@ def add_watch(
             "last_error": None,
             "last_probe_check_at": None,
             "last_probe_summary": None,
+            "last_bits_check_at": None,
+            "last_bits_summary": None,
         }
         state["watches"][key] = entry
         return {
@@ -931,18 +962,56 @@ def load_provider_config(config_ref: str | None) -> dict[str, Any]:
     return data
 
 
+def _load_provider_registry() -> dict[str, type]:
+    registry: dict[str, type] = {
+        "github": GitHubProvider,
+        "cli": CliProvider,
+    }
+    plugin_dir = PROVIDER_PLUGINS_DIR
+    if plugin_dir and os.path.isdir(plugin_dir):
+        for filename in sorted(os.listdir(plugin_dir)):
+            if not (filename.startswith("ci_watch_") and filename.endswith(".py")):
+                continue
+            path = os.path.join(plugin_dir, filename)
+            try:
+                mod_name = f"_ci_watch_plugin_{re.sub(r'[^A-Za-z0-9_]', '_', filename[:-3])}"
+                spec = importlib.util.spec_from_file_location(mod_name, path)
+                if spec is None or spec.loader is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+            except Exception:
+                continue
+            providers = getattr(mod, "PROVIDERS", None)
+            if isinstance(providers, dict):
+                for key, cls in providers.items():
+                    if isinstance(key, str) and callable(cls):
+                        registry[key.strip().lower()] = cls
+            register = getattr(mod, "register", None)
+            if callable(register):
+                try:
+                    register(registry)
+                except Exception:
+                    pass
+    return registry
+
+
 def build_provider(
     provider_name: str | None = None,
     config_ref: str | None = None,
 ) -> BaseProvider:
     config = load_provider_config(config_ref)
-    name = provider_name or config.get("provider") or os.environ.get("CI_WATCH_PROVIDER") or "github"
+    name = provider_name or config.get("provider") or os.environ.get("CI_WATCH_PROVIDER") or DEFAULT_PROVIDER
     name = str(name).strip().lower()
-    if name == "github":
-        return GitHubProvider(config)
-    if name == "cli":
-        return CliProvider(config)
-    raise ValueError(f"unknown CI provider '{name}': expected 'github' or 'cli'")
+    registry = _load_provider_registry()
+    if name in registry:
+        cls = registry[name]
+        try:
+            return cls(config)
+        except TypeError:
+            return cls()
+    known = ", ".join(sorted(registry))
+    raise ValueError(f"unknown CI provider '{name}': expected one of {known}")
 
 
 def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
@@ -1014,6 +1083,10 @@ def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
         "running_required": running_required,
         "passed_required": passed_required,
         "unknown_required": unknown_required,
+        "failed_count_meta": int(data.get("failed_count_meta") or 0),
+        "failed_names_meta": list(data.get("failed_names_meta") or []),
+        "merge_reason_detail": str(data.get("merge_reason_detail") or ""),
+        "failed_gates": list(data.get("failed_gates") or []),
         "fingerprint": fingerprint,
     }
 
@@ -1078,8 +1151,10 @@ def probe_checks(
         check_id = str(item.get("id") or "")
         details_url = str(item.get("details_url") or "")
         try:
+            probe_item = dict(item)
+            probe_item.setdefault("source_branch", source_branch)
             res = provider.probe_check(
-                repo, mr, item, watched_sha, env=env, cmd_runner=cmd_runner
+                repo, mr, probe_item, watched_sha, env=env, cmd_runner=cmd_runner
             )
         except Exception as exc:
             res = {
@@ -1099,6 +1174,17 @@ def probe_checks(
             "detail": str(res.get("detail") or ""),
             "url": str(res.get("url") or details_url),
         }
+        for extra_key in (
+            "job_run_id",
+            "pipeline_run_id",
+            "pipeline_id",
+            "pipeline",
+            "fail_reason",
+            "failed_step",
+            "failed_job",
+        ):
+            if res.get(extra_key) not in (None, ""):
+                finding[extra_key] = res.get(extra_key)
         if state == "terminal":
             terminal_findings.append(finding)
         elif state == "active":
@@ -1187,12 +1273,13 @@ def format_notification(
     sha = entry["sha"]
     item = entry["item"]
     mr_url = (analysis or {}).get("mr_url") or f"https://github.com/{repo}/pull/{mr}"
+    repo_ref = f"{repo}{MR_SEP}{mr}"
     now_cst = now.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S CST")
 
     header_lines = [
         f"- **事件**: `{event}`",
         f"- **Item**: #{item}",
-        f"- **仓库 / MR**: `{repo}#{mr}` ({mr_url})",
+        f"- **仓库 / MR**: `{repo_ref}` ({mr_url})",
         f"- **监控 SHA**: `{sha}`",
         f"- **观测时间**: {now_cst}",
     ]
@@ -1201,7 +1288,7 @@ def format_notification(
 
     if event == "mr_closed_or_merged":
         st = (analysis or {}).get("mr_status") or "closed"
-        subject = f"[CI终态] Item {item} {repo}#{mr} MR已{st}"
+        subject = f"[CI终态] Item {item} {repo_ref} MR已{st}"
         body_lines = [
             *header_lines,
             f"- **MR 状态**: `{st}`",
@@ -1210,7 +1297,7 @@ def format_notification(
         ]
     elif event == "head_sha_changed":
         new_sha = (analysis or {}).get("head_sha") or "unknown"
-        subject = f"[CI终态] Item {item} {repo}#{mr} 远端HEAD已变更"
+        subject = f"[CI终态] Item {item} {repo_ref} 远端HEAD已变更"
         body_lines = [
             *header_lines,
             f"- **远端最新 SHA**: `{new_sha}`",
@@ -1218,17 +1305,18 @@ def format_notification(
             "远端分支 HEAD 已更新，原 SHA 监控已自动摘除。如需继续监控新提交，请用新 SHA 重新执行 `ci_watch.py add`。",
         ]
     elif event == "conflict_detected":
-        subject = f"[CI终态] Item {item} {repo}#{mr} 检测到代码冲突"
+        subject = f"[CI终态] Item {item} {repo_ref} 检测到代码冲突"
         body_lines = [
             *header_lines,
             "- **冲突状态**: `conflict=true`",
+            "- **checkNoConflict**: `false`",
             "",
             "检测到代码冲突，本地 CI 监控已自动摘除（终态禁轮询）。请立即对齐主干解决冲突并推送新 SHA。",
         ]
     elif event == "ci_failed":
         details = failed_details or []
         cnt = len(details) or 1
-        subject = f"[CI终态] Item {item} {repo}#{mr} CI失败({cnt}项)"
+        subject = f"[CI终态] Item {item} {repo_ref} CI失败({cnt}项)"
         body_lines = [
             *header_lines,
             f"- **失败必过项数量**: {cnt}",
@@ -1254,26 +1342,33 @@ def format_notification(
     elif event == "ci_passed_ready":
         passed_n = len((analysis or {}).get("passed_required") or [])
         total_n = (analysis or {}).get("total_count") or passed_n
-        subject = f"[CI终态] Item {item} {repo}#{mr} CI全绿且无冲突"
+        subject = f"[CI终态] Item {item} {repo_ref} CI全绿且无冲突"
         body_lines = [
             *header_lines,
             "- **冲突状态**: `conflict=false`",
+            "- **checkNoConflict**: `true`",
             f"- **Checks**: 全部必过项通过（passed={passed_n}, total={total_n}）",
             "",
             "本地 CI 监控已自动摘除，可按流程继续推进或转 Ready。",
         ]
-    elif event == "probe_terminal_mr_stale":
-        subject = f"[CI终态] Item {item} {repo}#{mr} Provider已终态但MR仍假running"
+    elif event in ("probe_terminal_mr_stale", "bits_terminal_mr_stale"):
+        subject = f"[CI终态] Item {item} {repo_ref} {PROBE_LABEL}已终态但MR仍假running"
         body_lines = [
             *header_lines,
             f"- **停滞阈值**: >= {entry.get('stale_minutes', DEFAULT_STALE_MINUTES)} 分钟无变化",
             "",
-            "### Provider 底层终态证据",
+            f"### {PROBE_LABEL} 底层终态证据",
         ]
         for f in ((probe_result or {}).get("terminal_findings") or [])[:8]:
-            parts = [f"`{f.get('check_name')}` → Provider `{f.get('status')}`"]
+            parts = [f"`{f.get('check_name')}` → {PROBE_LABEL} `{f.get('status')}`"]
             if f.get("check_id"):
                 parts.append(f"check_id=`{f['check_id']}`")
+            if f.get("pipeline_run_id"):
+                parts.append(f"pipeline_run_id=`{f['pipeline_run_id']}`")
+            if f.get("job_run_id"):
+                parts.append(f"job_run_id=`{f['job_run_id']}`")
+            if f.get("fail_reason"):
+                parts.append(f"fail_reason={f['fail_reason']}")
             if f.get("detail"):
                 parts.append(f"detail={f['detail']}")
             if f.get("url"):
@@ -1281,7 +1376,7 @@ def format_notification(
             body_lines.append("- " + " · ".join(parts))
         body_lines.extend([
             "",
-            "Provider 底层任务已终态但 MR Check 状态未回写，本地监控已自动摘除，请介入核查。",
+            f"{PROBE_LABEL} 底层任务已终态但 MR Check 状态未回写，本地监控已自动摘除，请介入核查。",
         ])
     elif event == "ci_watch_timeout":
         created_dt = parse_iso(entry.get("created_at"))
@@ -1290,18 +1385,18 @@ def format_notification(
             str(x.get("name") or "")
             for x in ((analysis or {}).get("running_required") or [])
         ]
-        subject = f"[CI终态] Item {item} {repo}#{mr} 等待超时熔断"
+        subject = f"[CI终态] Item {item} {repo_ref} 等待超时熔断"
         body_lines = [
             *header_lines,
             f"- **已等待时长**: {elapsed_h:.2f}h（上限 {entry.get('max_wait_hours', DEFAULT_MAX_WAIT_HOURS)}h）",
             f"- **仍未完成项**: {', '.join(running_names[:6]) or '(pending/no_checks)'}",
-            f"- **最近 Provider 探针**: {entry.get('last_probe_summary') or '(none)'}",
+            f"- **最近 {PROBE_LABEL} 探针**: {entry.get('last_probe_summary') or entry.get('last_bits_summary') or '(none)'}",
             "",
             "已达最大等待熔断阈值，本地监控已自动摘除，请人工/Bot 介入升级排查。",
         ]
     else:  # observer_cli_error
         err_cnt = int(entry.get("consecutive_errors") or 0)
-        subject = f"[CI观测异常] Item {item} {repo}#{mr} 连续{err_cnt}次Provider查询失败"
+        subject = f"[CI观测异常] Item {item} {repo_ref} 连续{err_cnt}次{PROBE_LABEL}查询失败"
         body_lines = [
             *header_lines,
             f"- **连续失败次数**: {err_cnt}",
@@ -1510,19 +1605,22 @@ def evaluate_entry(
         env=env,
         cmd_runner=cmd_runner,
     )
+    probe_summary_text = f"{probe_result['verdict']}: {probe_result['summary']}"
     updated["last_probe_check_at"] = now_iso
-    updated["last_probe_summary"] = f"{probe_result['verdict']}: {probe_result['summary']}"
+    updated["last_probe_summary"] = probe_summary_text
+    updated["last_bits_check_at"] = now_iso
+    updated["last_bits_summary"] = probe_summary_text
 
     if probe_result["verdict"] == "terminal":
-        return _wake_and_remove("probe_terminal_mr_stale", probe_result=probe_result)
+        return _wake_and_remove(f"{PROBE_EVENT_PREFIX}_terminal_mr_stale", probe_result=probe_result)
 
     updated["last_status_summary"] = (
-        f"stale_probe_{probe_result['verdict']}(stale={stale_elapsed_min:.1f}m,"
+        f"stale_{PROBE_EVENT_PREFIX}_{probe_result['verdict']}(stale={stale_elapsed_min:.1f}m,"
         f"wait={total_wait_min / 60.0:.2f}h)"
     )
     return {
         "key": key,
-        "event": f"probe_{probe_result['verdict']}_quiet",
+        "event": f"{PROBE_EVENT_PREFIX}_{probe_result['verdict']}_quiet",
         "remove": False,
         "woke_bot": False,
         "would_wake": False,
@@ -1543,7 +1641,7 @@ def poll_watches(
     cmd_runner: CmdRunner = run_cmd_default,
 ) -> dict[str, Any]:
     run_env = env if env is not None else build_cron_env(strip_session_id=True)
-    provider_obj = provider if provider is not None else GitHubProvider({})
+    provider_obj = provider if provider is not None else build_provider(None, None)
     now_dt = now if now is not None else utc_now()
     now_cst_str = now_dt.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
 

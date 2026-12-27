@@ -9,12 +9,26 @@ import sys
 import tempfile
 from pathlib import Path
 
+def _load_local_profile():
+    path = os.environ.get('ORCA_LOCAL_PROFILE') or os.path.expanduser('~/.orca/local-profile.json')
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_CFG = _PROFILE.get('prep_review_pack') if isinstance(_PROFILE.get('prep_review_pack'), dict) else {}
 REPOMAP = Path(os.environ.get(
-    'ORCA_REPOMAP', str(Path(__file__).resolve().with_name('repomap.py'))))
+    'ORCA_REPOMAP', str(_CFG.get('repomap') or Path(__file__).resolve().with_name('repomap.py'))))
 STATIC_PYTHON = Path(os.environ.get(
-    'STATIC_REVIEW_PYTHON', '/tmp/static-review-env/bin/python'))
+    'STATIC_REVIEW_PYTHON', str(_CFG.get('static_python') or '/tmp/static-review-env/bin/python')))
 STATIC_ROOT = Path(os.environ.get(
-    'STATIC_REVIEW_ROOT', str(Path.home() / '.agents' / 'skills' / 'static-review')))
+    'STATIC_REVIEW_ROOT', str(_CFG.get('static_root') or Path.home() / '.agents' / 'skills' / 'static-review')))
 PACK_LIMIT = 12 * 1024
 
 

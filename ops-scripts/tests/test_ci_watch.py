@@ -17,6 +17,8 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+os.environ["ORCA_LOCAL_PROFILE"] = "/nonexistent/orca-local-profile.json"
+os.environ["ORCA_CI_WATCH_PROVIDERS_DIR"] = "/nonexistent/orca-local-providers"
 
 import ci_watch as cw  # noqa: E402
 

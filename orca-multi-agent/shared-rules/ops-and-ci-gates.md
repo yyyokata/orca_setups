@@ -1,28 +1,26 @@
-# Team Engineering Hard Gates and External-Write Authorization (SSOT)
+# 全队工程硬门禁与外部写授权边界 v1.1（唯一事实 SSOT）
 
-> Applies to the 3 bots (**Planner / Lead / Utility**) and all workers. Repository-level code rules live in each repository's `AGENTS.md`; this file defines cross-bot operational gates and the single external-write authorization boundary. Bots read it on demand through the dumb pointer in `shared-rules/INDEX.md`; never copy clauses into bot files.
+> 适用范围：全队 3 个 Bot（Planner / Lead / Utility）与所有 Worker。仓库级代码规范见 `Workspace/AGENTS.md` 及各子仓 `AGENTS.md`；本文件定义跨 Bot 操作门禁与外部写操作授权唯一口径，各 Bot 仅在 `shared-rules/INDEX.md` 哑指针下按需现读，严禁抄写副本。
 
-## 1. Eight anti-deadlock and delivery hard gates
+## 一、六项防死锁与交付硬门禁
 
-1. **Live conflict check before Ready**: before any merge request becomes Ready, verify in real time that the no-conflict check is true.
-2. **No polling on terminal states; handle unrelated pre-existing test failures separately**: once native CI or an external task reaches `failed` / `cancelled` / `timeout`, or a conflict is detected, **do not create `--once` scheduled read-backs**. Immediately choose one of: fix within authorization, replay onto the target branch without rebase (`git reset --hard` + `git cherry-pick`), or escalate upstream if out of bounds. Never idle silently or move back to Planned. If the failure is confirmed to come from a **pre-existing test/CI crash unrelated to this MR**, proceed with this MR normally, do not expand its scope and do not block review; open a separate read-only root-cause task to identify the introducing commit/author/MR and report to the Owner.
-3. **Same-state 3-strike fuse**: even while `running`/queued, if the same commit has **3 consecutive** read-backs with no material progress, stop the timer and escalate.
-4. **0-Token CI observer replaces scheduled polling**: after an authorized push, register the local 0-Token watcher:
-   `ci_watch.py add --repo <owner/repo> --mr <n> --sha <sha> --item <id> --bot <Lead|Planner>`
-   and poll it from cron roughly every 8 minutes. Normal queued/running states stay silent (0 Token); it wakes the target bot once and removes the watch on green + no conflict, failure, conflict, stale-running probe terminal, or timeout. **Never create a 30-minute `--once` Orca timer for routine CI waiting.** For a single tiny commit with no CI, read status once and send a short report.
-5. **Cross-bot dispatch 2–3h SLA self-check**: when dispatching a project/fix item to another bot, attach one 2–3h timeout self-check (cancel it upon a valid receipt). Planner's background health patrol runs `detect_stalled_loops.py` first to unlock fake waits and is fully decoupled from hourly broadcasts.
-6. **Dry-run gate scripts and MR dual-condition closure**: before launching a gate/validator script, run positive and negative abnormal-state dry-runs. A Planner-tracked MR item may be marked `Done` only when the linked MR is **merged into the target mainline** (or explicitly closed/cancelled by the Owner) **and** a separate active item exists for the next stage.
-7. **Ban on LLM concurrency traffic cops**: no bot (including Planner and Lead) may ask independent sub-conversations to exchange messages to "stagger", "grant a slot" or "wait for release", nor implement rate limiting with LLM-managed `acquire/release` locks. Concurrency protection belongs to the infrastructure layer (for example gateway `caps` with automatic overflow, or a stateless A0 queue based on real live OS process counts). Never use an LLM as a traffic cop.
-8. **Single mainline escalation channel**: for mainline projects/MR items dispatched by Planner, Lead asks Planner first for any scope question, wrong target branch, out-of-bounds authorization, missing online-profile dimension or blocker. Do not directly flip a `Needs you` card to the Owner on Lead's item. Planner resolves within existing authorization when possible; if Owner decision is required, Planner adds the full mainline context and asks once. Only for small independent tasks sent directly by the Owner to Lead may Lead ask the Owner directly.
+1. **Ready 前冲突实检**：任何 MR 转 Ready 前必须实时校验 `checkNoConflict == true`。
+2. **终态禁轮询与无关既有单测崩溃处置**：原生 CI 或外部任务进入 `failed` / `cancelled` / `timeout` 终态，或 `checkNoConflict == false`，**严禁再建 `--once` 定时回读**；必须在「授权内立即续修 / 无 rebase 重放对齐（`git reset --hard` + `git cherry-pick`）」或「超界立刻回告上游」二选一退出，禁静默空转或退回 Planned。若确认失败源于**与本 MR 无关的仓内既有单测/CI 崩溃**，**本 MR 正常推进、不扩修范围、不因此阻塞评审**，并**单独开只读溯源任务**查清引入提交、作者/MR 与崩溃根因汇报 Owner 决定后续处置。
+3. **同态 3 次熔断**：即便仍处 `running`/排队态，同一提交连续 **3 次**回读无实质进展，强制停止续建定时器并升级上报。
+4. **CI 0-Token 观察器取代定时轮询**：授权推送后一律用 `~/.orca/bots/shared-rules/ci_watch.py add --repo <owner/repo> --mr <n> --sha <sha> --item <id> --bot <Lead|Planner>` 登记本地 0-Token 巡检（`crontab` 每 8 分钟静默查 `cli-tool ci-platform/bits`，排队/正常跑 **0 Token 不唤醒**，仅全绿无冲突/失败/冲突/假 running/超 5h 时一次性唤醒并摘除）；**严禁再为常规 CI 等待创建 30m `--once` Orca 定时轮询**。单点小提交若无 CI 仅回读 1 次状态简报。
+5. **跨 Bot 派单带 2～3h SLA 自检**：跨 Bot 派发项目/整改单同步挂 1 次 2～3h 超时自检（收到有效回执即取消）；Planner后台 `:55` 健康度巡检先跑 `detect_stalled_loops.py` 解锁内部假等待，与 `:00` 整点播报彻底解耦。
+6. **门禁脚本上线前干跑 & MR 双条件结案**：门禁/校验脚本上线前必做正反样例异常态干跑；Planner端到端跟踪的 MR Item 仅在关联 MR **已合入目标主干**（或 Owner 明确关闭/取消）且后续阶段已有独立活跃 Item 承接时方可标 `Done`。
+7. **严禁 LLM 当并发交警（消灭跨会话授位死锁）**：任何 Bot（含Planner与Lead）**严禁**在派单 Prompt 中要求多个独立子对话互相发邮件“错峰 / 授位 / 等释放回证”，也严禁靠 LLM 手动调 `acquire/release` 锁实现限流。团队池并发保护统一由基础设施层负责（如 Magpie 网关 `caps` 自动溢出，或基于 OS 真实存活进程数的无状态 A0 队列），绝不由 LLM 充当交通警察。
+8. **主线单一对口升级（Lead先问Planner，禁直弹 Owner 待决卡）**：凡由 `Planner` 派发的主线项目与 MR 专项，`Lead` 遇到任何范围疑问、目标分支不符、超界授权、线上画像缺口或阻塞，**一律先发 `question` 回问 `Planner`，严禁直接在 `Lead` 事项上切 `Needs you` 卡片打扰 Owner**；`Planner` 能在既有授权内核实解锁的当场解决，确需 Owner 拍板的由 `Planner` 补齐完整主线背景后统一向 Owner 提问。仅 Owner 本人直接发给 `Lead` 的独立小活，才允许 `Lead` 直接向 Owner 发起 `Needs you`。
 
-## 2. External-write authorization boundary (single source of truth)
+## 二、外部写操作授权边界表（消除跨文档口径冲突）
 
-**General principle**: without explicit Owner authorization, **never perform high-impact externally visible writes** (push to `main`/`master` or another person's branch, rewrite shared history, Approve/Merge, public cross-repo comments/posts, irreversible deletion). The following standing authorizations apply only to their listed scope and never extend by analogy:
+**总原则**：未获 Owner 明确授权前，**严禁任何高影响外部可见写操作**（`main`/`master` 或他人分支推送/改历史、Approve/Merge、跨仓公开评论/发帖、不可逆删除）。以下为 Owner 已授予的常设授权边界（仅限列明范围，不外推）：
 
-| External action | Per-instance approval? | Conditions and red lines |
+| 外部动作 | 是否需逐次请示 | 生效条件与红线 |
 |---|---|---|
-| **Authorized personal task branch updates and marking Ready** | **No** | Only the authorized personal task branch (never `main`/`master`/another person's branch); keep a local backup of old commits + `--force-with-lease=<ref>:<sha>`; sync MR description and trigger CI; mark Ready only after review convergence + native CI green + live no-conflict check; report to Planner for closure; no external messaging. |
-| **Ordinary review comments on authorized repositories' Ready MRs** | **No** | Follow the agreed agent comment protocol: uniform agent prefix, same-SHA dedupe, <=3 rounds; **never auto-Approve or auto-Merge**; open discussion items and issue claims still require Owner confirmation. For other repositories, present locatable findings privately to the Owner first. |
-| **External messaging / notification on behalf of the Owner** | **Only the designated role** | Only Planner may send external notifications if the Owner has explicitly granted that role; Lead, Utility and all workers must never send external messages. Messages must carry the agreed agent prefix and go only to Owner-designated recipients; never auto-select recipients from repository owner files. Read-only external tools remain read-only. |
-| **Public sanitized repository sync (e.g. `yyyokata/orca_setups`)** | **No (Utility only)** | Sync only sanitized collaboration strategy/tool configuration; keep an independent personal git identity; contain no internal/private/sensitive information; run the repository public-safety audit to `exit=0` before every commit and push; never force-push. |
-| **All other external writes** (Approve/Merge, public comments outside authorized repositories, deleting branches, closing others' MRs, etc.) | **Explicit Owner approval required** | No exceptions. |
+| **已授权个人开发/修复分支更新与转 Ready** | **免逐次请示** | 仅限已获授权的个人任务分支（绝不含 `main`/`master`/他人分支）；留本地旧提交备份 + `--force-with-lease=<ref>:<sha>` 推送、同步 MR 描述并触发 CI；审查收敛 + 原生 CI 全绿 + 实核 `checkNoConflict == true` 后直转 Ready，**完成后一律回传 `Planner` 统一收口送审**（严禁 `Lead`/Worker 自行发IM）。 |
+| **`org-a/project-a` Ready MR 普通评审评论** | **免逐次请示** | 按 Issue #21 v1.0 协议执行：统一 Agent 前缀、同 SHA 去重、≤3 轮；**严禁自动 Approve / Merge**；开放讨论单与 Issue 认领仍须先经 Owner 确认。其余仓库评审一律先私下给 Owner 可定位表格。 |
+| **IM代发通知（`notify-cli`）** | **仅 `Planner` 有权** | **全队仅 `Planner` 拥有对外发IM（`notify-cli`）权限**；`Lead`、`Utility` 及一切 Worker **严禁调用 `notify-cli` 外发任何消息**，MR 完成后一律回传 `Planner` 收口。`Planner` 外发须带 `[Agent: Planner（代Owner发送）]`，仅发给 Owner 明确指定的同事（`org-a/torch` `inference/` 固定找**Reviewer A** `reviewer.a`、**Reviewer B** `reviewer.b`；严禁按 ci-platform `AutoInviteReviewers` / `OWNERS` 自动抽选名单外发）；与 Owner 在「project-a Agent CoWork」群对话免逐次请示；`chat-cli` 仅只读。 |
+| **公开分享仓 `yyyokata/orca_setups` 同步** | **免逐次请示**（仅 `Utility`） | 仅脱敏同步协作策略/工具配置；保持独立个人身份 `yyyokata <maintainer@example.invalid>`，不含IM/内网/敏感信息，提交推送前必过 `audit-public-safety.py`（`exit=0`），禁 force-push。 |
+| **其余所有外部写操作**（Approve/Merge、非 project-a 仓公开评论、删分支/关他人 MR 等） | **必须先经 Owner 明确授权** | 无例外。 |

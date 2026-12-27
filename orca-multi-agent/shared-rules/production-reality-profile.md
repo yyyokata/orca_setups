@@ -8,6 +8,13 @@
 
 This file is intentionally a **generic template**. Replace every `<placeholder>` with facts for your own services, jobs or tools. Do not copy internal business values, topology numbers or private project names into the public template.
 
+> **Sync layering note:** this public file is the generic framework template only.
+> Keep your concrete local instance (service names, topology, measured numbers,
+> business facts) in your private local `shared-rules/` directory and mark it
+> `ignore` in the gitignored `sync.config.local.json`. Local edits to that
+> concrete instance are intentionally not mirrored here, so they never leak into
+> the public repo and never create false drift alerts.
+
 ## 1. Profile template (copy one block per managed component)
 
 ### <component name / role>

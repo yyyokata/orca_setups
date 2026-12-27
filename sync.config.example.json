@@ -1,21 +1,37 @@
 {
-  "version": 1,
+  "version": 2,
+  "description": "Example private sync manifest. Copy to sync.config.local.json (gitignored), replace placeholders and keep real values local. Supports mirror / transform / ignore / diff-only plus watched_dirs untracked detection.",
   "audit": {
     "rules": ".safety-rules.local.json"
   },
+  "default_ignore": [
+    ".git/**",
+    "**/.git/**",
+    "__pycache__/**",
+    "**/__pycache__/**",
+    "*.pyc",
+    "*.pyo",
+    "*.log",
+    "*.local.*",
+    "**/*.local.*",
+    ".DS_Store",
+    "Thumbs.db",
+    ".pytest_cache/**",
+    "node_modules/**"
+  ],
   "replacements": [
     {
       "name": "unix-home-path",
       "mode": "regex",
       "pattern": "/home/[^/\\s\"']+/",
-      "replacement": "/home/<user>/",
+      "to": "/home/<user>/",
       "flags": "g"
     },
     {
       "name": "windows-user-path",
       "mode": "regex",
       "pattern": "C:\\\\Users\\\\[^\\\\/\\s\"']+",
-      "replacement": "C:\\\\Users\\\\<WIN_USER>",
+      "to": "C:\\\\Users\\\\<WIN_USER>",
       "flags": "g"
     },
     {
@@ -31,13 +47,146 @@
       "to": "REDACTED"
     }
   ],
-  "mappings": [
+  "watched_dirs": [
+    {
+      "name": "shared-rules",
+      "path": "~/.orca/bots/shared-rules",
+      "ignore": [
+        "tests/**"
+      ]
+    },
+    {
+      "name": "claude-hooks",
+      "path": "~/.claude/hooks",
+      "ignore": [
+        "tests/**"
+      ]
+    },
+    {
+      "name": "utility-scripts",
+      "path": "~/.orca/bots/<utility-bot>/scripts",
+      "ignore": [
+        "tests/**"
+      ]
+    },
+    {
+      "name": "relay-source",
+      "path": "~/Workspace/orca-session-relay",
+      "ignore": [
+        "state.json",
+        "tokens.json"
+      ]
+    }
+  ],
+  "ignore": [
+    {
+      "path": "~/.orca/bots/shared-rules/watch_audit_cost.py",
+      "reason": "One-off private audit script; never published."
+    }
+  ],
+  "files": [
+    {
+      "name": "shared-rules-docs",
+      "source": "~/.orca/bots/shared-rules",
+      "target": "orca-multi-agent/shared-rules",
+      "kind": "dir",
+      "mode": "transform",
+      "include": [
+        "*.md"
+      ],
+      "exclude": [
+        "production-reality-profile.md",
+        "tests/**"
+      ],
+      "replacements": true
+    },
+    {
+      "name": "shared-rules-production-profile",
+      "source": "~/.orca/bots/shared-rules/production-reality-profile.md",
+      "mode": "ignore",
+      "reason": "Local concrete business profile is private; the public repo keeps a generic template only."
+    },
+    {
+      "name": "shared-rules-tools",
+      "source": "~/.orca/bots/shared-rules",
+      "target": "ops-scripts",
+      "kind": "dir",
+      "mode": "mirror",
+      "include": [
+        "ci_watch.py",
+        "prep_review_pack.py",
+        "extract_handoff_card.py",
+        "repomap.py"
+      ],
+      "exclude": [
+        "tests/**"
+      ]
+    },
+    {
+      "name": "claude-hooks-scripts",
+      "source": "~/.claude/hooks",
+      "target": "claude-hooks",
+      "kind": "dir",
+      "mode": "mirror",
+      "include": [
+        "pre_read_guard.py",
+        "pre_bash_guard.py"
+      ],
+      "exclude": [
+        "tests/**"
+      ]
+    },
+    {
+      "name": "claude-hooks-test",
+      "source": "~/.claude/hooks/tests/test_hooks.py",
+      "target": "claude-hooks/tests/test_hooks.py",
+      "mode": "transform",
+      "replacements": true,
+      "extraReplacements": [
+        {
+          "name": "home-path-placeholder",
+          "mode": "literal",
+          "from": "/home/<user>/.claude",
+          "to": "<HOME>/.claude"
+        }
+      ]
+    },
+    {
+      "name": "claude-hooks-post-compact-pointer",
+      "source": "~/.claude/hooks/post_compact_pointer.py",
+      "mode": "ignore",
+      "reason": "Local production hook carries private prose; the public hook is maintained separately."
+    },
+    {
+      "name": "utility-bot-scripts",
+      "source": "~/.orca/bots/<utility-bot>/scripts",
+      "target": "ops-scripts",
+      "kind": "dir",
+      "mode": "mirror",
+      "include": [
+        "cron_cleanup_chats.py",
+        "cron_canary_gate.py",
+        "cron_daily_stage1.py",
+        "collect_daily_facts.py",
+        "calibrate_canary.py",
+        "cron_sync_setups.py"
+      ],
+      "exclude": [
+        "tests/**"
+      ]
+    },
+    {
+      "name": "utility-bot-tests",
+      "source": "~/.orca/bots/<utility-bot>/scripts/tests",
+      "mode": "ignore",
+      "reason": "Local production tests contain private fixtures; public tests are maintained separately."
+    },
     {
       "name": "relay-source",
       "source": "~/Workspace/orca-session-relay",
       "target": "relay",
       "kind": "dir",
-      "mode": "sync",
+      "mode": "transform",
       "include": [
         "*.py",
         "*.md",
@@ -63,12 +212,6 @@
       "replacements": true,
       "extraReplacements": [
         {
-          "name": "example-host-placeholder",
-          "mode": "literal",
-          "from": "relay-host-old",
-          "to": "relay-host"
-        },
-        {
           "name": "example-dummy-token",
           "mode": "literal",
           "from": "super-secret-token-value",
@@ -82,7 +225,8 @@
       "target": "magpie/quota-hud/quota-hud.ps1",
       "kind": "file",
       "mode": "diff-only",
-      "replacements": true,
+      "reason": "Windows runtime copy is hand-maintained separately and has no public sanitized writer; compare-only surfaces local changes for manual review. Optional acceptedSourceSha256 records an acknowledged baseline.",
+      "replacements": false,
       "extraReplacements": [
         {
           "name": "example-provider-label",
@@ -97,6 +241,7 @@
       "source": "/mnt/c/Users/<WIN_USER>/.config/magpie/plugins/magpie-custom-provider-template",
       "target": "magpie/provider-plugin-template/magpie-custom-provider-template",
       "kind": "dir",
+      "mode": "transform",
       "include": [
         "**/*.mjs",
         "**/*.json",
@@ -107,83 +252,6 @@
         "config.local.json",
         "*.local.json",
         "*.log"
-      ],
-      "replacements": true
-    },
-    {
-      "name": "utility-bot-ops-scripts",
-      "source": "~/.orca/bots/<utility-bot>/scripts",
-      "target": "ops-scripts",
-      "kind": "dir",
-      "mode": "diff-only",
-      "include": [
-        "*.py",
-        "*.md",
-        "tests/**"
-      ],
-      "exclude": [
-        "**/__pycache__/**",
-        "__pycache__",
-        "*.pyc",
-        ".git/**",
-        "*.local.json"
-      ],
-      "replacements": true
-    },
-    {
-      "name": "hooks-source",
-      "source": "~/.claude/hooks",
-      "target": "claude-hooks",
-      "kind": "dir",
-      "include": [
-        "pre_read_guard.py",
-        "pre_bash_guard.py",
-        "tests/**"
-      ],
-      "exclude": [
-        "**/__pycache__/**",
-        "__pycache__",
-        "*.pyc",
-        "post_compact_pointer.py"
-      ],
-      "replacements": true
-    },
-    {
-      "name": "shared-rules-docs",
-      "source": "~/.orca/bots/shared-rules",
-      "target": "orca-multi-agent/shared-rules",
-      "kind": "dir",
-      "mode": "diff-only",
-      "include": [
-        "*.md"
-      ],
-      "exclude": [
-        "**/__pycache__/**",
-        "__pycache__",
-        "*.pyc",
-        "tests/**"
-      ],
-      "replacements": true
-    },
-    {
-      "name": "shared-rules-tools",
-      "source": "~/.orca/bots/shared-rules",
-      "target": "ops-scripts",
-      "kind": "dir",
-      "mode": "diff-only",
-      "include": [
-        "ci_watch.py",
-        "prep_review_pack.py",
-        "extract_handoff_card.py",
-        "repomap.py",
-        "tests/test_ci_watch.py",
-        "tests/test_prep_review_pack.py"
-      ],
-      "exclude": [
-        "**/__pycache__/**",
-        "__pycache__",
-        "*.pyc",
-        "*.local.json"
       ],
       "replacements": true
     }

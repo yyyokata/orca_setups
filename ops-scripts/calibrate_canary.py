@@ -30,11 +30,28 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-DEFAULT_USAGE_PATH = "~/.config/magpie/usage.jsonl"
-DEFAULT_USAGE_ARCHIVE_DIR = ""
-DEFAULT_MAGPIE_CLI = "magpie"
+def _load_local_profile():
+    path = os.environ.get("ORCA_LOCAL_PROFILE") or os.path.expanduser("~/.orca/local-profile.json")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_CFG = _PROFILE.get("calibrate") if isinstance(_PROFILE.get("calibrate"), dict) else {}
+DEFAULT_USAGE_PATH = str(_CFG.get("usage_path") or "~/.config/magpie/usage.jsonl")
+DEFAULT_USAGE_ARCHIVE_DIR = str(_CFG.get("usage_archive_dir") or "")
+DEFAULT_MAGPIE_CLI = str(_CFG.get("magpie") or "magpie")
 DEFAULT_ORCA_CLI = "orca"
-DEFAULT_BOTS = "planner,lead,utility"
+DEFAULT_BOTS = ",".join(str(x) for x in (_CFG.get("bots") or ["planner", "lead", "utility"]))
+DEFAULT_CANARY_LOG = str(_CFG.get("canary_log_path") or "")
+DEFAULT_OBS_END = str(_CFG.get("obs_end") or "")
+DEFAULT_VERBOSE = bool(_CFG.get("default_verbose", False))
 TAG_RE = re.compile(r"\[tier:[^\]\s\"']+\|bucket:[^\]\s\"']+[^\]\"']*\]")
 
 
@@ -86,8 +103,12 @@ def parse_obs_end(value):
         raise SystemExit(f"ERROR: invalid --obs-end value: {value!r} (expected YYYY-MM-DD[ HH:MM:SS])")
 
 
-def iter_usage_lines(usage_path: str, archive_dir: str = "", max_archive_days: int = 3):
+def iter_usage_lines(usage_path: str | None = None, archive_dir: str = "", max_archive_days: int = 3):
     """Yield lines from rotated ``usage-*.jsonl.gz`` archives plus live usage."""
+    if usage_path is None:
+        usage_path = os.path.expanduser(DEFAULT_USAGE_PATH)
+    if not archive_dir:
+        archive_dir = os.path.expanduser(DEFAULT_USAGE_ARCHIVE_DIR or os.path.join(os.path.dirname(usage_path), "usage-archive"))
     cutoff = time.time() - max(0, max_archive_days) * 86400
     if archive_dir:
         archive_root = Path(os.path.expanduser(archive_dir))
@@ -125,9 +146,9 @@ def parse_args(argv=None):
                         help="Orca CLI executable (default: orca)")
     parser.add_argument("--bots", default=os.environ.get("REVIEW_BOTS", DEFAULT_BOTS),
                         help="comma-separated bot names for routing-tag scans (default: planner,lead,utility)")
-    parser.add_argument("--canary-log", default=os.environ.get("CANARY_LOG_PATH", ""),
+    parser.add_argument("--canary-log", default=os.environ.get("CANARY_LOG_PATH", DEFAULT_CANARY_LOG),
                         help="optional JSONL file containing gray-release routing tags")
-    parser.add_argument("--obs-end", default=os.environ.get("CANARY_OBS_END", ""),
+    parser.add_argument("--obs-end", default=os.environ.get("CANARY_OBS_END", DEFAULT_OBS_END),
                         help="optional observation-window deadline, e.g. '2026-12-29 22:00:00'")
     parser.add_argument("--hit-threshold", type=float, default=90.0,
                         help="overall cache-hit-rate alert threshold in percent (default: 90)")
@@ -139,7 +160,7 @@ def parse_args(argv=None):
                         help="minimum per-model/effort calls before error-rate alerting (default: 20)")
     parser.add_argument("--skip-orca", action="store_true",
                         help="skip Orca CLI tag scans and Magpie CLI summaries (useful for offline runs)")
-    parser.add_argument("--verbose", action="store_true",
+    parser.add_argument("--verbose", action="store_true", default=DEFAULT_VERBOSE,
                         help="print the full report even when status is OK")
     return parser.parse_args(argv)
 

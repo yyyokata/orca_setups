@@ -1,39 +1,40 @@
-# Conversation Noise Governance and Low-Overhead Operations (SSOT)
+# 对话噪音治理与低开销运行纪律 v1.1
 
-> Applies to the 3 bots (**Planner / Lead / Utility**) and all workers and scheduled automations.
-> Principle: **zero extra model overhead first**. Keep `SOUL.md` and `MEMORY.md` under `<=8 KB`; reference this file through a one-line pointer instead of expanding the always-on system prompt.
+> 更新日期：2026-12-27（统一全队 Rollover 与 Home 换新唯一阈值：1 次自动压缩 / >5 MB / 24–48h / >100k 且静默 >30 min，交割干净后免逐次请示自执行 `new-chat`）
+> 适用范围：全队 4 个 Bot（Planner / Lead / Coder / Utility）及所有 Worker / 定时自动化。
+> 原则：**零额外模型开销优先**；`SOUL.md` 与 `MEMORY.md` 均严控 `≤ 8 KB`，本规范通过一句话索引引用，不撑大常驻 System Prompt。
 
-## 1. Five dynamic context-noise rules
+## 一、5 条动态上下文降噪纪律
 
-1. **Large files and intermediate artifacts (dual artifact + slice-first)**
-   - When a script or worker produces a large JSON/evidence pack/long report (`>15 KB`), also write a `<=2 KB` `.summary.md` (key-field table + anomalies + original line anchors).
-   - Reading a large file (`>15 KB` artifact, report, patch, long log) must **never use an unsliced full-file `Read`**: use `jq` / `rg -n` first for structured files; for unstructured long text, a cheap model may extract **objective facts + verbatim `error/warning` lines + `file:line` anchors** (no subjective verdicts). Strong models read the index and then `Read(offset, limit)` only the relevant parts.
-   - High-risk source and final review use two-step targeted reads: `diff --stat` / symbol lookup first, then `Read(offset, limit)`.
+1. **大文件与中间产物防污染（零开销双产物 + 切片优先）**
+   - 脚本或 Worker 产出的大 JSON / 证据包 / 长报告（`> 15 KB`），生成时优先顺手落一份 `≤ 2 KB` 的 `.summary.md`（关键字段表 + 异常项 + 原文行号锚点）。
+   - 读取大文件（`> 15 KB` 的 artifact、报告、patch、长日志）**禁止不带 `offset/limit` 整文件 `Read`**：结构化文件先用 `jq` / `rg -n` 切片；非结构化长文本确需提炼时，可用 `fast-model` 抽取**纯客观事实 + `error/warning` 原文 + `file:line` 锚点**（禁止下主观定性结论），强模型看索引后按需定点 `Read` 核验。
+   - 高危源码与终裁评审遵循两步定点读：先 `diff --stat` / 符号定位，再 `Read(offset, limit)`。
 
-2. **High-watermark × cross-TTL proactive rollover and Home refresh (single threshold set, self-execute without approval)**
-   - **Trigger if any one hits**: (a) **1** automatic compaction has occurred; (b) session file `>5 MB`; (c) Home has run continuously for `24–48h`; (d) context `>100k` and idle beyond cache TTL (`>30 min`).
-   - **Action**: hand off unfinished work to an independent `--chat new` with a standard `<=40`-line handoff card (`extract_handoff_card.py`, see `handoff-protocol.md`); confirm no active workers or in-flight receipts; then each bot runs `orca bot new-chat` in **its own Home** directly (no per-instance Owner approval, never for another bot).
+2. **高水位 × 跨 TTL 主动 Rollover 与 Home 换新（唯一阈值，免请示自执行）**
+   - **唯一触发阈值**（任一命中即触发）：① 已触发 **1 次**自动压缩；② 会话文件 `> 5 MB`；③ Home 连续运行 `24–48h`；④ 上下文 `> 100k` 且静默超过缓存 TTL（`> 30 min`）。
+   - **执行动作**：先将未完结事项交割至独立 `--chat new` 并用 `extract_handoff_card.py` 浓缩标准交接单（`≤40` 行，详见 `handoff-protocol.md`），确认无活跃 Worker 与在途回执后，子对话换新续跑、各 Bot 在各自 Home **直接自执行 `orca bot new-chat`（免逐次请示 Owner，不替其他 Bot 执行）**。
 
-3. **Batch / parallel read-only probes (reduce serial micro-Bash steps)**
-   - Combine independent probes (`orca` / generic CLI / `git` / `grep` / `sed`) into parallel tool calls in one turn or one read-only compound script. Avoid splitting facts that fit in 1–2 rounds across 6–10 serial `Bash` calls: every extra round re-pays full-history `cache_read` + TTFT.
+3. **只读探测合批 / 并行（消减碎步串行 Bash）**
+   - 信息探测、多状态查询（`orca` / `cli-tool` / `git` / `grep` / `sed`）尽量在**单轮并行发多个 tool_use**，或合并为一次只读复合脚本输出，避免把 1~2 轮能拿齐的事实拆成 6~10 轮单发 `Bash`（每多一轮都重复支付整段历史上下文 `cache_read` + TTFT）。
 
-4. **Pointer contract for cross-bot mail and worker closure**
-   - Cross-bot handoff/question replies and worker closure reports must stay `<=20` lines: conclusions, key metrics, risks and file/artifact pointers only. Put full diffs, full logs and detailed tables on disk instead of pasting them into upstream history.
-   - For simple patrol/query tasks with high reasoning share (`reas% >80%`) and very short output, lower `effort` per the tier table or switch to the fast model.
+4. **跨 Bot 邮件与 Worker 结案「指针化契约」**
+   - 跨 Bot Handoff / Question 回复、Worker 结案报告正文**严控 `≤ 20` 行**：只放结论、关键指标、风险点与文件路径/Artifact 指针；完整 diff、全量日志与明细表格落盘文件，不直接灌进上游对话历史。
+   - 简单巡检/查询若出现高推理占比（`reas% > 80%`）且产出极短，按分级规范下调 `effort` 或切 `fast-model`。
 
-5. **Stall gate + checkpoint handoff (avoid idle loops, don't kill productive strong models, prevent rework)**
-   - **Do not impose rigid cost kills on strong models.** Hard stops apply only to 3 clear idle patterns: (a) 3 consecutive hits of the same error signature / failing test; (b) `>=5` consecutive rounds of read-only/polling with no code change and no new evidence; (c) `>=2` automatic compactions with no progress.
-   - Cost/round counts are soft checkpoints only (for example evaluate splitting or rollover when a strong-model session exceeds `$5` or 80 rounds; do not kill productive work).
-   - **Anti-rework contract**: before a stall stop or rollover, write "verified facts, changed files/SHA, ruled-out hypotheses, exact current blocker, single next action" to a checkpoint file or item comment; the next session starts from that SHA and checkpoint.
+5. **停滞门控 + `checkpoint` 落盘交接（防空转、不误杀强模型、零二次返工）**
+   - **不对强模型做死板费用强杀**，硬止损只针对 3 类明确空转：① 连续 3 次撞同一报错签名 / 同一失败用例；② 连续 `≥ 5` 轮只读/轮询无代码变更也无新证据；③ 单会话触发 `≥ 2` 次自动压缩仍无推进。
+   - 费用/轮次仅作软检查点（如强模型单会话过 `$5` 或 80 轮时评估是否拆步/Rollover，有效推进不强杀）。
+   - **防二次返工硬契约**：触发止损或 Rollover 前，必须先将「已验证事实、已改文件/SHA、已排除假设、当前精确卡点、下一步唯一动作」落盘到 `checkpoint` 文件或 Item 评论，接续会话直接从该 SHA 与 `checkpoint` 起步。
 
-## 2. Immediate sub-chat close (reduce `other chats 48h` dynamic noise)
+## 二、子对话「即完即关」规范（压低 `other chats 48h` 动态噪音）
 
-- For **bot-initiated sub-chats in which the Owner never participated** (cross-bot collaboration, fact gathering, rule sync, scheduled patrol, single dispatch): once the task is done, results returned and written to disk/ledger, the initiator or receiver closes the sub-chat immediately instead of waiting for the 6h fallback cleanup.
-- **Owner participation boundary**: in principle the Owner participates directly only in Planner and Utility sub-chats. When closing sub-chats, **never close** an in-flight chat where the Owner has spoken.
-- The 6h automatic cleanup patrol uses the same rule to sweep missed completed sub-chats with no Owner participation.
+- **Bot 自主开启且 Owner 全程未参与的子对话**（如 Bot 间协作、事实征集、规则同步、定时巡检、单点派发）：任务完结、结果回传并落盘/入台账后，**由发起方/接收方立即关闭该子对话**，不等 6h 兜底清理。
+- **Owner 参与边界**：原则上 Owner 仅直接参与 **Planner** 与 **Utility** 的子对话；清理/关闭子对话时，凡 Owner 发言参与过且仍在途的对话（尤其是Planner、Utility下）**严禁误关**。
+- 6h 自动清理巡检（`<cron-id>`）按同口径兜底扫清遗漏的已完结无 Owner 参与子对话。
 
-## 3. Boundary confirmations (explicitly not low-ROI splits)
+## 三、边界确认（明确不做低 ROI 切分）
 
-- **Fast-model coding stays at `max`**: single-call cost is very low; do not split `high` vs `max` internally and risk rework for a few cents.
-- **Keep global test-tool skills**: general-purpose test/environment skills referenced by active workflows stay global; do not move them per project without a concrete need.
-- **Focus cost reduction on strong models**: zero-overhead dual artifacts/slicing + R2+ incremental review feeding only `git diff <prev_sha>..<new_sha>`.
+- **`fast-model` 编码主力保持 `fast-model:max`**：单次调用成本极低（~$0.00165/call），不再内部拆分 `fast-model:high` vs `fast-model:max`，避免为省几分钱引入返工风险。
+- **保留全局测试工具 Skill**：`~/.claude/skills` 下的 `tool-cli`、`admin-cli-test` 在 Torch/Serving 测试与 `metrics-guide` / `local-debug-helper` 链路中有实际引用，保留在全局不外移。
+- **细化重心放在强模型减负**：零开销双产物切片 + R2+ 增量复核只喂 `git diff <prev_sha>..<new_sha>`。

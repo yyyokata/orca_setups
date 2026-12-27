@@ -36,35 +36,58 @@ import sys
 import tempfile
 from typing import Any, Callable
 
-HOME = os.path.expanduser("~")
-ORCA_ROOT = os.environ.get("ORCA_ROOT", os.path.join(HOME, ".orca"))
-UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "utility"))
+
+
+def _load_local_profile() -> dict[str, Any]:
+    path = os.environ.get("ORCA_LOCAL_PROFILE") or os.path.expanduser("~/.orca/local-profile.json")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_CFG = _PROFILE.get("stage1") if isinstance(_PROFILE.get("stage1"), dict) else {}
+_BOTS_MAP = _PROFILE.get("bots") if isinstance(_PROFILE.get("bots"), dict) else {}
+
+HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
+ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca"))
+UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR") or str(_PROFILE.get("utility_bot_dir") or os.path.join(ORCA_ROOT, "bots", "utility"))
 DEFAULT_LOG_FILE = os.environ.get(
     "ORCA_STAGE1_LOG",
-    os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-stage1.log"),
+    str(_CFG.get("log_file") or os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-stage1.log")),
 )
 DEFAULT_LOCK_FILE = "/tmp/orca-cron-daily-stage1.lock"
-ARCHIVE_DIR = os.environ.get("ORCA_ARCHIVE_DIR", os.path.join(UTILITY_BOT_DIR, "memory", "archive"))
+ARCHIVE_DIR = os.environ.get("ORCA_ARCHIVE_DIR") or str(_CFG.get("archive_dir") or os.path.join(UTILITY_BOT_DIR, "memory", "archive"))
 COLLECT_SCRIPT = os.environ.get(
     "COLLECT_DAILY_FACTS_SCRIPT",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "collect_daily_facts.py"),
+    str(_CFG.get("collect_script") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "collect_daily_facts.py")),
 )
 STALL_SCRIPT = os.environ.get(
     "STALL_DETECTOR_SCRIPT",
-    os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py"),
+    str(_CFG.get("stall_script") or os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")),
 )
 RELAY_HEALTH_PATH = os.environ.get(
     "RELAY_HEALTH_PATH",
-    os.path.join(HOME, ".orca-relay", "health.json"),
+    str(_CFG.get("relay_health_path") or os.path.join(HOME, ".orca-relay", "health.json")),
 )
 ORCA_FROM_HANDLE = "cron-daily-stage1"
-TARGET_BOTS = ("planner", "lead")
+_TARGET_ROLES = _CFG.get("target_roles") if isinstance(_CFG.get("target_roles"), list) else ["planner", "lead"]
+TARGET_BOTS = tuple(str(_BOTS_MAP.get(role) or role) for role in _TARGET_ROLES)
+UTILITY_BOT = str(_BOTS_MAP.get("utility") or "utility")
 # (bot label, bot home dir) scanned for memory/archive/*review* docs
-BOT_DIRS = (
-    ("planner", os.environ.get("ORCA_PLANNER_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "planner"))),
-    ("lead", os.environ.get("ORCA_LEAD_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "lead"))),
-    ("utility", os.environ.get("ORCA_UTILITY_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "utility"))),
-)
+if isinstance(_CFG.get("bot_dirs"), list) and _CFG.get("bot_dirs"):
+    BOT_DIRS = tuple((str(row[0]), str(row[1])) for row in _CFG["bot_dirs"] if isinstance(row, (list, tuple)) and len(row) >= 2)
+else:
+    BOT_DIRS = (
+        ("planner", os.environ.get("ORCA_PLANNER_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "planner"))),
+        ("lead", os.environ.get("ORCA_LEAD_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "lead"))),
+        ("utility", os.environ.get("ORCA_UTILITY_BOT_DIR", os.path.join(ORCA_ROOT, "bots", "utility"))),
+    )
 
 COLLECT_TIMEOUT_S = 300
 STALL_TIMEOUT_S = 120
@@ -423,7 +446,7 @@ def build_handoff_body(
         "严禁 0 工具重复事实卡或空泛套话，也不要只报喜不报忧。\n"
         "2. 请在 23:29 前把 ≤15 行自省回复直接写入以下文件：\n"
         f"   {reply_path}\n"
-        "   （planner、lead各自只写自己的文件；不要发邮件回复，不要额外唤醒utility；写完即可关闭本征集子对话。）\n"
+        f"   （{'、'.join(TARGET_BOTS)}各自只写自己的文件；不要发邮件回复，不要额外唤醒{UTILITY_BOT}；写完即可关闭本征集子对话。）\n"
         "3. 回复至少覆盖：① 当日有效交付 vs 返工/逃逸/流程失误（含真实 Item 证据）；"
         "② 模型强度与 Output 体感；③ 排队卡点/对话噪音/文档膨胀来源；④ 明日最值得落地的 1~2 项改进。\n\n"
         f"主题：{date_str} 每日复盘事实征集 [Stage1]\n"

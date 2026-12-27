@@ -1,54 +1,54 @@
-# Team Code Review Protocol (SSOT)
+# 全队代码审查协议 v1.3（唯一事实 SSOT）
 
-> Applies to all managed repositories; standards are objective and uniform. Priority: explicit user request > repository `AGENTS.md` > this protocol.
+> 适用所有纳管仓（`project-a`、`torch`/`project-b`、`shared-skills` 等），标准完全客观统一。优先级：明确用户要求 > 仓内 `AGENTS.md` > 本协议。
 
-## 1. Three orthogonal review Subjects (equal weight, direct fix without extra approval)
+## 一、三个正交审查对象（Subjects，同权直改免请示）
 
-A full review covers all 3 dimensions; **never split by legacy role and drop a dimension**. Fix findings directly without extra Owner approval.
+完整审查必覆 3 维，**严禁按 Role 切块丢维度；精简性与正确性、性能完全同权，审查即直接下整改，无需额外请示 Owner**：
 
-1. **Correctness**: logic, state machines, boundaries, concurrency safety, design intent and `AGENTS.md` (cite clause and line; no generic style talk).
-2. **Performance**: hot-path complexity, lock/resource contention, memory and copies, throughput and P99 (against the online profile; never invent timings).
-3. **Simplification (fix directly without extra approval)** — two layers:
-   - **Architecture and module ownership**: is a new module/state machine/CLI/flag/compat layer necessary, or can an existing mechanism be reused (**a self-built consumer proves wiring, not necessity**)? Delete redundant abstractions, over-engineering, wheel reinvention and 0-caller dead symbols (ask Owner only if removal cuts an explicitly named core requirement or external public contract). Added/moved/renamed files answer 3 neighborhood questions: (a) right directory (shared logic in `utils/` or common base; no neighbor overlap)? (b) name matches reality? (c) no cycles/reverse dependencies?
-   - **Implementation and anti-test-bloat**: remove duplication, thin wrappers and dead code. Unit tests: (a) replace weak tests in place; (b) table-driven equivalence classes; test public contracts/state machines/concurrency/resource cleanup only; no one-bug-one-heavy-test; (c) subtraction first, no fake mocks; mark "unverified boundary" when untestable; (d) fast/slow layering (millisecond tests in Unit CI; second-level heavy tests separated).
-   - **Stage boundary**: correctness may add necessary regression tests; simplification **deletes only, never adds**.
+1. **正确性**：逻辑、状态机/边界/并发安全、设计预期与 `AGENTS.md`（报规范违背必引条款与代码行，禁泛谈风格）。
+2. **性能**：热点复杂度、锁/资源争用、内存/显存与拷贝、吞吐与 P99（对照线上画像评估，禁编造耗时）。
+3. **精简性（直接整改免请示）**：强制两层——
+   - **架构精简与模块归属**：新增模块/状态机/独立 CLI/开关/兼容层是否必要、能否复用既有机制（**自建消费者只证接线，不证必要**）；冗余抽象、过度工程、重复造轮子与 0-caller 死符号**直接删改瘦身**（仅当会砍掉 Owner 明确点名的核心需求或破坏对外公共契约时才问 Owner）。新增/移动/改名文件或抽象必核邻域 3 问：① 放对目录了吗（通用逻辑下沉 `utils/`/公共底座、不污染 `utils/`、不与邻域重叠）？② 名实相符吗？③ 无循环/反向依赖？
+   - **实现精简与防单测膨胀**：消重复、薄封装与死代码；单测守 4 原则：① 优先原地替换弱用例不叠数量；② 等价类表驱动、只测公共契约/状态机/并发与资源清理，禁一 Bug 一重型用例；③ 减法优先、禁假 Mock 凑数，测不到标「未验证边界」；④ 快慢分层（毫秒快测进 Unit CI，秒级重测分层）。
+   - **阶段边界**：正确性可补必要回归测；精简阶段**只删不增**。
 
-## 2. Four execution Actions and low-cost intake
+## 二、四个执行动作（Actions）与低成本接入
 
-Work is divided by Action; the coordinating bot orchestrates isolated workers in the worker layer. **Never subcontract across bots.** Review workers must not invoke built-in review/fan-out skills, and **`fast-model` never performs A3/A4 review, adjudication or simplification**.
+按 Action 分工，同一协调 Bot 在 Worker 层隔离编排，**严禁跨 Bot 转包**；审查 Worker **禁调内置 `code-review`/`enhance` 或隐式扇出 Skill**，**严禁 `fast-model` 承担 A3/A4 审查、裁决或精简**。
 
-- **A0/A1 · Objective collection and on-demand slicing (scripts + `fast-model:max`)**:
-  - Fixed `BASE..HEAD` read-only snapshot, diff and static card. Python static review uses `STATIC_REVIEW_ROOT` and `STATIC_REVIEW_PYTHON` with `-I -B`; exit `2` rejects, exit `1` forbids negative conclusions; mechanical structure only.
-  - **Rule classification and neighborhood topology**: (a) `[auto:A0]` mechanical items point to A0 rule IDs and **do not enter the A3 prompt**; (b) `[always:arch]` (first <=40 lines) contains repo-root and changed-directory `AGENTS.md` (add `tests/AGENTS.md` when tests change) plus a short directory-responsibility diagram and invariants; (c) `[on-demand]` thick docs are sliced verbatim on diff hits; otherwise emit a 1-line `title + line number`; (d) **neighborhood topology (~1–2KB)**: `repomap.py` + `changed function -> callers/callees file:line` + for added/renamed files, changed directory and `utils/`/`common/` neighbor summary; (e) A1 outputs verbatim slices only, **no paraphrase or subjective conclusions**.
-- **A3 · Same-subject independent Find (strong model)**: consume A1 slices and `Read` outer functions in parallel. Required: (a) deletion/replacement behavior audit (list original invariants first); (b) cross-file call-chain tracing; (c) performance and both simplification/ownership layers.
-- **A4 · Three-state verification, severity matrix and adjudication (heterogeneous strong model)**:
-  - Verify each finding against source into: **`CONFIRMED`** (legal input -> wrong output + source line), **`PLAUSIBLE`** (mechanism proven, depends on online characteristics; state what is missing), **`REFUTED`** (cite counter-evidence line).
-  - **Unified probability and severity filter**: look up `PLAUSIBLE` items in `production-reality-profile.md` (missing dimension must not erase the item; mark "pending online profile"); **`CONFIRMED` also passes the section 4 severity matrix**; a syntactic counterexample is not automatically P1/P2. L2/L3 also run **Gap Sweep** (missing guard, lock shrink, default flip, missing concurrency on replacement).
-- **A5 · Summary and sync (`fast-model:max` / coordinator)**: output a locatable short table, attribution (`important` / `pre_existing` / `nit`) and mandatory **unverified boundary**; never rewrite A4 adjudication.
+- **A0/A1 · 客观采集与按需切片（脚本 + `fast-model:max`）**：
+  - 固定 `BASE..HEAD` 只读快照、diff 与静态卡（Python/project-a 用 `Workspace/.agents/skills/python-static-review` + `/tmp/static-review-env/bin/python -I -B`；exit `2` 拒收、`1` 禁下负面结论；仅证机械结构）。
+  - **原则三分类与邻域拓扑**：① `[auto:A0]` 机械项在原则文档指 A0 规则 ID，**不进 A3 提示词**；② `[always:arch]`（≤40 行必附）含仓根+改动目录 `AGENTS.md`（动测挂 `tests/AGENTS.md`）+ 极短目录职责图与不变量；③ `[on-demand]` 厚文档按 Diff 命中摘原文，未命中只给 1 行 `标题+行号`；④ **邻域拓扑（~1–2KB）**：`repomap.py` + `修改函数→callers/callees file:line` + 新增/改名时附改动目录与 `utils/`/`common/` 邻域摘要；⑤ A1 只摘原文，**禁意译、禁主观结论**。
+- **A3 · 同 Subject 独立发现（`frontier-model`/`reasoning-model`）**：消费 A1 切片并行 `Read` 外层函数；必做：① 删除/替换行为审计（先列原不变量再查新代码）；② 跨文件调用链追踪；③ 性能与双层精简/归属核验。
+- **A4 · 三态验证、定级矩阵与裁决（异构强模型）**：
+  - 逐条核源码落三态：**`CONFIRMED`**（合法输入→错输出+源码行）、**`PLAUSIBLE`**（机制已证、依赖线上特征，必写缺何信息）、**`REFUTED`**（必引反证行）。
+  - **统一概率与定级过滤**：`PLAUSIBLE` 查 `production-reality-profile.md`（缺维禁抹除，标「待补线上画像」）；`CONFIRMED` **同样强制过第四节定级矩阵**，语法反例 ≠ P1/P2。L2/L3 同步做 **Gap Sweep**（提函数掉 guard、锁收缩、默认翻转、替身漏并发）。
+- **A5 · 汇总同步（`fast-model:max`/协调者）**：输出可定位短表、归属（`important`/`pre_existing`/`nit`）与必填「**未验证边界**」，不改写 A4 裁决。
 
-## 3. Objective review levels (L1 / L2 / L3)
+## 三、客观分级配法（L1 / L2 / L3）
 
-| Level | Scope | Action and strong-model allocation |
+| 档位 | 适用范围 | Action 与强模型配法 |
 |---|---|---|
-| **L1** | Docs, config, isolated fixes, unit-test additions (no public interface/core-path change) | A0/A1 (light or skip) -> **1 strong reviewer** (`reasoning-model:high` or `frontier-model:high`) covers all 3 Subjects |
-| **L2** | Routine feature, bugfix, Ready MR, R2+ incremental re-review | A0/A1 (`fast-model:max`) -> **strong model A (`reasoning-model:high`) full 3-Subject Find** -> **heterogeneous strong model B (`frontier-model:high`) Verify + Gap Sweep** -> A5 |
-| **L3** | Public contracts, multi-module changes, concurrency/lock/lifecycle, performance-critical paths, major architecture | A0/A1 (`fast-model:max`) -> **two strong models in parallel Find** -> **strong model (`frontier-model:max` / `reasoning-model:xhigh`) Verify + Gap Sweep** -> A5 |
+| **L1** | 文档、配置、孤立小修、单测补齐（无公共接口与核心链路改动） | A0/A1（轻采或跳过）→ **1 席强模型**（`reasoning-model:high` 或 `frontier-model:high`）过 3 Subject 收口 |
+| **L2** | 常规功能、Bugfix、一般 Ready MR、R2+ 增量复核 | A0/A1（`fast-model:max`）→ **强模型 A（`reasoning-model:high`）全 3 Subject Find** → **异构强模型 B（`frontier-model:high`）Verify + Gap Sweep** → A5 |
+| **L3** | 公共契约、多模块联动、并发/锁/生命周期、性能关键路径、架构大改 | A0/A1（`fast-model:max`）→ **双强（`frontier-model`+`reasoning-model`）平行 Find** → **强模型（`frontier-model:max`/`reasoning-model:xhigh`）Verify + Gap Sweep** → A5 |
 
-## 4. Severity matrix (trigger probability × severity × blast radius; all 3 Subjects equal)
+## 四、严重度定级（触发难易度 × 严重程度 × 影响面，三 Subject 同权）
 
-Severity = **trigger probability × severity × blast radius** for all Subjects; no production/CTF standards offline.
+定级本质 = **触发难易度（真实运行概率） × 严重程度 × 影响面**，正确性、性能、**精简性**同等适用，禁拿生产/CTF 标尺硬套离线工具：
 
-| Level | Production online service | Offline tool / static check / internal script | Simplification (all repos, fix directly without approval) | Gate and auto-fix |
+| 级别 | 生产在线服务（Torch / project-a 核心） | 离线工具 / 静态检查 / 内部脚本 | 精简性（全仓适用，直接整改免请示） | 门禁与自动修 |
 |---|---|---|---|---|
-| **P0** | Crash, silent wrong result, deadlock, device-memory/handle leak, real credential/auth leak | **Common high-frequency usage** crash, repo/data corruption, credential leak | Test hook in production public header, cycle/reverse dependency | **Must fix, blocks merge** |
-| **P1** | Clearly wrong logic or significant P99/throughput regression reachable by real traffic/normal config | **Common real code** high-frequency false positive/negative, or regression from this change | **Clear over-engineering / wheel reinvention, large dead code or 0-caller symbols, test bloat/fake mocks, wrong directory, line-limit breach** | **`introduced` must fix; `pre_existing` logged/cleaned, does not block** |
-| **P2** | Extreme config / low-probability exception-path flaw | Rare syntax, fallback CLI edge false negative, very low-probability race/TOCTOU | Minor local duplication or small readability cleanup (may fix once) | **Does not block; never enters multi-round auto-fix** |
-| **P3** | Minor style or readability suggestion | Same as left | Minor naming/comment nit | **Never blocks review or dispatches a fix** |
+| **P0** | 崩溃、静默算错、死锁、显存/句柄泄漏、真实凭据/鉴权泄露 | **常规高频用法**崩溃、损坏仓库/数据、或泄露凭据 | 生产公共头塞测试 Hook、引入循环/反向依赖 | **必修，阻断合入** |
+| **P1** | 真实流量/常规配置可触发的明显逻辑错或显著 P99/吞吐退化 | **常见真实代码**高频误报/漏报，或本次功能回归 | **明显过度工程/重复造轮子、大块死代码或 0-caller 旧符号、单测膨胀/假 Mock、模块放错目录、撞破行数门禁** | **本次 `introduced` 必修；`pre_existing` 登记或顺手清理，不卡单** |
+| **P2** | 极端配置/低概率异常路径瑕疵 | 罕见语法、回退 CLI 边缘漏报、极低概率竞态/TOCTOU | 零星局部重复或小段可读性收敛（可单次顺手删） | **不阻断；严禁进多轮自动修** |
+| **P3** | 轻微风格或可读性建议 | 同左 | 轻微命名/注释洁癖 | **绝不卡审、不派修** |
 
-## 5. Rounds, scope and anti-"garbage patch" discipline
+## 五、波次、作用域与防“垃圾补丁”纪律
 
-- **R1 full, R2+ incremental**: R2+ reviews only this round's diff, adjudicated items and direct regressions; net changes >30 lines or test changes refresh the static card. First line states `本次验证范围` and `整 MR 语义基准 SHA`.
-- **Three-Subject equal convergence**: automated fixes cover all `introduced` **P0/P1** (correctness + performance + simplification de-bloat together; never fix only the bug and keep bloat). P2/P3 and non-P0 `pre_existing` skip R2/R3; normally <=2 rounds, hard cap 3; R1 clears `introduced` P0/P1 and native CI is green -> release.
-- **Anti-garbage-patch**: never stack defensive boundary patches or specialized edge-case tests for low-probability P2/P3; if a prior round added over-defense/bloat or regressed, **revert and simplify first**.
-- **Ask-Owner discipline**: ask only when an online-profile dimension is missing (affecting P1/P2) or cutting an Owner-named core requirement/external contract; send directly in conversation / Needs-you, never only in local scratch.
-- Clear open external or machine-review threads on the remote before release/closure.
+- **R1 全量，R2+ 增量**：R2+ 只审本轮 Diff、已裁决项与直接回归，净改 >30 行或动测须刷静态卡。首行必标 `本次验证范围` 与 `整 MR 语义基准 SHA`。
+- **三 Subject 同权收敛**：自动修补覆盖本次 `introduced` 全部 **P0/P1（正确性 + 性能 + 精简去膨胀同步闭环，严禁只修漏洞不删冗余）**；P2/P3 与 `pre_existing` 非 P0 禁进 R2/R3；原则 ≤2 波、封顶 3 波，R1 清零 `introduced` P0/P1 且原生 CI 绿即放行。
+- **反垃圾补丁**：禁为低概率 P2/P3 叠防御边界补丁和特化边界单测；前轮产生过度防御/膨胀或回归时**优先回退精简**。
+- **待问 Owner 纪律**：仅缺线上画像（影响 P1/P2 判定）或拟砍 Owner 点名核心需求/外部契约时问 Owner，且**必须直接发到对话/Needs you 题干里**，严禁只存本地 scratch 不推送。
+- 放行/结案前清零远端 open 外部或机器评审线程。

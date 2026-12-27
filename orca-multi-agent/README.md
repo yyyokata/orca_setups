@@ -18,9 +18,6 @@ A reusable, vendor-neutral operating model for a 3-bot Orca team (**Planner, Lea
 | [`roles/planner.SOUL.md`](roles/planner.SOUL.md) | Role contract template for Planner |
 | [`roles/lead.SOUL.md`](roles/lead.SOUL.md) | Role contract template for Lead (sole execution hub) |
 | [`roles/utility.SOUL.md`](roles/utility.SOUL.md) | Role contract template for Utility |
-| [`roles/coder.SOUL.md`](roles/coder.SOUL.md) | Retired role note (kept only to redirect old links) |
-| [`model-tier-table.md`](model-tier-table.md) | Redirect pointer to `shared-rules/model-tier-table.md` |
-| [`handoff-protocol.md`](handoff-protocol.md) | Redirect pointer to `shared-rules/handoff-protocol.md` |
 
 The role files are abstracted templates. Replace bot identifiers, repository names, model routes and local automation names with your own. The canonical shared rules live only under `shared-rules/`; do not duplicate them in bot files.
 
