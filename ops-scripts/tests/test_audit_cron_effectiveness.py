@@ -2794,6 +2794,26 @@ class CanaryWindowAnchorTests(unittest.TestCase):
                 "workday_hours": 5.0, "workday_since_update": 5.0,
                 "reason": external.format("5.0", "5.0"),
             }, False),
+            ("external_approval_mon_220001_last_pass", "2026-12-28 22:00:01", "2026-12-29 10:35:00", {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 24.6,
+                "workday_hours": 24.6, "workday_since_update": 24.6,
+                "reason": external.format("24.6", "24.6"),
+            }, False),
+            ("external_approval_mon_0300_last_pass", "2026-12-28 03:00:00", "2026-12-29 10:35:00", {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 36.0,
+                "workday_hours": 36.0, "workday_since_update": 36.0,
+                "reason": external.format("36.0", "36.0"),
+            }, False),
+            ("external_approval_mon_0900_last_pass", "2026-12-28 09:00:00", "2026-12-29 10:35:00", {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 30.0,
+                "workday_hours": 30.0, "workday_since_update": 30.0,
+                "reason": external.format("30.0", "30.0"),
+            }, False),
+            ("external_approval_cross_night_delta_due_warn", "2026-12-28 18:00:01", "2026-12-29 10:35:00", {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 12.6,
+                "workday_hours": 12.6, "workday_since_update": 12.6,
+                "reason": external.format("12.6", "12.6"),
+            }, True),
             ("ready_upstream_stale_due_warn", mon_last, mon_now, {
                 "rule": "stale_waiting_on_ready_upstream", "stagnant_hours": 6.0,
                 "reason": ready.format("6.0"),
@@ -2810,6 +2830,22 @@ class CanaryWindowAnchorTests(unittest.TestCase):
                         finding, self._ts(last_text), self._ts(now_text), 3600.0
                     ),
                     expected,
+                )
+
+    def test_workday_hours_between_window_boundaries(self):
+        cases = [
+            ("cross_weekend_open", "2026-12-25 20:00:00", "2026-12-28 11:05:00", 2.0 + 65 / 60.0),
+            ("overnight_off_hours", "2026-12-28 18:00:01", "2026-12-29 10:35:00", (4 * 3600 - 1 + 35 * 60) / 3600.0),
+            ("before_window_truncated", "2026-12-28 09:00:00", "2026-12-28 10:30:00", 0.5),
+            ("after_window_truncated", "2026-12-28 21:30:00", "2026-12-28 23:00:00", 0.5),
+            ("weekend_only_zero", "2026-12-26 10:00:00", "2026-12-27 16:00:00", 0.0),
+        ]
+        for name, start_text, end_text, expected in cases:
+            with self.subTest(case=name):
+                self.assertAlmostEqual(
+                    audit._workday_hours_between(self._ts(start_text), self._ts(end_text)),
+                    expected,
+                    places=4,
                 )
 
     def test_canary_public_contracts_are_anchored_and_filtered(self):

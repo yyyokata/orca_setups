@@ -73,6 +73,9 @@ STALLED_THRESHOLD_RULE_DEFAULTS_H = {
 }
 STALE_UPSTREAM_DEFAULT_THRESHOLD_H = 4.0
 EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H = 3.0
+# Workday window in Asia/Shanghai: Mon-Fri [10:00, 22:00).
+WORKDAY_START_HOUR = 10
+WORKDAY_END_HOUR = 22
 DEFAULT_HISTORY_LIMIT = 48
 DEFAULT_MAX_ALERT_SAMPLES = 12
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000
@@ -2286,7 +2289,7 @@ def _nonneg_float(value: Any) -> float | None:
 
 
 def _workday_hours_between(start_ts: float, end_ts: float) -> float:
-    """Elapsed Mon-Fri CST hours, matching detect_stalled_loops.workday_hours_elapsed."""
+    """Elapsed Mon-Fri [10:00, 22:00) CST hours, matching detect_stalled_loops."""
     start = dt.datetime.fromtimestamp(start_ts, tz=CST)
     end = dt.datetime.fromtimestamp(end_ts, tz=CST)
     if end <= start:
@@ -2295,9 +2298,12 @@ def _workday_hours_between(start_ts: float, end_ts: float) -> float:
     day = start.date()
     while day <= end.date():
         if day.weekday() < 5:
-            day_start = dt.datetime(day.year, day.month, day.day, tzinfo=CST)
+            day_start = dt.datetime(
+                day.year, day.month, day.day, WORKDAY_START_HOUR, tzinfo=CST
+            )
+            day_end = day_start + dt.timedelta(hours=WORKDAY_END_HOUR - WORKDAY_START_HOUR)
             lo = max(start, day_start)
-            hi = min(end, day_start + dt.timedelta(days=1))
+            hi = min(end, day_end)
             if hi > lo:
                 total_s += (hi - lo).total_seconds()
         day += dt.timedelta(days=1)
@@ -2323,7 +2329,12 @@ def _stalled_finding_due_at_last_run(
         return age_s <= compare_max_age_s
 
     if rule == "external_approval_sla_exceeded":
-        if dt.datetime.fromtimestamp(last_ts, tz=CST).weekday() >= 5:
+        last_dt = dt.datetime.fromtimestamp(last_ts, tz=CST)
+        if (
+            last_dt.weekday() >= 5
+            or last_dt.hour < WORKDAY_START_HOUR
+            or last_dt.hour >= WORKDAY_END_HOUR
+        ):
             return False
         threshold_match = _OVER_THRESHOLD_RE.search(reason)
         threshold_h = (
