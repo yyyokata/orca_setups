@@ -66,6 +66,10 @@ DEFAULT_CANARY_MAX_USD = 15.0
 DEFAULT_HISTORY_LIMIT = 48
 DEFAULT_MAX_ALERT_SAMPLES = 12
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000
+CLEANUP_ACTIVE_WINDOW_HOURS = 5.0 / 60.0
+CLEANUP_FAST_COLLAB_HOURS = 0.25
+CLEANUP_FAST_NOTIFY_HOURS = 0.5
+CLEANUP_ROUND_ANCHOR_MAX_AGE_SEC = 5400.0
 
 CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
 WORKING_STATES = {"working", "running", "busy", "active"}
@@ -844,6 +848,7 @@ def _build_open_item_context(
     settings: dict[str, Any],
 ) -> dict[str, Any]:
     direct_ids: set[str] = set()
+    direct_chat_item_nums: dict[str, list[int]] = {}
     bot_open_numbers: set[int] = set()
     meta: list[dict[str, Any]] = []
     for it in items:
@@ -857,6 +862,8 @@ def _build_open_item_context(
         is_home = str(chat_obj.get("kind") or "").lower() == "home"
         if cid:
             direct_ids.add(cid)
+            if isinstance(num, int):
+                direct_chat_item_nums.setdefault(cid, []).append(num)
         title = str(it.get("title") or "")
         norm_title = _normalize_text(title, settings)
         mrs = _extract_mr_numbers(title)
@@ -880,9 +887,123 @@ def _build_open_item_context(
     return {
         "bot": bot,
         "directChatIds": direct_ids,
+        "directChatToItemNums": direct_chat_item_nums,
         "botOpenNumbers": bot_open_numbers,
         "items": meta,
     }
+
+
+def _fetch_item_show_snapshot(
+    runner: Callable[..., tuple[int, str, str]],
+    env: dict[str, str] | None,
+    orca_bin: str,
+    num: int,
+    *,
+    max_pages: int = 10,
+) -> dict[str, Any]:
+    if max_pages <= 0:
+        return {"item": {}, "events": [], "complete": False}
+    first = run_orca_json(
+        runner, env, orca_bin, ["bot", "item", "show", str(num), "--json"], f"bot item show({num})"
+    )
+    item = _dict(first.get("item"))
+    target_last_event_id = str(item.get("lastEventId") or "").strip()
+    events: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+
+    def add_page(page_events: list[Any]) -> bool:
+        for ev in page_events:
+            if not isinstance(ev, dict):
+                continue
+            eid = str(ev.get("id") or "").strip()
+            if eid:
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+            events.append(ev)
+        return bool(target_last_event_id and target_last_event_id in seen_ids)
+
+    page_events = _list(first.get("events"))
+    complete = add_page(page_events)
+    pages_fetched = 1
+    while not complete and pages_fetched < max_pages:
+        cursor = ""
+        for ev in reversed(page_events):
+            if isinstance(ev, dict):
+                eid = str(ev.get("id") or "").strip()
+                if eid:
+                    cursor = eid
+                    break
+        if not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+        try:
+            page = run_orca_json(
+                runner,
+                env,
+                orca_bin,
+                ["bot", "item", "show", str(num), "--after", cursor, "--json"],
+                f"bot item show({num}) after {cursor}",
+            )
+        except Exception:  # noqa: BLE001
+            break
+        pages_fetched += 1
+        page_events = _list(page.get("events"))
+        if not page_events:
+            complete = not target_last_event_id
+            break
+        complete = add_page(page_events)
+    return {"item": item, "events": events, "complete": complete}
+
+
+def _was_item_open_at(
+    item_show_result: dict[str, Any], ts_ms: int, complete: bool = False
+) -> bool | None:
+    if not complete:
+        return None
+    events = _list(item_show_result.get("events"))
+    valid: list[tuple[int, int, str, dict[str, Any]]] = []
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "").strip().lower()
+        at = ev.get("at")
+        if (
+            kind not in {"made", "status"}
+            or not isinstance(at, int)
+            or isinstance(at, bool)
+            or at <= 0
+        ):
+            continue
+        valid.append((at, idx, kind, ev))
+    if not valid:
+        created_at = _dict(item_show_result.get("item")).get("createdAt")
+        if (
+            isinstance(created_at, int)
+            and not isinstance(created_at, bool)
+            and created_at > 0
+            and created_at > ts_ms
+        ):
+            return False
+        return None
+    valid.sort(key=lambda row: (row[0], row[1]))
+    if valid[0][0] > ts_ms:
+        return False
+    final_state = ""
+    for at, _, kind, ev in valid:
+        if at > ts_ms:
+            break
+        data = _dict(ev.get("data"))
+        if kind == "made":
+            final_state = str(data.get("status") or "planned").strip().lower()
+        else:
+            final_state = str(data.get("to") or "").strip().lower()
+    if final_state in {"done", "canceled", "cancelled"}:
+        return False
+    if final_state in {"planned", "working", "in_progress", "waiting", "needs_you"}:
+        return True
+    return None
 
 
 def _match_open_item_reason(
@@ -1129,6 +1250,26 @@ def _cleanup_state_health_precheck(settings: dict[str, Any], now_ts: float) -> t
     return False, ""
 
 
+def _parse_refused_map(lines: list[str]) -> dict[str, str]:
+    refused: dict[str, str] = {}
+    for line in lines:
+        mr = REFUSED_SUMMARY_RE.match(line)
+        if not mr:
+            continue
+        reason = mr.group(2)
+        ids_part = ""
+        m_ids = re.search(r"\(ids:\s*([^)]*)\)", reason)
+        if m_ids:
+            ids_part = m_ids.group(1)
+            reason = reason[: m_ids.start()].strip()
+        for cid in ids_part.split(","):
+            cid = cid.strip()
+            if not cid or cid.startswith("+"):
+                continue
+            refused[cid[:8]] = reason[:160]
+    return refused
+
+
 def probe_cleanup(
     runtime: dict[str, Any],
     spec: dict[str, Any],
@@ -1162,19 +1303,7 @@ def probe_cleanup(
         for line in last_round["lines"]:
             for m in re.finditer(r"\bclosed=(\d+)", line):
                 closed_total += int(m.group(1))
-            mr = REFUSED_SUMMARY_RE.match(line)
-            if mr:
-                reason = mr.group(2)
-                ids_part = ""
-                m_ids = re.search(r"\(ids:\s*([^)]*)\)", reason)
-                if m_ids:
-                    ids_part = m_ids.group(1)
-                    reason = reason[: m_ids.start()].strip()
-                for cid in ids_part.split(","):
-                    cid = cid.strip()
-                    if not cid or cid.startswith("+"):
-                        continue
-                    refused_map[cid[:8]] = reason[:160]
+        refused_map = _parse_refused_map(last_round["lines"])
         last_round_ok = _parse_bool(parse_fields(last_round["head"]).get("ok")) and not any(
             line.strip().startswith("ERROR:") for line in last_round["lines"]
         )
@@ -1214,6 +1343,7 @@ def probe_cleanup(
     internal_bots = set(str(x) for x in (_list(cfg.get("internal_collab_bots")) or ["lead", "worker"]))
     home_ids: set[str] = set()
     all_direct_item_ids: set[str] = set()
+    all_direct_item_nums: dict[str, set[int]] = {}
     residual_samples: list[dict[str, Any]] = []
     refused_samples: list[dict[str, Any]] = []
     zombie_samples: list[dict[str, Any]] = []
@@ -1222,6 +1352,10 @@ def probe_cleanup(
     total_open = 0
     total_open_items = 0
     last_round_ts = float(last_round["ts"]) if last_round is not None else None
+    anchor_fresh = (
+        last_round_ts is not None
+        and 0 <= (now_ts - last_round_ts) <= CLEANUP_ROUND_ANCHOR_MAX_AGE_SEC
+    )
 
     for bot in settings["cleanup_bots"]:
         chats = bot_chats[bot]
@@ -1238,6 +1372,8 @@ def probe_cleanup(
                     home_ids.add(cid)
         item_ctx = _build_open_item_context(bot, items, chats_by_id, settings)
         all_direct_item_ids |= item_ctx["directChatIds"]
+        for cid, nums in item_ctx["directChatToItemNums"].items():
+            all_direct_item_nums.setdefault(cid, set()).update(nums)
 
         periodic_groups: dict[str, list[tuple[int, int, str]]] = {}
         for c in open_chats:
@@ -1286,13 +1422,18 @@ def probe_cleanup(
             is_run = bool(grp and grp.startswith("run:"))
             is_notify = _is_fast_notify_chat(title, settings)
             is_sync_or_tmp = title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS)
-            is_fast_rule = (
-                cid in old_periodic
-                or cid in inactive_or_oneshot
-                or is_sync_or_tmp
-                or is_notify
-                or bot in internal_bots
-            )
+            rule_threshold_hours = 0.0
+            if cid in old_periodic:
+                rule_threshold_hours = CLEANUP_ACTIVE_WINDOW_HOURS
+            elif cid in inactive_or_oneshot:
+                rule_threshold_hours = CLEANUP_FAST_NOTIFY_HOURS
+            elif is_sync_or_tmp:
+                rule_threshold_hours = CLEANUP_FAST_COLLAB_HOURS
+            elif is_notify:
+                rule_threshold_hours = CLEANUP_FAST_NOTIFY_HOURS
+            elif bot in internal_bots:
+                rule_threshold_hours = CLEANUP_FAST_COLLAB_HOURS
+            is_fast_rule = rule_threshold_hours > 0.0
 
             # Check policy redlines / intentional keep rules first (never count as cleanup misses).
             item_reason = _match_open_item_reason(bot, c, item_ctx, age_ms=age_ms, settings=settings)
@@ -1305,12 +1446,26 @@ def probe_cleanup(
                 continue
 
             if is_fast_rule:
-                stale = age_hours > idle_hours or ((is_run or is_notify) and cross_day)
+                meets_alert = age_hours > idle_hours or ((is_run or is_notify) and cross_day)
+                if not meets_alert:
+                    stale = False
+                elif anchor_fresh:
+                    age_at_last_round_hours = (float(last_round_ts) - int(raw_act) / 1000.0) / 3600.0
+                    stale = age_at_last_round_hours >= rule_threshold_hours
+                else:
+                    stale = age_hours >= rule_threshold_hours
             else:
                 # General non-protected chat on owner bots follows the 24h idle rule.
-                if last_round_ts is not None:
-                    age_at_last_round_hours = (last_round_ts - int(raw_act) / 1000.0) / 3600.0
-                    stale = age_hours > 24.0 and age_at_last_round_hours > 24.0
+                if last_round_ts is not None and age_hours > 24.0:
+                    age_at_last_round_hours = (
+                        float(last_round_ts) - int(raw_act) / 1000.0
+                    ) / 3600.0
+                    if age_at_last_round_hours > 24.0:
+                        stale = True
+                    elif not anchor_fresh:
+                        stale = age_hours > max(24.0 + idle_hours, idle_hours)
+                    else:
+                        stale = False
                 else:
                     stale = age_hours > max(24.0 + idle_hours, idle_hours)
             if not stale:
@@ -1387,15 +1542,19 @@ def probe_cleanup(
     stale_count = len(residual_samples)
     refused_stale_count = len(refused_samples) + len(zombie_samples)
 
-    # Mis-kill check across recent rounds: closed records matching Home or open-item chats.
+    # Mis-kill check across recent live rounds: closed records matching Home or open-item chats.
+    item_show_cache: dict[int, dict[str, Any] | None] = {}
     miskill_samples: list[dict[str, Any]] = []
     seen_miskill: set[tuple[str, str]] = set()
-    for rnd in (recent_rounds or log_entries)[-5:]:
+    for rnd in (complete_live_entries or live_entries)[-5:]:
+        round_refused_ids = set(_parse_refused_map(rnd["lines"]))
         for line in rnd["lines"]:
             mc = CLOSE_LINE_RE.match(line)
             if not mc:
                 continue
             short_id = mc.group(2).strip()
+            if short_id[:8] in round_refused_ids:
+                continue
             title = mc.group(4).strip()
             reason = ""
             if title.strip().lower() == "home":
@@ -1403,6 +1562,38 @@ def probe_cleanup(
             elif any(h.startswith(short_id) for h in home_ids):
                 reason = "closed_home_chat"
             elif any(d.startswith(short_id) for d in all_direct_item_ids):
+                direct_cids = [d for d in all_direct_item_ids if d.startswith(short_id)]
+                item_nums: set[int] = set()
+                for cid in direct_cids:
+                    item_nums.update(all_direct_item_nums.get(cid, ()))
+                rnd_ts = rnd.get("ts")
+                if (
+                    item_nums
+                    and isinstance(rnd_ts, (int, float))
+                    and not isinstance(rnd_ts, bool)
+                    and rnd_ts > 0
+                ):
+                    close_ts_ms = int(rnd_ts * 1000)
+                    all_closed = True
+                    for num in item_nums:
+                        if num not in item_show_cache:
+                            try:
+                                item_show_cache[num] = _fetch_item_show_snapshot(
+                                    runner, env, orca_bin, num
+                                )
+                            except Exception:  # noqa: BLE001
+                                item_show_cache[num] = None
+                        snapshot = item_show_cache[num] or {}
+                        if (
+                            _was_item_open_at(
+                                snapshot, close_ts_ms, complete=bool(snapshot.get("complete"))
+                            )
+                            is not False
+                        ):
+                            all_closed = False
+                            break
+                    if all_closed:
+                        continue
                 reason = "closed_open_item_chat"
             if reason and (short_id, reason) not in seen_miskill:
                 seen_miskill.add((short_id, reason))

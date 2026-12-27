@@ -185,7 +185,7 @@ ORCA_CLI_COMMAND=/opt/orca/cli/bin/orca
 25 23 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_sync_setups.py --live >> /tmp/orca-cron-sync-setups.log 2>&1
 
 # Hourly effectiveness audit + stable-graduation observer (silent ledger when healthy)
-30 * * * * /usr/bin/python3 /opt/orca/ops-scripts/audit_cron_effectiveness.py --live >> /tmp/orca-cron-effectiveness.log 2>&1
+35 * * * * /usr/bin/python3 /opt/orca/ops-scripts/audit_cron_effectiveness.py --live >> /tmp/orca-cron-effectiveness.log 2>&1
 ```
 
 ## Tests

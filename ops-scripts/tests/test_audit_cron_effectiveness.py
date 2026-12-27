@@ -487,6 +487,516 @@ class CleanupProbeTests(unittest.TestCase):
         self.assertEqual(len(mis), 1)
         self.assertEqual(mis[0]["reason"], "closed_home_title")
 
+    def _run_probe(
+        self,
+        log_lines: list[str],
+        *,
+        chats: dict[str, list[dict]] | None = None,
+        items: dict[str, list[dict]] | None = None,
+        item_show: dict[int, object] | None = None,
+        now_ts: float = NOW_TS,
+        bots: list[str] | None = None,
+        state_content: object = None,
+    ) -> tuple[dict, list[list[str]]]:
+        bots = bots or ["Utility"]
+        log_file = self._write_log(log_lines)
+        runtime, spec = make_cleanup_runtime(self.tmp, log_file, bots)
+        state_path = os.path.join(self.tmp, "cleanup-state.json")
+        if state_content is not None:
+            Path(state_path).write_text(
+                state_content
+                if isinstance(state_content, str)
+                else json.dumps(state_content, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        else:
+            try:
+                os.unlink(state_path)
+            except FileNotFoundError:
+                pass
+        runtime["settings"]["cleanup_state_file"] = state_path
+        chats = chats or {b: [] for b in bots}
+        items = items or {b: [] for b in bots}
+        item_show = item_show or {}
+        show_calls: list[list[str]] = []
+        show_page_idx: dict[int, int] = {}
+
+        def runner(cmd, timeout=60, env=None):
+            if cmd[1:3] == ["worktree", "ps"]:
+                return ok_json({"worktrees": []})
+            if cmd[1:3] == ["automations", "list"]:
+                return ok_json({"automations": []})
+            if cmd[1:3] == ["bot", "chats"]:
+                bot = cmd[cmd.index("--bot") + 1]
+                return ok_json({"bot": bot, "chats": chats.get(bot, [])})
+            if cmd[1:4] == ["bot", "item", "list"]:
+                bot = cmd[cmd.index("--bot") + 1]
+                return ok_json({"items": items.get(bot, [])})
+            if cmd[1:4] == ["bot", "item", "show"]:
+                num = int(cmd[4])
+                show_calls.append(list(cmd))
+                idx = show_page_idx.get(num, 0)
+                show_page_idx[num] = idx + 1
+                val = item_show.get(num)
+                if isinstance(val, list):
+                    val = val[idx] if idx < len(val) else {"item": {}, "events": []}
+                elif idx > 0 and isinstance(val, dict):
+                    val = {"item": {}, "events": []}
+                if isinstance(val, tuple):
+                    return val
+                if val is None:
+                    return 1, "", "item show failed"
+                return ok_json(val)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        res = audit.probe_cleanup(
+            runtime, spec, runtime["settings"], now_ts, now_ts - 3600, runner, {}
+        )
+        return res, show_calls
+
+    def test_cleanup_mis_kill_item_timeline_filters_only_closed_at_round(self):
+        round_ms = int(NOW_TS * 1000) - 3600 * 1000
+        cid = "dddddddd-1111-2222-3333-444444444444"
+        log_lines = [
+            "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+            "- Utility: open=0 protected=0 kept=0 close_candidates=1 closed=1 refused=0",
+            "  CLOSE [rule2_bot_internal_collab_15m] dddddddd (0.5h) Planner: direct item work",
+        ]
+        items = {
+            "Utility": [
+                {
+                    "number": 181,
+                    "title": "Direct item",
+                    "status": "in_progress",
+                    "chat": {"id": cid, "kind": "subchat", "title": "Planner: direct item work"},
+                    "links": [],
+                }
+            ]
+        }
+        def status_ev(eid: str, at: int, src: str, dst: str) -> dict:
+            return {"id": eid, "kind": "status", "at": at, "data": {"from": src, "to": dst}}
+
+        def made_ev(eid: str, at: int, status: str = "planned") -> dict:
+            return {"id": eid, "kind": "made", "at": at, "data": {"status": status}}
+
+        def commented_ev(idx: int, at: int) -> dict:
+            return {"id": f"c{idx}", "kind": "commented", "at": at, "data": {"text": "x"}}
+
+        made = made_ev("e1", round_ms - 3 * 3600 * 1000)
+        in_progress = status_ev("e2", round_ms - 2 * 3600 * 1000, "planned", "in_progress")
+        done_before = status_ev("e3", round_ms - 10 * 60 * 1000, "in_progress", "done")
+        done_after = status_ev("e4", round_ms + 10 * 60 * 1000, "in_progress", "done")
+        waiting_before = status_ev("e5", round_ms - 10 * 60 * 1000, "planned", "waiting")
+        reopen_after = status_ev("e6", round_ms + 10 * 60 * 1000, "done", "in_progress")
+        created_ev = made_ev("e7", round_ms + 1000)
+        unknown_ev = made_ev("e8", round_ms - 1000, "mystery")
+        first_page_50 = [
+            made_ev("p0", round_ms - 4 * 3600 * 1000),
+            status_ev("p1", round_ms - 3 * 3600 * 1000, "planned", "in_progress"),
+            *[commented_ev(i, round_ms - 2 * 3600 * 1000) for i in range(47)],
+            status_ev("p2", round_ms - 3600 * 1000, "in_progress", "done"),
+        ]
+        reopen_before = status_ev("p3", round_ms - 5 * 60 * 1000, "done", "in_progress")
+        active_page_50 = [
+            made_ev("q0", round_ms - 4 * 3600 * 1000),
+            status_ev("q1", round_ms - 3 * 3600 * 1000, "planned", "in_progress"),
+            *[commented_ev(100 + i, round_ms - 2 * 3600 * 1000) for i in range(48)],
+        ]
+        done_in_page2 = status_ev("q2", round_ms - 10 * 60 * 1000, "in_progress", "done")
+        reopen_after_round = status_ev("q3", round_ms + 10 * 60 * 1000, "done", "in_progress")
+        done_page = [
+            made_ev("r0", round_ms - 2 * 3600 * 1000),
+            status_ev("r1", round_ms - 10 * 60 * 1000, "planned", "done"),
+        ]
+        cases = [
+            (
+                "closed_then_reopened",
+                {"item": {"lastEventId": "e6"}, "events": [made, in_progress, done_before, reopen_after]},
+                False,
+                1,
+            ),
+            (
+                "unsorted_events_still_closed",
+                {"item": {"lastEventId": "e3"}, "events": [done_before, made, in_progress]},
+                False,
+                1,
+            ),
+            (
+                "created_after_round",
+                {"item": {"createdAt": round_ms + 1000, "lastEventId": "e7"}, "events": [created_ev]},
+                False,
+                1,
+            ),
+            (
+                "active_in_progress",
+                {"item": {"lastEventId": "e4"}, "events": [made, in_progress, done_after]},
+                True,
+                1,
+            ),
+            (
+                "active_waiting",
+                {"item": {"lastEventId": "e4"}, "events": [made, waiting_before, done_after]},
+                True,
+                1,
+            ),
+            ("planned_only", {"item": {"lastEventId": "e1"}, "events": [made]}, True, 1),
+            ("cli_failure", (1, "", "boom"), True, 1),
+            ("no_valid_events", {"item": {"createdAt": round_ms - 1000}, "events": []}, True, 1),
+            (
+                "unknown_state",
+                {"item": {"lastEventId": "e8"}, "events": [unknown_ev]},
+                True,
+                1,
+            ),
+            (
+                "first_page_50_done_after_page_reopen_before_round",
+                [
+                    {"item": {"lastEventId": "p3"}, "events": first_page_50},
+                    {"item": {}, "events": [reopen_before]},
+                ],
+                True,
+                2,
+            ),
+            (
+                "first_page_active_after_page_done_then_reopen_after_round",
+                [
+                    {"item": {"lastEventId": "q3"}, "events": active_page_50},
+                    {"item": {}, "events": [done_in_page2, reopen_after_round]},
+                ],
+                False,
+                2,
+            ),
+            (
+                "empty_tail_before_last_event",
+                [
+                    {"item": {"lastEventId": "r9"}, "events": done_page},
+                    {"item": {}, "events": []},
+                ],
+                True,
+                2,
+            ),
+            (
+                "cursor_no_progress",
+                [
+                    {"item": {"lastEventId": "s9"}, "events": [
+                        made_ev("s0", round_ms - 2 * 3600 * 1000),
+                        status_ev("s1", round_ms - 10 * 60 * 1000, "planned", "done"),
+                    ]},
+                    {"item": {}, "events": [
+                        status_ev("s1", round_ms - 10 * 60 * 1000, "planned", "done"),
+                    ]},
+                ],
+                True,
+                2,
+            ),
+            (
+                "max_pages_cap",
+                [
+                    {"item": {"lastEventId": "z99"}, "events": [commented_ev(0, round_ms - 1000)]},
+                    *[
+                        {"item": {}, "events": [commented_ev(i, round_ms - 1000)]}
+                        for i in range(1, 12)
+                    ],
+                ],
+                True,
+                10,
+            ),
+            (
+                "after_page_cli_failure",
+                [
+                    {"item": {"lastEventId": "u9"}, "events": [
+                        made_ev("u0", round_ms - 2 * 3600 * 1000),
+                        status_ev("u1", round_ms - 10 * 60 * 1000, "planned", "done"),
+                    ]},
+                    (1, "", "boom"),
+                ],
+                True,
+                2,
+            ),
+        ]
+        for name, show_result, expect_mis_kill, expected_calls in cases:
+            with self.subTest(name=name):
+                res, show_calls = self._run_probe(
+                    log_lines, items=items, item_show={181: show_result}
+                )
+                self.assertEqual([c[4] for c in show_calls], ["181"] * expected_calls, name)
+                if expected_calls > 1:
+                    self.assertTrue(all("--after" in c for c in show_calls[1:]), name)
+                    first_events = show_result[0].get("events", [])
+                    self.assertEqual(
+                        show_calls[1][show_calls[1].index("--after") + 1],
+                        first_events[-1]["id"],
+                        name,
+                    )
+                self.assertEqual(res["details"]["mis_kill"], 1 if expect_mis_kill else 0, name)
+                mis = [s for s in res["samples"] if s.get("type") == "mis_kill"]
+                if expect_mis_kill:
+                    self.assertEqual(res["status"], "FAIL", name)
+                    self.assertEqual([s["reason"] for s in mis], ["closed_open_item_chat"], name)
+                else:
+                    self.assertEqual(res["status"], "PASS", name)
+                    self.assertEqual(mis, [], name)
+
+        two_round_log = [
+            "[2026-12-27 12:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+            "- Utility: open=0 protected=0 kept=0 close_candidates=1 closed=1 refused=0",
+            "  CLOSE [rule2_bot_internal_collab_15m] dddddddd (0.5h) Planner: direct item work",
+            "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+            "- Utility: open=0 protected=0 kept=0 close_candidates=1 closed=1 refused=0",
+            "  CLOSE [rule2_bot_internal_collab_15m] dddddddd (0.5h) Planner: direct item work",
+        ]
+        round1_ms = round_ms - 3600 * 1000
+        cache_pages = [
+            {
+                "item": {"lastEventId": "m3"},
+                "events": [
+                    made_ev("m0", round1_ms - 3 * 3600 * 1000),
+                    status_ev("m1", round1_ms - 2 * 3600 * 1000, "planned", "in_progress"),
+                    status_ev("m2", round1_ms - 10 * 60 * 1000, "in_progress", "done"),
+                ],
+            },
+            {
+                "item": {},
+                "events": [
+                    status_ev("m3", round1_ms + 30 * 60 * 1000, "done", "in_progress"),
+                ],
+            },
+        ]
+        res, show_calls = self._run_probe(two_round_log, items=items, item_show={181: cache_pages})
+        self.assertEqual(len(show_calls), 2)
+        self.assertTrue(all("--after" in c for c in show_calls[1:]))
+        mis = [s for s in res["samples"] if s.get("type") == "mis_kill"]
+        self.assertEqual(res["details"]["mis_kill"], 1)
+        self.assertEqual([s["round_ts"] for s in mis], ["2026-12-27 13:00:00"])
+        self.assertEqual(res["status"], "FAIL")
+
+    def test_cleanup_mis_kill_ignores_dry_run_refused_and_scans_live_fallback(self):
+        live_header = "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=2"
+        dry_run_header = "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=dry-run ok=True stalled=0 alert_sent=False candidates=1"
+        cases = [
+            (
+                "dry_run_only",
+                [
+                    dry_run_header,
+                    "- Utility: open=0 protected=0 kept=0 close_candidates=1 closed=1 refused=0",
+                    "  CLOSE [old_periodic_run] bbbbbbbb (30.0h) Home",
+                ],
+                [],
+            ),
+            (
+                "refused_in_live_round",
+                [
+                    live_header,
+                    "- Utility: open=0 protected=0 kept=0 close_candidates=2 closed=2 refused=1",
+                    "  CLOSE [rule2_bot_notify_or_cron_30m] rrrrrrrr (40.0h) Home",
+                    "  CLOSE [rule2_bot_notify_or_cron_30m] hhhhhhhh (40.0h) Home",
+                    "      REFUSED_SUMMARY: [x1] It has running workers, unread mail or an unanswered request. (ids: rrrrrrrr)",
+                ],
+                ["hhhhhhhh"],
+            ),
+            (
+                "incomplete_live_round_fallback",
+                [
+                    "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False",
+                    "- Utility: open=0 protected=0 kept=0 close_candidates=1 closed=1 refused=0",
+                    "  CLOSE [old_periodic_run] hhhhhhhh (30.0h) Home",
+                ],
+                ["hhhhhhhh"],
+            ),
+        ]
+        for name, log_lines, expected_prefixes in cases:
+            with self.subTest(name=name):
+                res, show_calls = self._run_probe(log_lines)
+                self.assertEqual(show_calls, [], name)
+                prefixes = [
+                    s["chat_id_prefix"]
+                    for s in res["samples"]
+                    if s.get("type") == "mis_kill"
+                ]
+                self.assertEqual(prefixes, expected_prefixes, name)
+                self.assertEqual(res["details"]["mis_kill"], len(expected_prefixes), name)
+
+    def test_cleanup_stale_residual_anchors_fast_rule_to_last_round_threshold(self):
+        notify_cid = "43e0c898-1111-2222-3333-444444444444"
+        created_ts = dt.datetime(2026, 12, 27, 23, 41, 0, tzinfo=CST).timestamp()
+
+        def notify_chat():
+            return {
+                "id": notify_cid,
+                "title": "Utility: 2026-12-27 全员正向表扬通报（无需回复）",
+                "home": False,
+                "self": False,
+                "closed": False,
+                "lastActivityAt": int(created_ts * 1000),
+            }
+
+        cases = [
+            (
+                "previous_round_under_30m",
+                dt.datetime(2026, 12, 28, 0, 30, 1, tzinfo=CST).timestamp(),
+                [
+                    "[2026-12-28 00:00:01] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+                    "- Utility: open=1 protected=0 kept=1 close_candidates=0 closed=0 refused=0",
+                ],
+                False,
+            ),
+            (
+                "last_round_past_30m",
+                dt.datetime(2026, 12, 28, 0, 35, 0, tzinfo=CST).timestamp(),
+                [
+                    "[2026-12-28 00:30:01] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+                    "- Utility: open=1 protected=0 kept=0 close_candidates=1 closed=0 refused=0",
+                ],
+                True,
+            ),
+        ]
+        for name, now_ts, log_lines, expect_stale in cases:
+            with self.subTest(name=name):
+                res, _ = self._run_probe(
+                    log_lines, chats={"Utility": [notify_chat()]}, now_ts=now_ts
+                )
+                stale = [s for s in res["samples"] if s.get("type") == "stale_residual"]
+                self.assertEqual(res["details"]["stale_residual"], 1 if expect_stale else 0, name)
+                self.assertEqual([s["chat_id"] for s in stale], [notify_cid] if expect_stale else [], name)
+                self.assertEqual(res["status"], "WARN" if expect_stale else "PASS", name)
+
+    def test_cleanup_stale_anchor_fallback_when_cleanup_stalled_or_missing(self):
+        notify_cid = "db26bdd9-1111-2222-3333-444444444444"
+        general_cid = "eeeeeeee-1111-2222-3333-444444444444"
+        notify_created = dt.datetime(2026, 12, 27, 23, 41, 0, tzinfo=CST).timestamp()
+        fresh_notify = dt.datetime(2026, 12, 27, 23, 50, 0, tzinfo=CST).timestamp()
+        general_28h = dt.datetime(2026, 12, 26, 10, 0, 0, tzinfo=CST).timestamp()
+        general_31h = dt.datetime(2026, 12, 26, 7, 0, 0, tzinfo=CST).timestamp()
+        stale_live = [
+            "[2026-12-27 22:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+            "- Utility: open=1 protected=0 kept=1 close_candidates=0 closed=0 refused=0",
+        ]
+
+        def notify_chat(cid: str, ts: float) -> dict:
+            return {
+                "id": cid,
+                "title": "Utility: 2026-12-27 全员正向表扬通报（无需回复）",
+                "home": False,
+                "self": False,
+                "closed": False,
+                "lastActivityAt": int(ts * 1000),
+            }
+
+        def general_chat(ts: float) -> dict:
+            return {
+                "id": general_cid,
+                "title": "General owner bot topic",
+                "home": False,
+                "self": False,
+                "closed": False,
+                "lastActivityAt": int(ts * 1000),
+            }
+
+        def live_round(ts_str: str) -> list[str]:
+            return [
+                f"[{ts_str}] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=1",
+                "- Utility: open=1 protected=0 kept=1 close_candidates=0 closed=0 refused=0",
+            ]
+
+        cases = [
+            (
+                "stale_anchor_past_threshold",
+                dt.datetime(2026, 12, 28, 0, 35, 0, tzinfo=CST).timestamp(),
+                stale_live,
+                notify_chat(notify_cid, notify_created),
+                True,
+            ),
+            (
+                "stale_anchor_fresh_cross_day_notify",
+                dt.datetime(2026, 12, 28, 0, 10, 0, tzinfo=CST).timestamp(),
+                stale_live,
+                notify_chat(notify_cid, fresh_notify),
+                False,
+            ),
+            (
+                "missing_anchor_past_threshold",
+                dt.datetime(2026, 12, 28, 0, 35, 0, tzinfo=CST).timestamp(),
+                [
+                    "[2026-12-27 22:00:00] [cron_cleanup_chats] mode=dry-run ok=True stalled=0 alert_sent=False candidates=0",
+                    "- Utility: open=0 protected=0 kept=0 close_candidates=0 closed=0 refused=0",
+                ],
+                notify_chat(notify_cid, notify_created),
+                True,
+            ),
+            (
+                "general_24h_old_proof_stale_anchor",
+                NOW_TS,
+                live_round("2026-12-27 12:00:00"),
+                general_chat(general_28h),
+                True,
+            ),
+            (
+                "general_24h_old_proof_anchor_89m",
+                NOW_TS,
+                live_round("2026-12-27 12:31:00"),
+                general_chat(general_28h),
+                True,
+            ),
+            (
+                "general_24h_old_proof_anchor_91m",
+                NOW_TS,
+                live_round("2026-12-27 12:29:00"),
+                general_chat(general_28h),
+                True,
+            ),
+            (
+                "general_24h_missing_anchor_fallback",
+                NOW_TS,
+                [
+                    "[2026-12-27 12:00:00] [cron_cleanup_chats] mode=dry-run ok=True stalled=0 alert_sent=False candidates=0",
+                    "- Utility: open=0 protected=0 kept=0 close_candidates=0 closed=0 refused=0",
+                ],
+                general_chat(general_31h),
+                True,
+            ),
+        ]
+        for name, now_ts, log_lines, chat, expect_stale in cases:
+            with self.subTest(name=name):
+                res, _ = self._run_probe(
+                    log_lines, chats={"Utility": [chat]}, now_ts=now_ts
+                )
+                stale_ids = [
+                    s["chat_id"]
+                    for s in res["samples"]
+                    if s.get("type") == "stale_residual"
+                ]
+                self.assertEqual(res["details"]["stale_residual"], 1 if expect_stale else 0, name)
+                self.assertEqual(stale_ids, [chat["id"]] if expect_stale else [], name)
+                self.assertEqual(res["status"], "WARN" if expect_stale else "PASS", name)
+
+        state = {
+            "version": 1,
+            "refused_chats": {
+                general_cid: {
+                    "bot": "Utility",
+                    "first_refused_at": int(NOW_TS * 1000) - 30 * 3600 * 1000,
+                    "last_refused_at": int(NOW_TS * 1000) - 1000,
+                    "reason": "It has running workers, unread mail or an unanswered request.",
+                    "title": "General owner bot topic",
+                }
+            },
+        }
+        res, _ = self._run_probe(
+            live_round("2026-12-27 12:00:00"),
+            chats={"Utility": [general_chat(general_28h)]},
+            now_ts=NOW_TS,
+            state_content=state,
+        )
+        self.assertEqual(res["details"]["stale_residual"], 0)
+        self.assertEqual(res["details"]["refused_zombie_24h"], 1)
+        self.assertEqual(res["details"]["refused_zombies"], 1)
+        self.assertEqual(res["details"]["refused_stale"], 1)
+        self.assertIn("refused_zombie_24h", res["issue_codes"])
+        self.assertNotIn("stale_residual", res["issue_codes"])
+        zombies = [s for s in res["samples"] if s.get("type") == "refused_zombie_24h"]
+        self.assertEqual([z["chat_id"] for z in zombies], [general_cid])
+        self.assertEqual(res["status"], "WARN")
+
 
 class RefusedZombieAuditTests(unittest.TestCase):
     HOUR_MS = 3600 * 1000
