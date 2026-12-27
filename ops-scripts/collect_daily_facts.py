@@ -40,13 +40,14 @@ MODEL_FAMILY_DEEPSEEK = str(_MODEL_ALIASES.get("deepseek") or "deepseek")
 HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
 ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca"))
 MAGPIE = str(_CFG.get("magpie") or os.environ.get("MAGPIE_CLI", "magpie"))
-USAGE_PATH = str(_CFG.get("usage_path") or os.environ.get("MAGPIE_USAGE_PATH", "~/.config/magpie/usage.jsonl"))
+USAGE_PATH = os.path.expanduser(str(_CFG.get("usage_path") or os.environ.get("MAGPIE_USAGE_PATH", "~/.config/magpie/usage.jsonl")))
 USAGE_ARCHIVE_DIR = Path(str(_CFG.get("usage_archive_dir") or os.environ.get("MAGPIE_USAGE_ARCHIVE_DIR", os.path.join(os.path.dirname(os.path.expanduser(USAGE_PATH)), "usage-archive"))))
 ORCA = os.environ.get("ORCA_CLI_COMMAND", "orca")
 STALLED_SCRIPT = str(_CFG.get("stalled_script") or os.environ.get("STALL_DETECTOR_SCRIPT", os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")))
 RELAY_HEALTH_PATH = Path(str(_CFG.get("relay_health_path") or os.environ.get("RELAY_HEALTH_PATH", os.path.expanduser("~/.orca-relay/health.json"))))
 ARCHIVE_DIR = Path(str(_CFG.get("archive_dir") or os.environ.get("ORCA_ARCHIVE_DIR", os.path.join(ORCA_ROOT, "bots", "utility", "memory", "archive"))))
 ORCHESTRATION_DB = str(_CFG.get("orchestration_db") or os.environ.get("ORCA_ORCHESTRATION_DB", os.path.join(ORCA_ROOT, "orchestration.db")))
+AGENT_SESSION_DB = str(_CFG.get("agent_session_db") or os.environ.get("ORCA_AGENT_SESSION_DB", os.path.join(ORCA_ROOT, "agent-session-domain.db")))
 
 SH_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -107,9 +108,44 @@ OWNER_CORRECTION_RE = re.compile(
 SPIKE_COST_USD = 6.0
 SPIKE_COMPACT_CNT = 5
 
-STAGE_ORDER = ("design", "code", "review", "rework", "other")
-STAGE_LABELS = {"design": "设计", "code": "编码", "review": "审核", "rework": "返工", "other": "其他"}
+STAGE_ORDER = ("design", "code", "review", "rework", "closeout", "other")
+STAGE_LABELS = {
+    "design": "设计", "code": "编码", "review": "审核", "rework": "返工",
+    "closeout": "交付/收尾", "other": "压测/运维/其他",
+}
 STAGE_TOP_ITEMS = 25
+STAGE_LONG_FAILED_NO_EXEC_SEC = 3600.0
+MAGPIE_CSV_TIMEOUT_SEC = 90
+MAGPIE_CSV_MAX_ATTEMPTS = 2
+# Per-million-token USD rates (input, output, cache_read, cache_write).
+# Optional exact ("provider", "model") overrides can be supplied via local-profile
+# collect.magpie_fallback_rates (mapping "provider/model" -> [in, out, cr, cw]).
+MAGPIE_FALLBACK_RATES = {
+    tuple(k.split("/", 1)): tuple(float(x) for x in v)
+    for k, v in (_CFG.get("magpie_fallback_rates") or {}).items()
+    if isinstance(k, str) and "/" in k and isinstance(v, (list, tuple)) and len(v) == 4
+}
+MAGPIE_FALLBACK_MODEL_RATES = (
+    ("deepseek", (0.15, 0.60, 0.003, 0.0)),
+    ("gemini", (3.0, 15.0, 0.15, 0.0)),
+    ("gpt-6.1-sol", (2.0, 10.0, 0.1, 2.5)),
+    ("gpt-6-1-sol", (2.0, 10.0, 0.1, 2.5)),
+)
+SSOT_CO_READ_TOP_N = 10
+SSOT_ERROR_TOP_N = 10
+SSOT_MIN_SESSIONS = 2
+CLEANUP_STATE_PATH = Path(str(_CFG.get("cleanup_state_path") or os.path.join(ORCA_ROOT, "state", "cron-cleanup-state.json")))
+_SSOT_READ_EXTS = {
+    ".py", ".sh", ".bash", ".md", ".txt", ".json", ".jsonl", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".cpp", ".cc", ".cxx", ".h", ".hpp",
+    ".cu", ".cuh", ".c", ".go", ".rs", ".java", ".ts", ".tsx", ".js", ".jsx",
+    ".sql", ".proto", ".cmake", ".xml", ".html", ".css", ".rst", ".csv", ".tsv",
+    ".lock", ".patch", ".diff",
+}
+_SSOT_READ_BASENAMES = {
+    "AGENTS.md", "Makefile", "Dockerfile", "CMakeLists.txt", ".gitignore",
+    "SOUL.md", "MEMORY.md", "SKILL.md", "INDEX.md", "README.md",
+}
 _STAGE_ACTION_TAG_RE = re.compile(
     r"(?<![A-Za-z0-9])action\s*[:：]\s*(A[0-5](?:\s*[/+]\s*A[0-5])*)(?![A-Za-z0-9]|\s*[/+]\s*A)", re.I
 )
@@ -120,10 +156,13 @@ _STAGE_FRONT_ROLE_RE = re.compile(
     r"原(?:独立[^\n，。；,;]{0,16})?\s*(?<![A-Za-z0-9])A[34](?![A-Za-z0-9])|"
     r"(?<![A-Za-z0-9])A[34](?![A-Za-z0-9])\s*(?:[：:]|唯一定点|同席|只读|异构|规格|来源措辞|Find|Verify))"
     r"|(?P<design>^Stage\s*1\b|(?<![A-Za-z0-9])A1(?![A-Za-z0-9])\s*(?:[：:]|续|只补|原文|事实|客观|采集|取证|包装|增补|增量|静态|补齐|Worker)|"
-    r"(?:原(?:独立)?|续)\s*(?<![A-Za-z0-9])A1(?![A-Za-z0-9])|(?<![A-Za-z0-9])A0(?![A-Za-z0-9])\s*(?:客观|补证|取证))"
-    r"|(?P<coding>Coding\s+Worker(?:\s+Task)?|独立\s*编码|续原编码|继续原编码|"
-    r"原\s*(?<![A-Za-z0-9])A2(?![A-Za-z0-9])[^\n，。；,;]{0,20}(?:续接|工作树[^\n，。；,;]{0,12}继续)|"
-    r"(?<![A-Za-z0-9])A2(?![A-Za-z0-9])\s*实现)"
+    r"(?:原(?:独立)?|续)\s*(?<![A-Za-z0-9])A1(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])A0(?![A-Za-z0-9])\s*(?:客观|补证|取证|证据|事实|刷新|分级|采集|包装|前序|底稿|成本归因|prep_review_pack)|"
+    r"(?<![A-Za-z0-9])A0\s*/\s*A1(?![A-Za-z0-9]))"
+    r"|(?P<coding>(?:独立\s*)?Coding\s+Worker(?:\s+Task)?|独立\s*(?:A2\s*)?编码|续原编码|继续原编码|"
+    r"(?:独立|隔离)\s*(?<![A-Za-z0-9])A2(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])A2(?![A-Za-z0-9])\s*(?:编码|实现|写席|Worker)|"
+    r"原[^\n，。；,;]{0,8}(?<![A-Za-z0-9])A2(?![A-Za-z0-9])[^\n，。；,;]{0,20}(?:续接|续修|工作树[^\n，。；,;]{0,12}继续))"
     r"|(?P<other>(?<![A-Za-z0-9])A5(?![A-Za-z0-9])[^\n，。；,;]{0,12}(?:作者回复|草稿|回评))", re.I,
 )
 _STAGE_SUBJECT_STOP_RE = re.compile(
@@ -140,12 +179,13 @@ _STAGE_REVIEW_ACTION_RE = re.compile(
 )
 _STAGE_CODING_VERB_RE = re.compile(
     r"(?P<impl>实现|编码|开发|编写|落地|重写|续写|implement|rewrite)|"
-    r"(?P<rework>返工|整改|返修|修复(?!版)|续修|补修|修补|修正|回炉|重做|重判|二次整改|终局收口|"
-    r"冲突对齐|最小(?:修正|整改|必修)|热修|改码|重推|重打|重放|重交付|"
+    r"(?P<rework>返工|整改|返修|修复(?!版)|续修|补修|修补|修正|回炉|重做|重判|二次整改|"
+    r"终局收口|精准收口|治本收口|仅修|冲突对齐|最小(?:修正|整改|必修)|热修|改码|重推|重打|重放|重交付|"
     r"(?<![A-Za-z0-9])rebase(?![A-Za-z0-9])|fix\s*review|NEEDS_FIX|(?<![A-Za-z])amend(?![A-Za-z]))", re.I,
 )
 _STAGE_CLOSEOUT_RE = re.compile(
-    r"(已放行|(?<!不)放行|提交推送|(?<!不)推送(?!前)|(?<!不)发布|清理[^\n，。；,;]{0,24}(?:基线|快照|资源|现场)|清场|巡检|压测|"
+    r"(已放行|(?<!不)放行|提交推送|(?<!不)推送(?!前)|(?<!不)发布|部署|"
+    r"串栈核验|"
     r"(?:CI|Unit|Coverage)\s*(?:恢复)?\s*(?:回读|实读|终态)|终态回读|精确回读|"
     r"ready\s*(?:送审|交付|收尾)|送审)", re.I,
 )
@@ -153,7 +193,7 @@ _STAGE_DESIGN_RE = re.compile(
     r"(?P<primary>只读\s*(?:架构|方案)?设计|客观(?:事实|证据)(?:包|前序)|事实包|事实采集|事实打包|"
     r"补(?:真实)?\s*(?<![A-Za-z0-9])A0(?![A-Za-z0-9])\s*(?:客观)?证据|独立事实)|"
     r"(?P<fallback>设计|方案|规划|架构|调研|research|spec|plan|收集打包|切片打包|打包|探路|选型|"
-    r"客观卡|静态卡|底稿|导航|切片|证据包|溯源|盘点|摸清|事实刷新|草稿)", re.I,
+    r"客观卡|静态卡|底稿|导航|切片|证据包|溯源|盘点|摸清|事实刷新|证据刷新|草稿)", re.I,
 )
 _STAGE_LOW_CODING_RE = re.compile(r"迁移|补齐|重构|删除|接续|refactor", re.I)
 _STAGE_R2_RE = re.compile(r"(?<![A-Za-z0-9])R[2-9](?![0-9])")
@@ -228,23 +268,34 @@ def _model_family(served):
     return s or "other"
 
 
-def iter_usage_lines(max_archive_days=14):
+def iter_usage_lines(max_archive_days=14, errors=None):
     """Yield lines from rotated usage-archive/*.jsonl.gz plus live usage.jsonl."""
     cutoff = time.time() - max_archive_days * 86400
+    readable_sources = 0
     if USAGE_ARCHIVE_DIR.exists():
         for gz in sorted(USAGE_ARCHIVE_DIR.glob("usage-*.jsonl.gz")):
             try:
                 if gz.stat().st_mtime < cutoff:
                     continue
+                readable_sources += 1
                 with gzip.open(gz, "rt", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         yield line
-            except Exception:
+            except Exception as exc:
+                if errors is not None:
+                    errors.append(f"{gz.name}: {exc}")
                 continue
     if os.path.exists(USAGE_PATH):
-        with open(USAGE_PATH, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                yield line
+        try:
+            readable_sources += 1
+            with open(USAGE_PATH, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    yield line
+        except Exception as exc:
+            if errors is not None:
+                errors.append(f"{USAGE_PATH}: {exc}")
+    if errors is not None and readable_sources == 0:
+        errors.append(f"no readable usage source (archive_dir={USAGE_ARCHIVE_DIR}, usage_path={USAGE_PATH})")
 
 
 def run_cmd(cmd, timeout=30):
@@ -351,29 +402,22 @@ def _extract_owner_text(raw_text):
     return s
 
 
-def load_magpie_csv(date_str):
-    """Fetch `magpie usage --csv` once and aggregate strictly over target Asia/Shanghai date."""
-    today_str = dt.datetime.now(SH_TZ).strftime("%Y-%m-%d")
-    day_start_s, day_end_s, _, _ = sh_day_bounds(date_str)
-    if date_str == today_str:
-        cmd = [MAGPIE, "usage", "--csv", "today"]
-    else:
-        try:
-            delta = (dt.date.fromisoformat(today_str) - dt.date.fromisoformat(date_str)).days
-        except Exception:
-            delta = 1
-        if delta <= 6:
-            cmd = [MAGPIE, "usage", "--csv", "7d"]
-        elif delta <= 29:
-            cmd = [MAGPIE, "usage", "--csv", "30d"]
-        else:
-            cmd = [MAGPIE, "usage", "--csv", "all"]
-
-    rc, out, err = run_cmd(cmd, timeout=45)
-    empty_res = {
+def _new_magpie_result(cmd=""):
+    return {
         "ok": False,
-        "cmd": " ".join(cmd),
-        "err": err,
+        "source": "unavailable",
+        "cmd": cmd,
+        "err": "",
+        "csv_ok": False,
+        "fallback_used": False,
+        "fallback_ok": False,
+        "cost_estimated": False,
+        "cost_unavailable": False,
+        "attempts": 0,
+        "zero_cost_with_tokens": False,
+        "usage_read_errors": [],
+        "unpriced_calls": 0,
+        "unpriced_tokens": 0,
         "calls": 0,
         "total_cost": 0.0,
         "team_pool_cost": 0.0,
@@ -391,12 +435,83 @@ def load_magpie_csv(date_str):
         "by_served": defaultdict(lambda: {"calls": 0, "cost": 0.0}),
         "sessions": defaultdict(lambda: {"calls": 0, "cost": 0.0, "models": Counter(), "agent": ""}),
     }
-    if rc != 0 or not out:
-        return empty_res
 
-    res = empty_res
+
+def _magpie_fallback_rate(provider, model, served):
+    prov = (provider or "").strip()
+    mod = (model or "").strip()
+    rate = MAGPIE_FALLBACK_RATES.get((prov, mod))
+    if rate is not None:
+        return rate
+    hay = f"{mod} {served or ''}".lower()
+    for token, candidate in MAGPIE_FALLBACK_MODEL_RATES:
+        if token in hay:
+            return candidate
+    return None
+
+
+def _accumulate_magpie_usage(
+    res, *, prov, mod, served, eff, agent, acct, sid,
+    cost, v_in, v_out, v_cr, v_cw, v_reas, ttft_ms,
+):
+    io_tok = v_in + v_out
+    m_key = f"{prov}/{mod}" if prov else mod
+    acct_key = f"{prov} / {acct}" if prov else acct
+    res["calls"] += 1
+    res["total_cost"] += cost
+    if prov == TEAM_POOL_PROVIDER:
+        res["team_pool_cost"] += cost
+    elif prov == PRIMARY_PROVIDER:
+        res["personal_pool_cost"] += cost
+    res["in"] += v_in
+    res["out"] += v_out
+    res["cr"] += v_cr
+    res["cw"] += v_cw
+    res["reas"] += v_reas
+    if ttft_ms > 0:
+        res["ttft"].append(ttft_ms)
+
+    ag = res["by_agent"][agent]
+    ag["calls"] += 1
+    ag["tok"] += io_tok
+    ag["cost"] += cost
+
+    md = res["by_model"][m_key]
+    md["calls"] += 1
+    md["tok"] += io_tok
+    md["cost"] += cost
+    if ttft_ms > 0:
+        md["ttft"].append(ttft_ms)
+
+    ac = res["by_account"][acct_key]
+    ac["calls"] += 1
+    ac["tok"] += io_tok
+    ac["cost"] += cost
+
+    se = res["by_served_effort"][(served, eff)]
+    se["calls"] += 1
+    se["cost"] += cost
+    sv = res["by_served"][served]
+    sv["calls"] += 1
+    sv["cost"] += cost
+
+    s = res["sessions"][sid]
+    s["calls"] += 1
+    s["cost"] += cost
+    s["models"][m_key] += cost if cost > 0 else 1e-9
+    if not s["agent"]:
+        s["agent"] = agent
+
+
+def _parse_magpie_csv_output(date_str, out):
+    day_start_s, day_end_s, _, _ = sh_day_bounds(date_str)
+    res = _new_magpie_result()
     res["ok"] = True
+    res["csv_ok"] = True
+    res["source"] = "magpie_csv"
     reader = csv.DictReader(io.StringIO(out))
+    if not reader.fieldnames or "time" not in reader.fieldnames or "cost_usd" not in reader.fieldnames:
+        raise ValueError("CSV missing required header time/cost_usd")
     for row in reader:
         t_val = (row.get("time") or "").strip()
         if not _ts_in_sh_date(t_val, date_str, day_start_s, day_end_s):
@@ -410,7 +525,6 @@ def load_magpie_csv(date_str):
         v_cw = int(float(row.get("cache_write_tokens") or 0))
         v_cr = int(float(row.get("cache_read_tokens") or 0))
         v_reas = int(float(row.get("reasoning_tokens") or 0))
-        io_tok = v_in + v_out
         try:
             ttft_ms = float(row.get("ttft_ms") or 0)
         except ValueError:
@@ -423,69 +537,196 @@ def load_magpie_csv(date_str):
         agent = (row.get("agent") or "other").strip()
         acct = (row.get("provider_account") or row.get("provider_key_name") or prov or "unknown").strip()
         sid = (row.get("session") or "").strip() or "(no-session)"
-
-        m_key = f"{prov}/{mod}" if prov else mod
-        acct_key = f"{prov} / {acct}" if prov else acct
-
-        res["calls"] += 1
-        res["total_cost"] += cost
-        if prov == TEAM_POOL_PROVIDER:
-            res["team_pool_cost"] += cost
-        elif prov == PRIMARY_PROVIDER:
-            res["personal_pool_cost"] += cost
-        res["in"] += v_in
-        res["out"] += v_out
-        res["cr"] += v_cr
-        res["cw"] += v_cw
-        res["reas"] += v_reas
-        if ttft_ms > 0:
-            res["ttft"].append(ttft_ms)
-
-        ag = res["by_agent"][agent]
-        ag["calls"] += 1
-        ag["tok"] += io_tok
-        ag["cost"] += cost
-
-        md = res["by_model"][m_key]
-        md["calls"] += 1
-        md["tok"] += io_tok
-        md["cost"] += cost
-        if ttft_ms > 0:
-            md["ttft"].append(ttft_ms)
-
-        ac = res["by_account"][acct_key]
-        ac["calls"] += 1
-        ac["tok"] += io_tok
-        ac["cost"] += cost
-
-        se = res["by_served_effort"][(served, eff)]
-        se["calls"] += 1
-        se["cost"] += cost
-        sv = res["by_served"][served]
-        sv["calls"] += 1
-        sv["cost"] += cost
-
-        s = res["sessions"][sid]
-        s["calls"] += 1
-        s["cost"] += cost
-        s["models"][m_key] += cost if cost > 0 else 1e-9
-        if not s["agent"]:
-            s["agent"] = agent
-
+        _accumulate_magpie_usage(
+            res, prov=prov, mod=mod, served=served, eff=eff, agent=agent,
+            acct=acct, sid=sid, cost=cost, v_in=v_in, v_out=v_out,
+            v_cr=v_cr, v_cw=v_cw, v_reas=v_reas, ttft_ms=ttft_ms,
+        )
+    if res["calls"] and res["total_cost"] <= 0 and (res["in"] + res["out"] + res["cr"] + res["cw"]) > 0:
+        res["zero_cost_with_tokens"] = True
     return res
 
 
+def _load_usage_fallback(date_str):
+    day_start_s, day_end_s, _, _ = sh_day_bounds(date_str)
+    res = _new_magpie_result()
+    res["fallback_used"] = True
+    res["source"] = "usage_fallback"
+    res["cost_estimated"] = True
+    read_errors = []
+    parsed_lines = 0
+    date_lines = 0
+    for line in iter_usage_lines(max_archive_days=30, errors=read_errors):
+        line = line.strip()
+        if not line:
+            continue
+        parsed_lines += 1
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        ts = d.get("t") or ""
+        if not _ts_in_sh_date(ts, date_str, day_start_s, day_end_s):
+            continue
+        date_lines += 1
+        prov = (d.get("provider") or "").strip()
+        mod = (d.get("model") or d.get("served") or "unknown").strip()
+        served = (d.get("served") or d.get("model") or "unknown").strip()
+        eff = (d.get("effort") or d.get("asked_effort") or "none").strip() or "none"
+        agent = (d.get("agent") or "other").strip()
+        acct = (d.get("providerAccount") or d.get("provider_account") or prov or "unknown").strip()
+        sid = (d.get("session") or d.get("native_session") or "").strip() or "(no-session)"
+        v_in = int(d.get("in") or 0)
+        v_out = int(d.get("out") or 0)
+        v_cw = int(d.get("cache_write") or 0)
+        v_cr = int(d.get("cache_read") or 0)
+        raw_reas = d.get("reasoning")
+        if raw_reas is None or isinstance(raw_reas, bool):
+            rh = d.get("reasoning_hidden")
+            raw_reas = rh if (isinstance(rh, int) and not isinstance(rh, bool)) else 0
+        v_reas = int(raw_reas or 0)
+        try:
+            ttft_ms = float(d.get("ttft_ms") or 0)
+        except (TypeError, ValueError):
+            ttft_ms = 0.0
+        rate = _magpie_fallback_rate(prov, mod, served)
+        if rate is not None:
+            cost = (v_in * rate[0] + v_out * rate[1] + v_cr * rate[2] + v_cw * rate[3]) / 1e6
+        else:
+            cost = 0.0
+            tok_total = v_in + v_out + v_cr + v_cw
+            if tok_total > 0:
+                res["unpriced_calls"] += 1
+                res["unpriced_tokens"] += tok_total
+
+        _accumulate_magpie_usage(
+            res, prov=prov, mod=mod, served=served, eff=eff, agent=agent,
+            acct=acct, sid=sid, cost=cost, v_in=v_in, v_out=v_out,
+            v_cr=v_cr, v_cw=v_cw, v_reas=v_reas, ttft_ms=ttft_ms,
+        )
+
+    res["usage_read_errors"] = read_errors
+    res["fallback_ok"] = date_lines > 0
+    res["ok"] = date_lines > 0
+    if not read_errors and date_lines == 0:
+        res["usage_read_errors"] = [f"usage sources readable ({parsed_lines} lines) but 0 rows for {date_str}"]
+    if date_lines > 0 and res["unpriced_tokens"] > 0 and res["total_cost"] <= 0:
+        res["cost_unavailable"] = True
+    return res
+
+
+def load_magpie_csv(date_str):
+    """Fetch `magpie usage --csv` with 90s timeout + one retry, then local usage fallback."""
+    today_str = dt.datetime.now(SH_TZ).strftime("%Y-%m-%d")
+    if date_str == today_str:
+        cmd = [MAGPIE, "usage", "--csv", "today"]
+    else:
+        try:
+            delta = (dt.date.fromisoformat(today_str) - dt.date.fromisoformat(date_str)).days
+        except Exception:
+            delta = 1
+        if delta <= 6:
+            cmd = [MAGPIE, "usage", "--csv", "7d"]
+        elif delta <= 29:
+            cmd = [MAGPIE, "usage", "--csv", "30d"]
+        else:
+            cmd = [MAGPIE, "usage", "--csv", "all"]
+
+    cmd_str = " ".join(cmd)
+    failures = []
+    for attempt in range(1, MAGPIE_CSV_MAX_ATTEMPTS + 1):
+        rc, out, err = run_cmd(cmd, timeout=MAGPIE_CSV_TIMEOUT_SEC)
+        if rc != 0 or not out:
+            failures.append(
+                f"attempt {attempt}/{MAGPIE_CSV_MAX_ATTEMPTS}: rc={rc} err={(err or 'empty output')[:240]}"
+            )
+            continue
+        try:
+            res = _parse_magpie_csv_output(date_str, out)
+        except Exception as exc:
+            failures.append(
+                f"attempt {attempt}/{MAGPIE_CSV_MAX_ATTEMPTS}: parse error {type(exc).__name__}: {exc}"
+            )
+            continue
+        if res["calls"] == 0:
+            failures.append(f"attempt {attempt}/{MAGPIE_CSV_MAX_ATTEMPTS}: 0 rows for {date_str}")
+            continue
+        res["attempts"] = attempt
+        res["cmd"] = cmd_str
+        res["err"] = ""
+        return res
+
+    csv_error = "; ".join(failures) if failures else "unknown CSV failure"
+    fb = _load_usage_fallback(date_str)
+    fb["attempts"] = MAGPIE_CSV_MAX_ATTEMPTS
+    fb["cmd"] = cmd_str
+    fb["csv_ok"] = False
+    fb["csv_error"] = csv_error
+    fb["err"] = csv_error
+    if fb["ok"] and not fb.get("cost_unavailable"):
+        fb["fallback_used"] = True
+        fb["source"] = "usage_fallback"
+        return fb
+    fb["ok"] = False
+    fb["fallback_used"] = True
+    fb["source"] = "unavailable"
+    fb["cost_unavailable"] = True
+    fb["total_cost"] = 0.0
+    fb["fallback_error"] = "; ".join(fb.get("usage_read_errors") or []) or (
+        f"unpriced tokens={fb.get('unpriced_tokens', 0)}" if fb.get("unpriced_tokens") else "no target-date usage rows"
+    )
+    return fb
+
+
+def format_cost_warning(csv_data):
+    """Return prominent top-of-report warning lines when CSV failed or cost is unavailable."""
+    src = csv_data.get("source") or "unavailable"
+    if src == "magpie_csv":
+        if csv_data.get("zero_cost_with_tokens"):
+            return [
+                "> **🔴 警告（成本疑似异常）：Magpie CSV 成功返回但总成本为 0 且存在 token 用量，请人工核查。**"
+            ]
+        return []
+    if src == "usage_fallback":
+        lines = [
+            f"> **🔴 警告（成本采集降级）：Magpie CSV 采集失败（共尝试 {csv_data.get('attempts', MAGPIE_CSV_MAX_ATTEMPTS)} 次，单次超时 {MAGPIE_CSV_TIMEOUT_SEC}s，含重试）— {csv_data.get('csv_error') or 'unknown'}**",
+            "> **已启用本地 `usage.jsonl` + `usage-archive/*.jsonl.gz` 降级估算：按请求 `provider`/`model` 的 input/output/cache_read/cache_write token 单价逐行估算，非 Magpie 官方 CSV 账单。**",
+        ]
+        if csv_data.get("unpriced_calls"):
+            lines.append(
+                f"> **注意：另有 {csv_data['unpriced_calls']} 次调用（{csv_data['unpriced_tokens']:,} tok）未匹配单价，未计入估算。**"
+            )
+        return lines
+    return [
+        f"> **🔴 警告（成本采集失败/不可用）：Magpie CSV 采集失败（共尝试 {csv_data.get('attempts', MAGPIE_CSV_MAX_ATTEMPTS)} 次，单次超时 {MAGPIE_CSV_TIMEOUT_SEC}s，含重试）— {csv_data.get('csv_error') or 'unknown'}**",
+        f"> **本地 `usage.jsonl` / `usage-archive` 也不可用 — {csv_data.get('fallback_error') or 'no readable usage rows'}；成本标记为 N/A，不显示为零成本，费用 Top/环比/尖峰指标不可用。**",
+    ]
+
+
 def format_csv_day_summary(date_str, csv_data):
-    """Render a Magpie-style natural-day summary from `magpie usage --csv` rows."""
+    """Render a Magpie-style natural-day summary from `magpie usage --csv` or local fallback."""
     if not csv_data.get("ok") or csv_data["calls"] == 0:
-        return f"(no rows in magpie usage --csv for {date_str}; err={csv_data.get('err') or 'none'})"
+        return (
+            f"成本采集失败/不可用：Magpie CSV 失败（{csv_data.get('csv_error') or csv_data.get('err') or 'none'}）；"
+            f"本地 usage.jsonl/usage-archive 不可用（{csv_data.get('fallback_error') or 'none'}）。"
+            "成本数值标记为 N/A，不显示零成本。"
+        )
     tot_io = csv_data["in"] + csv_data["out"]
     tot_in_all = csv_data["in"] + csv_data["cw"] + csv_data["cr"]
     hit_pct = (csv_data["cr"] * 100.0 / tot_in_all) if tot_in_all > 0 else 0.0
     avg_ttft = (sum(csv_data["ttft"]) / len(csv_data["ttft"]) / 1000.0) if csv_data["ttft"] else 0.0
-
-    out_lines = [
-        f"{_fmt_tok(tot_io)} tokens on {date_str} (Asia/Shanghai 00:00-24:00) · {csv_data['calls']} calls · ≈${csv_data['total_cost']:.2f}",
+    src = csv_data.get("source") or "magpie_csv"
+    if src == "usage_fallback":
+        out_lines = [
+            f"[降级估算·非 Magpie CSV] {_fmt_tok(tot_io)} tokens on {date_str} (Asia/Shanghai 00:00-24:00) · "
+            f"{csv_data['calls']} calls · ≈${csv_data['total_cost']:.2f}",
+            f"  CSV 失败原因：{csv_data.get('csv_error') or 'unknown'}",
+        ]
+    else:
+        out_lines = [
+            f"{_fmt_tok(tot_io)} tokens on {date_str} (Asia/Shanghai 00:00-24:00) · {csv_data['calls']} calls · ≈${csv_data['total_cost']:.2f}",
+        ]
+    out_lines.extend([
         (
             f"  in {_fmt_tok(csv_data['in'])}  out {_fmt_tok(csv_data['out'])}  "
             f"cache read {_fmt_tok(csv_data['cr'])}  cache write {_fmt_tok(csv_data['cw'])}  "
@@ -493,7 +734,7 @@ def format_csv_day_summary(date_str, csv_data):
         ),
         "",
         "  agents",
-    ]
+    ])
     for ag, st in sorted(csv_data["by_agent"].items(), key=lambda kv: -kv[1]["cost"]):
         pct = (st["tok"] * 100.0 / tot_io) if tot_io else 0.0
         out_lines.append(f"  {ag:<20} {pct:4.0f}% {_fmt_tok(st['tok']):>7}  {st['calls']:>6} calls  ≈${st['cost']:.2f}")
@@ -668,14 +909,38 @@ def build_item_mr_costs(csv_data, contexts):
         row["status"] = next(iter(statuses)) if len(statuses) == 1 else "Unknown"
     allocated = sum(r["cost"] for r in rows)
     total = csv_data.get("total_cost", 0.0)
-    return {"rows": rows, "allocated": allocated, "unallocated": total - allocated, "total": total}
+    if "available" in csv_data:
+        available = bool(csv_data.get("available"))
+    elif "ok" in csv_data or "source" in csv_data:
+        available = (
+            bool(csv_data.get("ok"))
+            and csv_data.get("source") != "unavailable"
+            and not csv_data.get("cost_unavailable")
+        )
+    else:
+        available = True
+    return {
+        "rows": rows, "allocated": allocated, "unallocated": total - allocated,
+        "total": total, "available": available,
+        "source": csv_data.get("source") or "unavailable",
+    }
 
 
 def render_item_mr_costs(data):
     lines = ["", "### 3.3 当日 Item / MR 单位成本归因（按 Item # / MR ! 归口）",
-             "- 主归口不均分：首轮 Subject/标题优先，正文取首个编号；否则仅复用唯一非 Home Item 会话关联。每会话只计一次；状态据本地 Orca，未查远端 MR。",
-             "| Item / MR | 所属 Bot | 关联会话数 | Calls | 当日总成本 $ | 当前状态 |",
-             "|---|---|---:|---:|---:|---|"]
+             "- 主归口不均分：首轮 Subject/标题优先，正文取首个编号；否则仅复用唯一非 Home Item 会话关联。每会话只计一次；状态据本地 Orca，未查远端 MR。"]
+    if not data.get("available", True):
+        lines.extend([
+            "- **成本采集失败/不可用，无法按 Item/MR 归口金额（不显示零成本）；见顶部警告。**",
+            "| Item / MR | 所属 Bot | 关联会话数 | Calls | 当日总成本 $ | 当前状态 |",
+            "|---|---|---:|---:|---:|---|",
+            "| (成本不可用) | - | 0 | 0 | N/A | Unknown |",
+        ])
+        return lines
+    lines.extend([
+        "| Item / MR | 所属 Bot | 关联会话数 | Calls | 当日总成本 $ | 当前状态 |",
+        "|---|---|---:|---:|---:|---|",
+    ])
     for row in data["rows"][:15]:
         lines.append(f"| {row['key']} | {row['bot']} | {row['sessions']} | {row['calls']} | ${row['cost']:.4f} | {row['status']} |")
     if not data["rows"]:
@@ -760,18 +1025,23 @@ def _p90_seconds(values):
 
 def _stage_spec_front(spec_head):
     """Read the first heading and adjacent short metadata, never body paragraphs."""
-    lines = str(spec_head or "")[:2048].strip().splitlines()
+    lines = str(spec_head or "")[:4096].strip().splitlines()
     front, subject = [], ""
-    for i, line in enumerate(lines):
+    meta_re = re.compile(
+        r"^(?:\[(?:action|review|subject|stage|item|tier|m)\s*[:：]|action\s*[:：]|"
+        r"(?:\*\*)?(?:任务)?标签(?:\*\*)?\s*[:：])", re.I
+    )
+    for line in lines:
         line = line.strip()
         if not line:
             continue
-        if len(line) <= 160 and ((i == 0 and line.startswith("#")) or
-                                re.match(r"^(?:\[(?:action|review|subject|stage|item|tier|m)\s*[:：]|action\s*[:：])", line, re.I)):
+        is_heading = line.startswith("#") and len(line) <= 400
+        is_meta = bool(meta_re.match(line)) and len(line) <= 400
+        if is_heading or is_meta:
             front.append(line)
-        else:
-            subject = re.split(r"[，,。；;]", line, maxsplit=1)[0]
-            break
+            continue
+        subject = re.split(r"[，,。；;]", line, maxsplit=1)[0]
+        break
     return "\n".join(front), subject
 
 
@@ -791,7 +1061,7 @@ def _stage_front_roles(text):
             roles.add("review")
             continue
         stop = _STAGE_SUBJECT_STOP_RE.search(clause)
-        if len(clause) > 160 or (stop and re.match(r"不|已|报告|引用", stop.group())):
+        if len(clause) > 400 or (stop and re.match(r"不|已|报告|引用", stop.group())):
             continue
         clause = clause[:stop.start()] if stop else clause
         matches = {m.lastgroup for m in _STAGE_FRONT_ROLE_RE.finditer(clause)}
@@ -819,8 +1089,17 @@ def _stage_resolve_role(role, title, is_follow_up):
         return role
     impl, rework = _stage_coding_flags(title)
     if _STAGE_CLOSEOUT_RE.search(title or "") and not (impl or rework):
-        return "other"
+        return "closeout"
     return _classify_coding_stage(title, is_follow_up)
+
+
+def _is_trusted_stage_subject(subject):
+    return bool(
+        subject and (
+            re.match(r"^\s*(?:你是|本次仅|仍仅|原|续|继续|同|新|独立|本席)", subject)
+            or re.search(r"(?:独立(?:异构)?|定点)只读(?:诊断|根因核证)", subject)
+        )
+    )
 
 
 def classify_dispatch_stage(title, is_follow_up=False, spec_head=""):
@@ -842,8 +1121,7 @@ def classify_dispatch_stage(title, is_follow_up=False, spec_head=""):
     actions = _stage_action_classes(head)
     if len(actions) == 1:
         return _stage_resolve_role(next(iter(actions)), head, is_follow_up)
-    if (re.match(r"^\s*(?:你是|本次仅|仍仅|原|续|继续|同|新|独立|本席)", subject) or
-            re.search(r"(?:独立(?:异构)?|定点)只读(?:诊断|根因核证)", subject)):
+    if _is_trusted_stage_subject(subject):
         head += "\n" + subject
     roles = _stage_front_roles(head)
     if len(roles) == 1:
@@ -858,7 +1136,7 @@ def classify_dispatch_stage(title, is_follow_up=False, spec_head=""):
     if impl or rework:
         return _classify_coding_stage(t, is_follow_up)
     if _STAGE_CLOSEOUT_RE.search(t):
-        return "other"
+        return "closeout"
     if "weak" in review:
         return "review"
     if design:
@@ -866,6 +1144,20 @@ def classify_dispatch_stage(title, is_follow_up=False, spec_head=""):
     if _STAGE_LOW_CODING_RE.search(t):
         return _classify_coding_stage(t, is_follow_up)
     return "other"
+
+
+def _stage_review_level(title, spec_head):
+    front, subject = _stage_spec_front(spec_head)
+    text = (title or "") + "\n" + front
+    if _is_trusted_stage_subject(subject):
+        text += "\n" + subject
+    levels = {
+        f"L{m}" for m in re.findall(
+            r"(?:review\s*[:：]\s*|(?<![A-Za-z0-9])L)([1-3])(?![0-9])", text, re.I
+        )
+    }
+    return next(iter(levels)) if len(levels) == 1 else "unlabeled"
+
 
 def _build_item_index(all_items_by_bot):
     items_by_uid = {}
@@ -928,21 +1220,81 @@ def _resolve_dispatch_uid(row, row_by_id, ctx_to_uid):
     return None
 
 
+def _table_columns(con, table):
+    try:
+        return {str(row[1]) for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _is_orca_system_wake_shell(row):
+    title = (row.get("title") or "").strip()
+    spec = (row.get("spec_head") or "").strip()
+    return title.lower() == "new messages" or spec.startswith("You have new orchestration messages")
+
+
+def _has_valid_execution_evidence(row):
+    if (row.get("progress_note") or "").strip() or (row.get("progress_updated_at") or "").strip():
+        return True
+    if (row.get("result") or "").strip():
+        return True
+    if (row.get("brief_fetched_at") or "").strip():
+        return True
+    last_failure = (row.get("last_failure") or "").strip()
+    if last_failure:
+        try:
+            parsed = json.loads(last_failure)
+            if isinstance(parsed, dict) and (
+                parsed.get("provenance") or parsed.get("outcome") or parsed.get("result")
+            ):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_long_failed_no_execution(row, duration_sec):
+    status = (row.get("status") or "").strip().lower()
+    return (
+        status == "failed"
+        and duration_sec is not None
+        and duration_sec >= STAGE_LONG_FAILED_NO_EXEC_SEC
+        and not _has_valid_execution_evidence(row)
+    )
+
+
 def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
     con = _open_orca_sqlite_ro(db_path)
     try:
+        dcols = _table_columns(con, "dispatch_contexts")
+        tcols = _table_columns(con, "tasks")
+        optional_d = ("last_failure", "progress_note", "progress_updated_at", "brief_fetched_at")
+        optional_t = ("result",)
+        select_parts = [
+            "d.id", "d.status", "d.dispatched_at", "d.completed_at", "d.created_at", "d.origin_ref",
+            "d.follow_up_of_dispatch_id", "d.retry_of_dispatch_id",
+            "COALESCE(NULLIF(t.display_name, ''), NULLIF(t.task_title, ''), '')",
+            "substr(COALESCE(t.spec, ''), 1, 2048)",
+        ]
+        select_parts.extend(
+            f"d.{col}" if col in dcols else "NULL" for col in optional_d
+        )
+        select_parts.extend(
+            f"t.{col}" if col in tcols else "NULL" for col in optional_t
+        )
         cur = con.execute(
-            "SELECT d.id, d.status, d.dispatched_at, d.completed_at, d.created_at, d.origin_ref, "
-            "d.follow_up_of_dispatch_id, d.retry_of_dispatch_id, "
-            "COALESCE(NULLIF(t.display_name, ''), NULLIF(t.task_title, ''), ''), "
-            "substr(COALESCE(t.spec, ''), 1, 2048) "
-            "FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id"
+            "SELECT " + ", ".join(select_parts) +
+            " FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id"
         )
         fetched = cur.fetchall()
     finally:
         con.close()
     rows = []
-    for did, status, started_raw, completed_raw, created_raw, origin_ref, follow_id, retry_id, title, spec_head in fetched:
+    for row_vals in fetched:
+        (
+            did, status, started_raw, completed_raw, created_raw, origin_ref, follow_id, retry_id,
+            title, spec_head, last_failure, progress_note, progress_updated_at, brief_fetched_at, result,
+        ) = row_vals
         rows.append({
             "id": did,
             "status": status or "",
@@ -954,6 +1306,11 @@ def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
             "retry_of_dispatch_id": retry_id,
             "title": (title or "").strip(),
             "spec_head": spec_head or "",
+            "last_failure": last_failure or "",
+            "progress_note": progress_note or "",
+            "progress_updated_at": progress_updated_at or "",
+            "brief_fetched_at": brief_fetched_at or "",
+            "result": result or "",
         })
     row_by_id = {r["id"]: r for r in rows if r.get("id")}
     records = []
@@ -969,6 +1326,11 @@ def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
             "is_follow_up": bool(row["follow_up_of_dispatch_id"] or row["retry_of_dispatch_id"]),
             "title": row["title"],
             "spec_head": row["spec_head"],
+            "last_failure": row.get("last_failure") or "",
+            "progress_note": row.get("progress_note") or "",
+            "progress_updated_at": row.get("progress_updated_at") or "",
+            "brief_fetched_at": row.get("brief_fetched_at") or "",
+            "result": row.get("result") or "",
             "uid": _resolve_dispatch_uid(row, row_by_id, ctx_to_uid),
         })
     return records
@@ -1039,6 +1401,8 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
     running_count = 0
     running_by_uid = Counter()
     terminal_records = []
+    filtered_system_wake = []
+    filtered_failed_no_exec = []
     for rec in records:
         status = (rec.get("status") or "").strip().lower()
         if status == "pending":
@@ -1054,12 +1418,31 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
         )
         if date_sec is None or not (day_start_s <= date_sec < day_end_s):
             continue
+        if _is_orca_system_wake_shell(rec):
+            dur = None
+            if settled_sec is not None and started_sec is not None and settled_sec >= started_sec:
+                dur = settled_sec - started_sec
+            filtered_system_wake.append({
+                "id": rec.get("id"),
+                "title": rec.get("title") or "",
+                "status": status,
+                "duration_sec": dur,
+            })
+            continue
         if rec.get("settled_present"):
             if started_sec is None or settled_sec is None or settled_sec < started_sec:
                 invalid_count += 1
                 continue
             rec = dict(rec)
             rec["duration_sec"] = settled_sec - started_sec
+            if _is_long_failed_no_execution(rec, rec["duration_sec"]):
+                filtered_failed_no_exec.append({
+                    "id": rec.get("id"),
+                    "title": rec.get("title") or "",
+                    "status": status,
+                    "duration_sec": rec["duration_sec"],
+                })
+                continue
             rec["stage"] = classify_dispatch_stage(
                 rec.get("title"), bool(rec.get("is_follow_up")), rec.get("spec_head") or ""
             )
@@ -1141,6 +1524,25 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
         min(1.0, row["active_union_sec"] / row["wall_span_sec"])
         for row in item_rows if row["wall_span_sec"] > 0
     ]
+    review_levels = {lv: {"dispatches": 0, "items": set()} for lv in ("L1", "L2", "L3", "unlabeled")}
+    review_items = set()
+    for rec in terminal_records:
+        if rec.get("stage") != "review":
+            continue
+        lv = _stage_review_level(rec.get("title"), rec.get("spec_head") or "")
+        review_levels[lv]["dispatches"] += 1
+        uid = rec.get("uid")
+        if uid and uid in items_by_uid:
+            review_levels[lv]["items"].add(uid)
+            review_items.add(uid)
+    review_levels_out = {
+        lv: {"dispatches": val["dispatches"], "items": len(val["items"])}
+        for lv, val in review_levels.items()
+    }
+    filtered_system_wake.sort(key=lambda r: -(r.get("duration_sec") or 0.0))
+    filtered_failed_no_exec.sort(key=lambda r: -(r.get("duration_sec") or 0.0))
+    filtered_system_wake_sec = sum(r.get("duration_sec") or 0.0 for r in filtered_system_wake)
+    filtered_failed_no_exec_sec = sum(r.get("duration_sec") or 0.0 for r in filtered_failed_no_exec)
     return {
         "date": date_str,
         "source": source,
@@ -1152,6 +1554,17 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
         "item_count": len(item_rows),
         "total_active_sec": total_active_sec,
         "stages": stages,
+        "review_levels": review_levels_out,
+        "review_dispatches": sum(1 for rec in terminal_records if rec.get("stage") == "review"),
+        "review_items": len(review_items),
+        "review_coverage_pct": (len(review_items) * 100.0 / len(item_rows)) if item_rows else 0.0,
+        "filtered_count": len(filtered_system_wake) + len(filtered_failed_no_exec),
+        "filtered_system_wake_count": len(filtered_system_wake),
+        "filtered_system_wake_sec": filtered_system_wake_sec,
+        "filtered_system_wake": filtered_system_wake,
+        "filtered_failed_no_exec_count": len(filtered_failed_no_exec),
+        "filtered_failed_no_exec_sec": filtered_failed_no_exec_sec,
+        "filtered_failed_no_exec": filtered_failed_no_exec,
         "review_code_ratio": (stages["review"]["total_sec"] / code_total) if code_total > 0 else None,
         "rework_share_pct": stages["rework"]["pct"],
         "avg_active_ratio_pct": ((sum(ratios) * 100.0 / len(ratios)) if ratios else 0.0),
@@ -1164,7 +1577,7 @@ def _fmt_stage_min(sec):
 
 
 def render_stage_durations(data):
-    lines = ["", "### 3.4 任务分阶段执行耗时与效率（设计 / 编码 / 审核 / 返工）"]
+    lines = ["", "### 3.4 任务分阶段执行耗时与效率（设计 / 编码 / 审核 / 返工 / 交付收尾 / 其他）"]
     source = data.get("source") or "none"
     if source == "sqlite":
         source_desc = "orchestration.db 只读 `dispatch_contexts` JOIN `tasks`"
@@ -1185,6 +1598,29 @@ def render_stage_durations(data):
         f"`running` **{data.get('running_count', 0)} 条**；非法/缺时间戳跳过 **{data.get('invalid_count', 0)} 条**；"
         f"未归因调度 **{data.get('unattributed_count', 0)} 条**（仅计入阶段汇总）。"
     )
+    fw = data.get("filtered_system_wake") or []
+    ff = data.get("filtered_failed_no_exec") or []
+    if data.get("filtered_count"):
+        lines.append(
+            f"- 已剔除假账/无有效执行调度 **{data.get('filtered_count', 0)} 条**："
+            f"系统唤醒壳（`title == \"New messages\"`）**{data.get('filtered_system_wake_count', 0)} 条**"
+            f"（{_fmt_stage_min(data.get('filtered_system_wake_sec', 0.0))} 分）；"
+            f"长挂 `failed` 且无有效执行（`≥{STAGE_LONG_FAILED_NO_EXEC_SEC/60:.0f}` 分）"
+            f"**{data.get('filtered_failed_no_exec_count', 0)} 条**"
+            f"（{_fmt_stage_min(data.get('filtered_failed_no_exec_sec', 0.0))} 分）；不计入阶段统计。"
+        )
+        detail_parts = []
+        for row in fw[:5]:
+            dur = _fmt_stage_min(row.get("duration_sec")) if row.get("duration_sec") is not None else "N/A"
+            detail_parts.append(f"`{row.get('id')}` 系统唤醒壳 {dur}分（{row.get('title') or '-'}）")
+        for row in ff[:5]:
+            detail_parts.append(
+                f"`{row.get('id')}` 长挂failed无执行 {_fmt_stage_min(row.get('duration_sec'))}分（{row.get('title') or '-'}）"
+            )
+        if detail_parts:
+            lines.append("- 剔除明细：" + "；".join(detail_parts))
+    else:
+        lines.append("- 已剔除假账/无有效执行调度 **0 条**（无系统唤醒壳或长挂 failed 无执行上下文）。")
     if not data.get("settled_count"):
         lines.append("- 当日无有效终态调度记录（已安全降级，不生成阶段表）。")
         return lines
@@ -1213,11 +1649,12 @@ def render_stage_durations(data):
     )
     lines.append(
         "- 阶段分类优先级（单一入口）：可信当前角色 → 当前标题主动作 → 少量低优兜底。action 仅看标题及首标题/"
-        "紧邻短元信息头，完整 A0/A1 → 设计、A3/A4 → 审核、A5 → 其他、A2 → 编码侧（纯收尾 → 其他）；"
-        "跨阶段组合不硬取首项。当前身份仅取首标题及紧邻主体起始子句，不扫正文引用/已完成背景/否定席位，裸阶段号不抢角色。"
-        "无单一角色时明确只读采集/事实包/设计先行，当前实现或整改不被审查对象词或混合推送吞掉；明确审阅/核实/反证 → 审核；"
-        "无当前编码整改的 CI/发布/推送/清理/巡检/压测 → 其他（修复版是对象，推送前是准备）；迁移/补齐/重构/删除/接续仅低优兜底。"
-        "仅编码侧按 follow-up/retry、R2+ 与当前纠正动作区分返工/编码，其余归其他。"
+        "紧邻短元信息头（含 `标签：` / `**任务标签**：` 前缀行，不扫正文），完整 A0/A1 → 设计、A3/A4 → 审核、"
+        "A5 → 压测/运维/其他、A2 → 编码侧（纯收尾 → 交付/收尾）；跨阶段组合不硬取首项。当前身份仅取首标题及紧邻主体起始子句，"
+        "不扫正文引用/已完成背景/否定席位，裸阶段号不抢角色。无单一角色时明确只读采集/事实包/设计先行，"
+        "当前实现或整改不被审查对象词或混合推送吞掉；明确审阅/核实/反证 → 审核；无当前编码整改的 "
+        "CI/发布/推送/部署 → 交付/收尾；清理/巡检/压测等运维杂项 → 压测/运维/其他；迁移/补齐/重构/删除/接续仅低优兜底。"
+        "仅编码侧按 follow-up/retry、R2+ 与当前纠正动作区分返工/编码，其余归交付/收尾或压测/运维/其他。"
         "`[review:Lx]` 标签不单独作为审核依据。"
     )
     rows = data.get("items") or []
@@ -1225,8 +1662,8 @@ def render_stage_durations(data):
     lines.extend([
         "",
         f"#### 3.4.1 Item 分阶段耗时明细（按 Worker 累计活跃时长 Top {STAGE_TOP_ITEMS}；时长单位：分钟）",
-        "| Item | Bot | 任务标题（截断） | 状态 | 设计 | 编码 | 审核 | 返工 | 其他 | Worker累计活跃 | 端到端墙钟 | 间隙/等待 |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Item | Bot | 任务标题（截断） | 状态 | 设计 | 编码 | 审核 | 返工 | 交付/收尾 | 压测/运维/其他 | Worker累计活跃 | 端到端墙钟 | 间隙/等待 |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for row in top:
         num = row.get("number")
@@ -1238,7 +1675,8 @@ def render_stage_durations(data):
         lines.append(
             f"| {item_lbl} | {row.get('bot', 'Unknown')} | {title or '-'} | `{row.get('status', 'Unknown')}` | "
             f"{_fmt_stage_min(st.get('design'))} | {_fmt_stage_min(st.get('code'))} | {_fmt_stage_min(st.get('review'))} | "
-            f"{_fmt_stage_min(st.get('rework'))} | {_fmt_stage_min(st.get('other'))} | {_fmt_stage_min(row.get('worker_total_sec'))} | "
+            f"{_fmt_stage_min(st.get('rework'))} | {_fmt_stage_min(st.get('closeout'))} | {_fmt_stage_min(st.get('other'))} | "
+            f"{_fmt_stage_min(row.get('worker_total_sec'))} | "
             f"{_fmt_stage_min(row.get('wall_span_sec'))} | {_fmt_stage_min(row.get('wait_gap_sec'))} |"
         )
     if len(rows) > len(top):
@@ -1302,6 +1740,45 @@ def render_ssot_drift(data):
     return lines
 
 
+CACHE_DROP_CAUSE_PRIORITY = (
+    "MODEL_SWITCH", "POOL_FLIP", "COMPACT_REBUILD", "TTL_EXPIRED",
+    "PREFIX_MUTATED", "SAME_PREFIX_OTHER",
+)
+
+
+def _usage_model_key(d):
+    return str(d.get("model") or d.get("served") or "unknown").strip().lower() or "unknown"
+
+
+def _usage_pool_key(d):
+    return (
+        str(d.get("provider") or "").strip().lower(),
+        str(d.get("providerAccount") or d.get("provider_account") or "").strip().lower(),
+    )
+
+
+def _usage_up_parts_sig(d):
+    up = d.get("up_parts")
+    if isinstance(up, dict) and up:
+        return json.dumps(up, sort_keys=True, ensure_ascii=False)
+    return None
+
+
+def _classify_cache_drop_cause(prev_model, prev_pool, prev_up, curr_model, curr_pool, curr_up, compact_hit, gap_s):
+    """Exclusive cache-drop attribution; priority is documented in CACHE_DROP_CAUSE_PRIORITY."""
+    if curr_model != prev_model:
+        return "MODEL_SWITCH"
+    if curr_pool != prev_pool:
+        return "POOL_FLIP"
+    if compact_hit:
+        return "COMPACT_REBUILD"
+    if gap_s > 300:
+        return "TTL_EXPIRED"
+    if prev_up is not None and curr_up is not None and prev_up == curr_up:
+        return "SAME_PREFIX_OTHER"
+    return "PREFIX_MUTATED"
+
+
 def parse_usage(date_str, compact_ts_map=None):
     compact_ts_map = compact_ts_map or {}
     day_start_s, day_end_s, _, _ = sh_day_bounds(date_str)
@@ -1342,8 +1819,10 @@ def parse_usage(date_str, compact_ts_map=None):
             raw_reas = rh if (isinstance(rh, int) and not isinstance(rh, bool)) else 0
         v_reas = int(raw_reas or 0)
         sid = d.get("session") or d.get("native_session") or "none"
-
-        sess_events[sid].append((ts, v_cw, v_cr, v_in, served))
+        sess_events[sid].append((
+            ts, v_cw, v_cr, v_in, served,
+            _usage_model_key(d), _usage_pool_key(d), _usage_up_parts_sig(d),
+        ))
         if sid != "none":
             fam = _model_family(served)
             sm = sess_models[sid][fam]
@@ -1408,7 +1887,7 @@ def parse_usage(date_str, compact_ts_map=None):
         c_epochs = compact_ts_map.get(sid) or []
         # Also track per-family sequence within the session so cross-model hops don't pollute prev_cr
         prev_by_fam = {}
-        for i, (ts, cw, cr, vin, mod) in enumerate(evs):
+        for i, (ts, cw, cr, vin, mod, model_key, pool_key, up_sig) in enumerate(evs):
             fam = _model_family(mod)
             curr_ep = _parse_iso_epoch(ts)
 
@@ -1419,18 +1898,15 @@ def parse_usage(date_str, compact_ts_map=None):
                 cw_split["rebuild"] += cw
                 cw_split["rebuild_cnt"] += 1
                 cw_split["rebuild_by_model"][mod] += cw
-                p_ts, _, p_cr, _, _ = evs[i - 1]
+                p_ts, _, p_cr, _, _, p_model, p_pool, p_up = evs[i - 1]
                 prev_ep = _parse_iso_epoch(p_ts)
                 gap_s = max(0, int(curr_ep - prev_ep))
                 if cr == 0 or (p_cr > 0 and cr < p_cr * 0.8):
                     cw_split["rebuild_cr_drop"] += 1
                     compact_hit = any((prev_ep - 30.0) <= ct <= (curr_ep + 120.0) for ct in c_epochs)
-                    if compact_hit:
-                        cause = "COMPACT_REBUILD"
-                    elif gap_s > 300:
-                        cause = "TTL_EXPIRED"
-                    else:
-                        cause = "PREFIX_MUTATED"
+                    cause = _classify_cache_drop_cause(
+                        p_model, p_pool, p_up, model_key, pool_key, up_sig, compact_hit, gap_s
+                    )
                     cw_split["drop_causes"][cause] += 1
                     cw_split["drop_cause_tokens"][cause] += cw
                     cw_split["drop_cause_models"][(cause, mod)] += 1
@@ -1451,19 +1927,16 @@ def parse_usage(date_str, compact_ts_map=None):
                 if prev_info is None:
                     fb["turn1"] += uncached
                 elif uncached >= 15000:
-                    p_ep, p_cr = prev_info
+                    p_ep, p_cr, p_model, p_pool, p_up = prev_info
                     gap_s = max(0, int(curr_ep - p_ep))
                     fb["rebuild"] += uncached
                     fb["rebuild_cnt"] += 1
                     if cr == 0 or (p_cr > 0 and cr < p_cr * 0.8):
                         fb["rebuild_cr_drop"] += 1
                         compact_hit = any((p_ep - 30.0) <= ct <= (curr_ep + 120.0) for ct in c_epochs)
-                        if compact_hit:
-                            cause = "COMPACT_REBUILD"
-                        elif gap_s > 300:
-                            cause = "TTL_EXPIRED"
-                        else:
-                            cause = "PREFIX_MUTATED"
+                        cause = _classify_cache_drop_cause(
+                            p_model, p_pool, p_up, model_key, pool_key, up_sig, compact_hit, gap_s
+                        )
                         fb["drop_causes"][cause] += 1
                         fb["drop_cause_tokens"][cause] += uncached
                     else:
@@ -1472,7 +1945,7 @@ def parse_usage(date_str, compact_ts_map=None):
                         fb["max_rebuild"] = (uncached, mod, gap_s)
                 else:
                     fb["append"] += uncached
-                prev_by_fam[fam] = (curr_ep, cr)
+                prev_by_fam[fam] = (curr_ep, cr, model_key, pool_key, up_sig)
 
     cw_split["fam_split"] = fam_split
 
@@ -1776,6 +2249,82 @@ def collect_north_star(date_str, total_cost_usd):
     }
 
 
+_REWORK_REVIEW_HINT_RE = re.compile(
+    r"审阅|审核|审查|复核|复验|裁决|终裁|终核|核验|只读|反证|盲抽|盲审|Find|Verify|(?<![A-Za-z0-9])L[1-3](?![0-9])|review",
+    re.I,
+)
+_REWORK_DESIGN_HINT_RE = re.compile(
+    r"设计|规划|方案|架构|调研|Stage\s*1|事实包|证据包|取证|盘点|底稿|切片|探路|选型", re.I
+)
+_REWORK_OPS_HINT_RE = re.compile(
+    r"运维|巡检|清理|部署|发布|推送|(?<![A-Za-z0-9])CI(?![A-Za-z0-9])|收口|交付|压测|灰度|健康|回读|终态",
+    re.I,
+)
+_REWORK_GOV_HINT_RE = re.compile(
+    r"治理|规则|台账|流程|文档|跟踪|分工|复盘|汇报|协调|规范|检查|守则|策略", re.I
+)
+
+
+def classify_rework_candidates(candidates, stage_durations=None):
+    """Split keyword candidates into real coding rework (linked to 3.4 rework dispatches) vs non-coding noise."""
+    stage_items = (stage_durations or {}).get("items") or []
+    by_bot_num = {}
+    by_num = {}
+    for row in stage_items:
+        num = row.get("number")
+        if num is None:
+            continue
+        by_bot_num[(row.get("bot"), num)] = row
+        by_num.setdefault(num, row)
+    stage_available = bool(stage_items)
+    coding, non_coding = [], []
+    cat_counts = Counter()
+    for cand in candidates:
+        row = by_bot_num.get((cand.get("bot"), cand.get("number"))) or by_num.get(cand.get("number"))
+        stages = (row or {}).get("stages") or {}
+        rework_sec = stages.get("rework", 0.0) if row else 0.0
+        title = cand.get("title") or ""
+        snippet = cand.get("snippet") or ""
+        text = f"{title}\n{snippet}"
+        rec = dict(cand)
+        if row and rework_sec > 0:
+            rec["category"] = "编码返工"
+            rec["category_reason"] = "已关联 3.4 真实返工调度"
+            rec["rework_min"] = rework_sec / 60.0
+            coding.append(rec)
+            cat_counts["编码返工"] += 1
+            continue
+        if _REWORK_REVIEW_HINT_RE.search(text) or (row and stages.get("review", 0.0) > 0):
+            cat = "评审/审核类"
+        elif _REWORK_DESIGN_HINT_RE.search(text) or (row and stages.get("design", 0.0) > 0):
+            cat = "设计/规划类"
+        elif _REWORK_GOV_HINT_RE.search(text):
+            cat = "治理/非编码类"
+        elif _REWORK_OPS_HINT_RE.search(text) or (
+            row and (stages.get("closeout", 0.0) > 0 or stages.get("other", 0.0) > 0)
+        ):
+            cat = "运维/交付类"
+        elif not stage_available:
+            cat = "仅关键词（无 3.4 调度可核）"
+        else:
+            cat = "仅关键词（无真实返工调度）"
+        rec["category"] = cat
+        rec["category_reason"] = (
+            "3.4 无返工调度（分类据标题/阶段兜底）" if row else "3.4 无该 Item 调度记录"
+        )
+        rec["rework_min"] = 0.0
+        non_coding.append(rec)
+        cat_counts[cat] += 1
+    return {
+        "coding": coding,
+        "non_coding": non_coding,
+        "cat_counts": dict(cat_counts),
+        "total_keyword": len(candidates),
+        "coding_count": len(coding),
+        "non_coding_count": len(non_coding),
+    }
+
+
 def collect_orca_state(all_items_by_bot=None):
     out = []
     tags_found = defaultdict(int)
@@ -2004,8 +2553,209 @@ def _scan_loaded_skills():
     return skills
 
 
-def collect_context_noise(date_str):
-    """Audit static context bloat, session noise, stalled-loop alerts, and Owner corrections."""
+def _is_ssot_read_path(path_str):
+    p = str(path_str or "").strip()
+    if not p or not p.startswith("/"):
+        return False
+    low = p.lower()
+    if any(seg in low for seg in ("/proc/", "/sys/", "/dev/", "node_modules/", "/.git/", "__pycache__/", "/.cache/")):
+        return False
+    base = Path(p).name
+    if not base or len(base) <= 2:
+        return False
+    ext = Path(base).suffix.lower()
+    if ext not in _SSOT_READ_EXTS and base not in _SSOT_READ_BASENAMES:
+        return False
+    if low.startswith(("/tmp/", "/var/tmp/")):
+        return False
+    return True
+
+
+def normalize_tool_error(text):
+    """Normalize variable paths/line numbers/timestamps into a stable tool-error pattern + raw snippet."""
+    s = str(text or "").strip()
+    if not s:
+        return "", ""
+    raw_snip = re.sub(r"\s+", " ", s)[:200]
+    s = re.sub(r"</?tool_use_error>", "", s).strip()
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if not lines:
+        return "", raw_snip
+    chosen = lines[0]
+    if re.match(r"^Exit code\s+\d+$", lines[0], re.I):
+        rest = lines[1:]
+        cand = ""
+        for ln in rest:
+            if ln.startswith(("Next step:", "Usage:", "Options:", "Arguments:", "Valid flags:")):
+                continue
+            cand = ln
+            break
+        exc_lines = [x for x in rest if re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception):", x)]
+        if exc_lines:
+            cand = exc_lines[-1]
+        elif rest and rest[0].startswith(("{", "[")):
+            try:
+                jo = json.loads("\n".join(rest))
+                if isinstance(jo, dict):
+                    err = jo.get("error")
+                    if isinstance(err, dict):
+                        cand = str(err.get("message") or err.get("code") or json.dumps(err, ensure_ascii=False))
+                    elif err:
+                        cand = str(err)
+                    elif jo.get("message"):
+                        cand = str(jo.get("message"))
+            except Exception:
+                pass
+        chosen = f"{lines[0]}: {cand}" if cand else lines[0]
+    m = re.search(r"\[pre_read_guard\]\s*(拦截[^：:，,。\s]+)", s)
+    if m:
+        chosen = f"PreToolUse:Read hook error: [pre_read_guard] {m.group(1)}"
+    if chosen.startswith("API Error:"):
+        m2 = re.search(r"\[([A-Z][A-Z0-9_]+)\]", s)
+        if m2:
+            chosen = f"API Error: [{m2.group(1)}]"
+    chosen = re.sub(r"https?://\S+", "<url>", chosen)
+    chosen = re.sub(
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        "<uuid>", chosen,
+    )
+    chosen = re.sub(
+        r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+        "<ts>", chosen,
+    )
+    chosen = re.sub(r"(?:/[A-Za-z0-9_.\-]+){2,}", "<path>", chosen)
+    chosen = re.sub(r"\b\d[\d,]*(?:\.\d+)?\b", "<N>", chosen)
+    chosen = re.sub(r"\s+", " ", chosen).strip()
+    if re.match(r"^Exit code <N>:\s*total <N>(?:\s|$)", chosen):
+        return "", raw_snip
+    return chosen[:180], raw_snip
+
+
+def parse_implicated_bots(raw_text):
+    names = "|".join(re.escape(x) for x in ALERT_BOT_NAMES if x)
+    if not names:
+        return []
+    name_re = re.compile(r"(?<![A-Za-z0-9_])(" + names + r")(?![A-Za-z0-9_])")
+    found = set()
+    for line in str(raw_text or "").splitlines():
+        m = re.search(r"(?:^|\s)(?:涉事\s*)?bot\s*[：:]\s*(.+)$", line.strip(), re.I)
+        if not m:
+            continue
+        seg = m.group(1)
+        seg = re.split(r"[；;。]", seg, maxsplit=1)[0]
+        found.update(name_re.findall(seg))
+    return sorted(found)
+
+
+def _load_session_bot_map(bot_states=None):
+    """Map Worker/agent session IDs back to their owning Bot via Orca chat/dispatch metadata."""
+    chat_to_bot = {}
+    for state in bot_states or []:
+        b = state.get("bot") if isinstance(state, dict) else None
+        if not b:
+            continue
+        for chat in state.get("chats") or []:
+            cid = chat.get("id") if isinstance(chat, dict) else None
+            if cid:
+                chat_to_bot[cid] = b
+    parent_map = {}
+    if ORCHESTRATION_DB and os.path.exists(ORCHESTRATION_DB):
+        try:
+            con = _open_orca_sqlite_ro(ORCHESTRATION_DB)
+            try:
+                rows = con.execute(
+                    "SELECT assignee_orca_session_id, creator_orca_session_id FROM dispatch_contexts "
+                    "WHERE assignee_orca_session_id IS NOT NULL AND creator_orca_session_id IS NOT NULL"
+                ).fetchall()
+            finally:
+                con.close()
+            for child, parent in rows:
+                if child and parent:
+                    parent_map.setdefault(child, set()).add(parent)
+        except Exception:
+            parent_map = {}
+    out = {}
+    for sid in set(parent_map) | set(chat_to_bot):
+        cur_set = {sid}
+        seen = set()
+        resolved = None
+        for _ in range(10):
+            nxt = set()
+            for cur in cur_set:
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                if cur in chat_to_bot:
+                    resolved = chat_to_bot[cur]
+                    break
+                nxt.update(parent_map.get(cur, ()))
+            if resolved or not nxt:
+                break
+            cur_set = nxt
+        if resolved:
+            out[sid] = resolved
+    return out
+
+
+def _load_native_chat_map():
+    """Map Claude native session IDs (.jsonl stems) to Orca chat IDs from agent-session-domain.db."""
+    out = {}
+    if not AGENT_SESSION_DB or not os.path.exists(AGENT_SESSION_DB):
+        return out
+    try:
+        con = _open_orca_sqlite_ro(AGENT_SESSION_DB)
+        try:
+            rows = con.execute(
+                "SELECT session_id, record_json FROM agent_session_records "
+                "WHERE session_id IS NOT NULL AND record_json IS NOT NULL"
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return out
+    for chat_id, raw in rows:
+        if not chat_id or not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except Exception:
+            continue
+        for link in rec.get("providerHandleChain") or []:
+            if not isinstance(link, dict):
+                continue
+            handle = link.get("handle") or {}
+            native = handle.get("sessionId") if isinstance(handle, dict) else None
+            if native:
+                out[str(native)] = str(chat_id)
+    return out
+
+
+def _classify_overload_session(sid, chat_meta, refused_meta):
+    if refused_meta:
+        return (
+            "refused 僵尸会话",
+            "建议新开 chat 换新并清理/归档旧会话（cleanup 被拒：核查 running workers / unread mail / 未回复请求）",
+        )
+    if chat_meta and chat_meta.get("closed"):
+        return "已关闭会话", "建议归档/清理"
+    if chat_meta:
+        return "真活跃长会话", "建议按 extract_handoff_card.py 交割后新开 chat 换新"
+    return "历史/未知状态会话", "建议核查会话状态，归档或新开 chat 换新"
+
+
+def load_cleanup_refused_state(path=None):
+    p = Path(path) if path is not None else CLEANUP_STATE_PATH
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    refused = data.get("refused_chats") if isinstance(data, dict) else None
+    return refused if isinstance(refused, dict) else {}
+
+
+def collect_context_noise(date_str, bot_states=None, refused_state_path=None):
     # 1) 3 Bot SOUL.md / MEMORY.md + memory/ Anti-Slop audit
     doc_rows = []
     proj_label_map = {}
@@ -2076,6 +2826,21 @@ def collect_context_noise(date_str):
     mcp_calls_7d = Counter()
     cutoff_7d = time.time() - 7 * 86400
     day_start, day_end, utc_start, utc_end = sh_day_bounds(date_str)
+    chat_meta = {}
+    for state in bot_states or []:
+        b_lbl = state.get("bot") if isinstance(state, dict) else None
+        for chat in ((state.get("chats") or []) if isinstance(state, dict) else []):
+            cid = chat.get("id") if isinstance(chat, dict) else None
+            if cid:
+                chat_meta[cid] = {
+                    "bot": b_lbl or "",
+                    "title": chat.get("subject") or chat.get("title") or "",
+                    "closed": bool(chat.get("closed")),
+                    "lastActivityAt": chat.get("lastActivityAt"),
+                }
+    session_bot_map = _load_session_bot_map(bot_states)
+    native_chat_map = _load_native_chat_map()
+    refused_state = load_cleanup_refused_state(refused_state_path)
 
     def _row_in_day(ts_val):
         if not ts_val or len(ts_val) < 19:
@@ -2107,6 +2872,11 @@ def collect_context_noise(date_str):
     dup_read_reasons = Counter()
     serial_bash_streaks = 0
     serial_bash_heads = Counter()
+    # Cross-Bot SSOT candidate telemetry (target day, Bot + Worker sessions)
+    ssot_reads = {}
+    ssot_errors = {}
+    overload_sessions = []
+    overload_worker_count = 0
 
     def _coarse_proj_label(pk):
         if pk in proj_label_map:
@@ -2151,12 +2921,15 @@ def collect_context_noise(date_str):
             # (fixes cross-midnight sessions updated after 00:00 next day!)
             may_have_day_rows = st.st_mtime >= day_start
             sz_mb = st.st_size / (1024 * 1024)
+            session_bot = bot_name or session_bot_map.get(native_chat_map.get(jf.stem) or jf.stem)
 
             has_day_row = False
+            session_title = ""
             got_first = False
             max_in_sess = 0
             compact_cnt = 0
             seen_tids = set()
+            seen_error_ids = set()
             seen_reads = {}  # (path, off, lim) -> [cnt, edited_since, compacted_since]
             id_map = {}      # tool_use_id -> (name, path, is_unsliced)
             bash_streak = 0
@@ -2195,6 +2968,10 @@ def collect_context_noise(date_str):
                             or '"name": "Skill"' in line
                             or '"mcp__' in line
                             or (
+                                not session_title
+                                and ('"custom-title"' in line or '"agent-name"' in line)
+                            )
+                            or (
                                 may_have_day_rows
                                 and (
                                     '"assistant"' in line
@@ -2209,6 +2986,11 @@ def collect_context_noise(date_str):
                             obj = json.loads(line)
                         except Exception:
                             continue
+                        if not session_title and obj.get("type") in ("custom-title", "agent-name"):
+                            t_val = str(obj.get("customTitle") or obj.get("agentName") or "").strip()
+                            if t_val:
+                                session_title = t_val
+                                continue
                         ts_raw = obj.get("timestamp")
                         row_today = may_have_day_rows and _row_in_day(ts_raw)
                         if row_today:
@@ -2242,7 +3024,7 @@ def collect_context_noise(date_str):
                                             akey = (bot_name, jf.stem[:8], sh_t[:5], subj[:40])
                                             if akey not in seen_alert_keys:
                                                 seen_alert_keys.add(akey)
-                                                imp = sorted(set(re.findall(r"(?:-|\*)\s*bot[：:]\s*(" + "|".join(re.escape(x) for x in ALERT_BOT_NAMES) + r")", raw_u)))
+                                                imp = parse_implicated_bots(raw_u)
                                                 stalled_alerts.append({
                                                     "bot_receiver": bot_name,
                                                     "sid": jf.stem[:8],
@@ -2317,6 +3099,15 @@ def collect_context_noise(date_str):
                                             fp_str = str(inp["file_path"])
                                             off, lim = inp.get("offset"), inp.get("limit")
                                             id_map[tid] = ("Read", fp_str, off is None and lim is None)
+                                            if row_today and _is_ssot_read_path(fp_str):
+                                                rrec = ssot_reads.get(fp_str)
+                                                if rrec is None:
+                                                    rrec = {"reads": 0, "sessions": set(), "bots": set()}
+                                                    ssot_reads[fp_str] = rrec
+                                                rrec["reads"] += 1
+                                                rrec["sessions"].add(jf.stem)
+                                                if session_bot:
+                                                    rrec["bots"].add(session_bot)
                                             k = (fp_str, off, lim)
                                             if k in seen_reads:
                                                 seen_reads[k][0] += 1
@@ -2335,9 +3126,37 @@ def collect_context_noise(date_str):
                                                 seen_reads[k] = [1, False, False]
                                 elif row_today and btype == "tool_result":
                                     tid = blk.get("tool_use_id") or ""
+                                    rc = blk.get("content", "")
+                                    if isinstance(rc, list):
+                                        text_s = "\n".join(
+                                            str(b.get("text") or "")
+                                            for b in rc
+                                            if isinstance(b, dict) and b.get("type") == "text"
+                                        )
+                                        if not text_s:
+                                            text_s = json.dumps(rc, ensure_ascii=False)
+                                    elif isinstance(rc, str):
+                                        text_s = rc
+                                    else:
+                                        text_s = json.dumps(rc, ensure_ascii=False)
+                                    if bool(blk.get("is_error")) or "<tool_use_error>" in text_s:
+                                        if not tid or tid not in seen_error_ids:
+                                            if tid:
+                                                seen_error_ids.add(tid)
+                                            pat, rep = normalize_tool_error(text_s)
+                                            if pat:
+                                                erec = ssot_errors.get(pat)
+                                                if erec is None:
+                                                    erec = {"count": 0, "sessions": set(), "bots": set(), "rep": rep}
+                                                    ssot_errors[pat] = erec
+                                                erec["count"] += 1
+                                                erec["sessions"].add(jf.stem)
+                                                if session_bot:
+                                                    erec["bots"].add(session_bot)
+                                                if not erec["rep"]:
+                                                    erec["rep"] = rep
                                     meta = id_map.get(tid)
                                     if meta and meta[0] == "Read":
-                                        rc = blk.get("content", "")
                                         s = rc if isinstance(rc, str) else json.dumps(rc, ensure_ascii=False)
                                         sz = len(s.encode("utf-8"))
                                         if sz >= 30000:
@@ -2374,6 +3193,24 @@ def collect_context_noise(date_str):
                 large_sessions.append((proj_label, jf.stem[:10], sz_mb))
             if has_day_row and bot_name is not None and sz_mb >= SESSION_REDLINE_MB:
                 redline_sessions_by_bot[bot_name].append((jf.stem[:10], sz_mb, compact_cnt))
+            if has_day_row and sz_mb > SESSION_REDLINE_MB:
+                if bot_name is not None:
+                    chat_id = native_chat_map.get(jf.stem) or jf.stem
+                    cm = chat_meta.get(chat_id) or chat_meta.get(jf.stem) or {}
+                    rm = refused_state.get(chat_id) or refused_state.get(jf.stem)
+                    status_lbl, action_lbl = _classify_overload_session(jf.stem, cm, rm)
+                    overload_sessions.append({
+                        "bot": bot_name,
+                        "sid": jf.stem,
+                        "sid_short": jf.stem[:10],
+                        "size_mb": sz_mb,
+                        "compacts": compact_cnt,
+                        "title": (rm or {}).get("title") or cm.get("title") or session_title or "(无标题)",
+                        "status": status_lbl,
+                        "action": action_lbl,
+                    })
+                else:
+                    overload_worker_count += 1
             if has_day_row and compact_cnt > 0:
                 compacted_sessions.append((proj_label, jf.stem[:10], compact_cnt, sz_mb))
                 compact_cnt_by_sid[jf.stem] = compact_cnt
@@ -2389,6 +3226,38 @@ def collect_context_noise(date_str):
     owner_corrections.sort(key=lambda x: (x["bot"], x["time"]))
     for b in redline_sessions_by_bot:
         redline_sessions_by_bot[b].sort(key=lambda x: -x[1])
+    ssot_co_read = []
+    for path_str, rec in ssot_reads.items():
+        if len(rec["sessions"]) >= SSOT_MIN_SESSIONS or len(rec["bots"]) >= SSOT_MIN_SESSIONS:
+            ssot_co_read.append({
+                "path": path_str,
+                "reads": rec["reads"],
+                "sessions": len(rec["sessions"]),
+                "bots": sorted(rec["bots"]),
+            })
+    ssot_co_read.sort(key=lambda x: (-x["reads"], -x["sessions"], x["path"]))
+    ssot_co_read = ssot_co_read[:SSOT_CO_READ_TOP_N]
+    ssot_tool_errors = []
+    for pattern, rec in ssot_errors.items():
+        if len(rec["sessions"]) >= SSOT_MIN_SESSIONS:
+            ssot_tool_errors.append({
+                "pattern": pattern,
+                "count": rec["count"],
+                "sessions": len(rec["sessions"]),
+                "bots": sorted(rec["bots"]),
+                "representative": rec["rep"],
+            })
+    ssot_tool_errors.sort(key=lambda x: (-x["count"], -x["sessions"], x["pattern"]))
+    ssot_tool_errors = ssot_tool_errors[:SSOT_ERROR_TOP_N]
+    status_order = {"真活跃长会话": 0, "refused 僵尸会话": 1, "已关闭会话": 2, "历史/未知状态会话": 3}
+    overload_sessions.sort(key=lambda r: (status_order.get(r["status"], 9), -r["size_mb"], r["sid"]))
+    overload_summary = {
+        "total": len(overload_sessions),
+        "active": sum(1 for r in overload_sessions if r["status"] == "真活跃长会话"),
+        "refused": sum(1 for r in overload_sessions if r["status"].startswith("refused")),
+        "closed": sum(1 for r in overload_sessions if r["status"] in ("已关闭会话", "历史/未知状态会话")),
+        "worker_over5mb": overload_worker_count,
+    }
 
     return {
         "doc_rows": doc_rows,
@@ -2419,6 +3288,10 @@ def collect_context_noise(date_str):
         "compact_cnt_by_sid": compact_cnt_by_sid,
         "stalled_alerts": stalled_alerts,
         "owner_corrections": owner_corrections,
+        "ssot_co_read": ssot_co_read,
+        "ssot_tool_errors": ssot_tool_errors,
+        "overload_sessions": overload_sessions,
+        "overload_summary": overload_summary,
     }
 
 
@@ -2493,6 +3366,231 @@ def load_prev_day_kpis(date_str, out_path=""):
     return prev_date, kpi
 
 
+def _model_tier_share(csv_data, by_me):
+    cost_by_fam = Counter()
+    calls_by_fam = Counter()
+    available = (
+        bool(csv_data.get("ok"))
+        and csv_data.get("source") != "unavailable"
+        and not csv_data.get("cost_unavailable")
+    )
+    if available:
+        for key, st in (csv_data.get("by_model") or {}).items():
+            mod = str(key).split("/", 1)[-1]
+            fam = _model_family(mod)
+            cost_by_fam[fam] += st.get("cost", 0.0)
+            calls_by_fam[fam] += st.get("calls", 0)
+    else:
+        for (mod, _eff), st in (by_me or {}).items():
+            fam = _model_family(mod)
+            calls_by_fam[fam] += st.get("calls", 0)
+    return cost_by_fam, calls_by_fam, available
+
+
+def render_three_dimension_overview(
+    date_str, csv_data, total_usage, by_me, hit_pct_val, north_star, cw_split,
+    stage_durations, noise, anomalies, rework_class,
+):
+    lines = ["", "## 0. 三维度指标总览（成本 / 工作效率 / 效果）"]
+    source = csv_data.get("source") or "unavailable"
+    cost_ok = bool(csv_data.get("ok")) and source != "unavailable" and not csv_data.get("cost_unavailable")
+    total_cost = csv_data.get("total_cost", 0.0) if cost_ok else None
+    src_note = "Magpie CSV" if source == "magpie_csv" else (
+        "降级估算·非 Magpie CSV" if source == "usage_fallback" else "采集失败/不可用"
+    )
+    if cost_ok and total_cost is not None:
+        team_cost = csv_data.get("team_pool_cost", 0.0)
+        personal_cost = csv_data.get("personal_pool_cost", 0.0)
+        if personal_cost <= 0 and total_cost > 0 and team_cost > 0:
+            personal_cost = max(0.0, total_cost - team_cost)
+        team_pct = team_cost * 100.0 / total_cost if total_cost > 0 else 0.0
+        personal_pct = personal_cost * 100.0 / total_cost if total_cost > 0 else 0.0
+        cost_line = (
+            f"- 当日总费用：**${total_cost:.2f}**（数据源：{src_note}） · "
+            f"个人池 `{PRIMARY_PROVIDER}`：${personal_cost:.2f}（{personal_pct:.1f}%） · "
+            f"团队池 `{TEAM_POOL_PROVIDER}`：${team_cost:.2f}（{team_pct:.1f}%）"
+        )
+    else:
+        cost_line = (
+            f"- 当日总费用：**N/A（成本采集失败/不可用，见顶部警告）**（数据源：{src_note}） · "
+            "个人池/团队池占比：N/A"
+        )
+    lines.extend(["", "### 0.1 一、成本（Token 账单与北极星）", cost_line])
+    hit_str = f"{hit_pct_val:.2f}%" if (total_usage.get("in", 0) + total_usage.get("cw", 0) + total_usage.get("cr", 0)) else "N/A"
+    dc = (cw_split or {}).get("drop_causes") or Counter()
+    dct = (cw_split or {}).get("drop_cause_tokens") or Counter()
+    drop_tot = sum(dc.values())
+    if drop_tot:
+        cause_parts = [
+            f"`{k}` {dc.get(k, 0)}次({dct.get(k, 0)/1e6:.2f}M)"
+            for k in ("MODEL_SWITCH", "POOL_FLIP", "COMPACT_REBUILD", "TTL_EXPIRED", "PREFIX_MUTATED", "SAME_PREFIX_OTHER")
+            if dc.get(k, 0) > 0
+        ]
+        drop_str = f"**{drop_tot} 次**；主因：" + " / ".join(cause_parts)
+        flip_vs_prefix = f"`POOL_FLIP`={dc.get('POOL_FLIP', 0)} vs `PREFIX_MUTATED`={dc.get('PREFIX_MUTATED', 0)}"
+    else:
+        drop_str = "0 次"
+        flip_vs_prefix = "`POOL_FLIP`=0 vs `PREFIX_MUTATED`=0"
+    lines.append(f"- 整体缓存命中率：**{hit_str}** · 中途缓存骤降：{drop_str}（{flip_vs_prefix}）")
+    if cost_ok and north_star.get("usd_per_done") is not None:
+        usd_done = f"**${north_star['usd_per_done']:.2f}/Item**"
+    else:
+        usd_done = "**N/A**"
+    lines.append(
+        f"- 北极星效率：`$/Done Item` = {usd_done}（Done **{north_star.get('tot_done', 0)}** 项 · "
+        f"新建 {north_star.get('tot_created', 0)} · 取消 {north_star.get('tot_canceled', 0)} · 在途 {north_star.get('tot_active', 0)}）"
+    )
+    cost_by_fam, calls_by_fam, fam_cost_ok = _model_tier_share(csv_data, by_me)
+    if cost_by_fam or calls_by_fam:
+        call_tot = sum(calls_by_fam.values()) or 1
+        cost_tot = sum(cost_by_fam.values()) or 1.0
+        parts = []
+        for fam in sorted(set(cost_by_fam) | set(calls_by_fam), key=lambda x: (-cost_by_fam.get(x, 0), -calls_by_fam.get(x, 0))):
+            if fam_cost_ok and cost_by_fam:
+                parts.append(
+                    f"`{fam}` 成本 {cost_by_fam.get(fam, 0.0)*100.0/cost_tot:.1f}% / 调用 {calls_by_fam.get(fam, 0)*100.0/call_tot:.1f}%"
+                )
+            else:
+                parts.append(f"`{fam}` 调用 {calls_by_fam.get(fam, 0)*100.0/call_tot:.1f}%（成本不可用）")
+        lines.append("- 模型 tier 占比：" + "；".join(parts))
+    else:
+        lines.append("- 模型 tier 占比：N/A（无模型用量记录）")
+
+    lines.extend(["", "### 0.2 二、工作效率（工作热点时长、阻塞与 SSOT 共性）"])
+    stg = (stage_durations or {}).get("stages") or {}
+    stage_parts = []
+    for key in STAGE_ORDER:
+        s = stg.get(key) or {}
+        stage_parts.append(
+            f"{STAGE_LABELS[key]} {_fmt_stage_min(s.get('total_sec'))}分({s.get('pct', 0.0):.1f}%)"
+        )
+    lines.append(
+        f"- 阶段耗时分布（有效终态 **{stage_durations.get('settled_count', 0)} 条** / Item **{stage_durations.get('item_count', 0)} 个**，"
+        f"累计有效活跃 **{_fmt_stage_min(stage_durations.get('total_active_sec'))} 分**；"
+        f"已剔除假账/无有效执行 **{stage_durations.get('filtered_count', 0)} 条** / "
+        f"{_fmt_stage_min((stage_durations.get('filtered_system_wake_sec', 0.0) + stage_durations.get('filtered_failed_no_exec_sec', 0.0)))} 分）："
+        + " / ".join(stage_parts)
+    )
+    top_items = (stage_durations or {}).get("items") or []
+    if top_items:
+        hot = "；".join(
+            f"#{r.get('number')}({r.get('bot')}, {_fmt_stage_min(r.get('worker_total_sec'))}分)"
+            for r in top_items[:3]
+        )
+        rc_ratio = stage_durations.get("review_code_ratio")
+        rc_txt = f"{rc_ratio:.2f}" if isinstance(rc_ratio, (int, float)) else "N/A"
+        lines.append(
+            f"- 工作热点 Top 3 Item：{hot} · 审核/编码耗时比={rc_txt} · "
+            f"返工耗时占比={stage_durations.get('rework_share_pct', 0.0):.1f}%"
+        )
+    else:
+        lines.append("- 工作热点：无有效阶段耗时数据")
+    sl = (anomalies or {}).get("stalled_live") or {}
+    sl_txt = (
+        f"实时死锁扫描 `findingCount={sl.get('findingCount', 0)}`（scanned={sl.get('scannedWaitingItems', 0)}, errors={len(sl.get('errors') or [])}）"
+        if sl.get("ok") else f"实时死锁扫描失败（{sl.get('error', 'unknown')}）"
+    )
+    lines.append(
+        f"- 阻塞/空转：{sl_txt} · 当日空转告警触发 **{len(noise.get('stalled_alerts') or [])} 次** · "
+        f"运行中调度 {stage_durations.get('running_count', 0)} 条 · Owner 纠偏 {len(noise.get('owner_corrections') or [])} 条"
+    )
+    ov = noise.get("overload_summary") or {}
+    lines.append(
+        f"- 跨 Bot SSOT 共性候选：共读文件 **{len(noise.get('ssot_co_read') or [])} 个** · "
+        f"高频工具错误 **{len(noise.get('ssot_tool_errors') or [])} 类**；"
+        f">5MB 单 Bot 超载会话 **{ov.get('total', 0)} 个**"
+        f"（真活跃 {ov.get('active', 0)} / refused 僵尸 {ov.get('refused', 0)} / 已关闭或历史 {ov.get('closed', 0)}；"
+        f"另有 Worker >5MB 会话 {ov.get('worker_over5mb', 0)} 个）"
+    )
+
+    lines.extend(["", "### 0.3 三、效果（返工与工作质量）"])
+    rc = rework_class or {}
+    lines.append(
+        f"- 返工率/编码返工候选：3.4 返工耗时占比 **{stage_durations.get('rework_share_pct', 0.0):.1f}%** · "
+        f"已关联真实返工调度的编码返工候选 **{rc.get('coding_count', 0)} 项**；"
+        f"关键词候选共 {rc.get('total_keyword', 0)} 项，其中非编码/运维/治理/仅关键词 **{rc.get('non_coding_count', 0)} 项**已分离"
+    )
+    rl = (stage_durations or {}).get("review_levels") or {}
+    lines.append(
+        f"- Review 覆盖：审核调度 **{stage_durations.get('review_dispatches', 0)} 条** · 覆盖 Item **{stage_durations.get('review_items', 0)} 个**"
+        f"（覆盖率 **{stage_durations.get('review_coverage_pct', 0.0):.1f}%**） · 分层："
+        f"L1 {rl.get('L1', {}).get('dispatches', 0)} 条 / L2 {rl.get('L2', {}).get('dispatches', 0)} 条 / "
+        f"L3 {rl.get('L3', {}).get('dispatches', 0)} 条 / 未标注 {rl.get('unlabeled', {}).get('dispatches', 0)} 条"
+    )
+    lines.append(
+        f"- 逃逸/回归概览：外部打回 **{len(north_star.get('external_rejects') or [])} 项** · "
+        f"Done 重开 **{len(north_star.get('reopened_items') or [])} 项** · 当日取消 **{len(north_star.get('canceled_items') or [])} 项** · "
+        f"单 Item ≥2 次返工事件 **{len(north_star.get('multi_event_rework') or [])} 项** · "
+        f"同 MR 多次返工 **{len(north_star.get('multi_rework_mrs') or [])} 个**"
+    )
+    return lines
+
+
+def render_ssot_and_overload(noise):
+    lines = [
+        "",
+        "### 6.9 跨 Bot 上下文共性提取（SSOT 候选）",
+        f"- 扫描范围：同日 {len(BOTS)} Bot（{'/'.join(BOTS)}）与 Worker `.jsonl` 会话日志（流式逐行 + 当日时间窗过滤）；"
+        "共读仅统计标准 `Read` tool_use 的真实文件/脚本/文档路径（排除临时短路径与缓存噪音）；"
+        "工具错误按路径/行号/时间戳/UUID 等变量归一化后跨会话聚合。",
+        "",
+        f"#### 6.9.1 高频共读文件 Top {SSOT_CO_READ_TOP_N}（≥2 独立会话或 ≥2 Bot）",
+        "| # | 文件路径 | 总 Read 次数 | 涉及 Bot | 独立会话数 |",
+        "|---:|---|---:|---|---:|",
+    ]
+    co_reads = noise.get("ssot_co_read") or []
+    if co_reads:
+        for idx, r in enumerate(co_reads, 1):
+            bots = "、".join(r.get("bots") or []) or "Worker/未归属"
+            p = str(r.get("path") or "").replace("|", "\\|")
+            lines.append(f"| {idx} | `{p}` | {r.get('reads', 0)} | {bots} | {r.get('sessions', 0)} |")
+    else:
+        lines.append("| - | (无跨会话共读文件) | 0 | - | 0 |")
+    lines.extend([
+        "",
+        f"#### 6.9.2 高频重复工具错误/踩坑模式 Top {SSOT_ERROR_TOP_N}（归一化后跨 ≥2 会话）",
+        "| # | 归一化错误模式 | 出现次数 | 涉及 Bot | 会话数 | 代表性错误摘要 |",
+        "|---:|---|---:|---|---:|---|",
+    ])
+    errs = noise.get("ssot_tool_errors") or []
+    if errs:
+        for idx, e in enumerate(errs, 1):
+            bots = "、".join(e.get("bots") or []) or "Worker/未归属"
+            pat = str(e.get("pattern") or "").replace("|", "\\|")
+            rep = str(e.get("representative") or "").replace("|", "\\|").replace("\n", " ")[:180]
+            lines.append(
+                f"| {idx} | `{pat}` | {e.get('count', 0)} | {bots} | {e.get('sessions', 0)} | {rep} |"
+            )
+    else:
+        lines.append("| - | (无跨会话重复工具错误) | 0 | - | 0 | - |")
+    lines.extend([
+        "- 说明：6.9.1/6.9.2 为 SSOT / Skill 沉淀候选，供 Stage 2 判断是否下沉共享规则或技能。",
+        "",
+        "### 6.10 单 Bot 超载预警清单（>5MB 活跃会话）",
+    ])
+    ov = noise.get("overload_summary") or {}
+    lines.append(
+        f"- 同日活跃 `>5MB` 单 Bot 会话：**{ov.get('total', 0)} 个**（真活跃长会话 **{ov.get('active', 0)}** · "
+        f"`refused` 僵尸会话 **{ov.get('refused', 0)}** · 已关闭/历史会话 **{ov.get('closed', 0)}**）；"
+        f"另有 Worker >5MB 会话 {ov.get('worker_over5mb', 0)} 个（随任务收尾，不纳入单 Bot 清单）。"
+    )
+    lines.extend([
+        "| Bot | 会话标题 | 会话 ID | 文件大小 MB | 压缩次数 | 状态 | 建议动作 |",
+        "|---|---|---|---:|---:|---|---|",
+    ])
+    overloads = noise.get("overload_sessions") or []
+    if overloads:
+        for r in overloads:
+            title = str(r.get("title") or "(无标题)").replace("|", "\\|").replace("\n", " ")[:90]
+            lines.append(
+                f"| {r.get('bot')} | {title} | `{r.get('sid')}` | {r.get('size_mb', 0.0):.2f} | "
+                f"{r.get('compacts', 0)} | {r.get('status')} | {r.get('action')} |"
+            )
+    else:
+        lines.append("| - | (无 >5MB 单 Bot 活跃会话) | - | 0.00 | 0 | - | - |")
+    return lines
+
+
 def _fmt_delta(curr, prev, fmt_val, unit="", pp=False):
     if prev is None or curr is None:
         return "-", "-"
@@ -2516,11 +3614,19 @@ def main():
     is_today_date = (args.date == today_str)
 
     # Collect core data sources
-    noise = collect_context_noise(args.date)
-    total, by_me, by_hour, cw_split = parse_usage(args.date, compact_ts_map=noise["compact_ts_map"])
     csv_data = load_magpie_csv(args.date)
+    cost_available = bool(csv_data.get("ok")) and csv_data.get("source") != "unavailable" and not csv_data.get("cost_unavailable")
+    cost_total_usd, _ = build_cost_top10(csv_data, {})
+    north_star = collect_north_star(args.date, cost_total_usd if cost_available else 0.0)
+    if not cost_available:
+        north_star["usd_per_done"] = None
+    bot_states, wt_txt, work_txt, tags_found = collect_orca_state(all_items_by_bot=north_star["all_items_by_bot"])
+    noise = collect_context_noise(args.date, bot_states=bot_states)
+    total, by_me, by_hour, cw_split = parse_usage(args.date, compact_ts_map=noise["compact_ts_map"])
     cost_total_usd, cost_top10 = build_cost_top10(csv_data, noise["sid_role_map"])
-    team_pool_pct = (csv_data["team_pool_cost"] * 100.0 / cost_total_usd) if cost_total_usd > 0 else 0.0
+    if not cost_available:
+        cost_total_usd = 0.0
+    team_pool_pct = (csv_data["team_pool_cost"] * 100.0 / cost_total_usd) if (cost_available and cost_total_usd > 0) else 0.0
 
     if is_today_date:
         _, magpie_sec1, _ = run_cmd([MAGPIE, "usage", "today"], timeout=25)
@@ -2530,22 +3636,40 @@ def main():
         sec1_title = f"## 1. Magpie `usage --csv` 目标自然日汇总（{args.date} 00:00–24:00 Asia/Shanghai）"
 
     _, magpie_quotas, _ = run_cmd([MAGPIE, "quota"], timeout=25)
-    north_star = collect_north_star(args.date, cost_total_usd)
-    bot_states, wt_txt, work_txt, tags_found = collect_orca_state(all_items_by_bot=north_star["all_items_by_bot"])
     anomalies = collect_process_anomalies(args.date, out_path=args.out)
     prev_date, prev_kpi = load_prev_day_kpis(args.date, out_path=args.out)
 
     hit_pct_val = (total["cr"] * 100.0 / (total["in"] + total["cw"] + total["cr"])) if (total["in"] + total["cw"] + total["cr"]) else 0.0
     usd_per_done_str = f"${north_star['usd_per_done']:.2f}/Item" if north_star["usd_per_done"] is not None else "N/A (0 Done)"
+    cost_context = collect_cost_context(csv_data.get("sessions") or {}, bot_states, north_star["all_items_by_bot"])
+    item_mr_costs = build_item_mr_costs(csv_data, cost_context)
+    stage_durations = collect_stage_durations(args.date, all_items_by_bot=north_star["all_items_by_bot"])
+    rework_class = classify_rework_candidates(north_star["candidates"], stage_durations)
+
+    if cost_available:
+        cost_head_line = (
+            f"- `usage.jsonl` 命中行数：{total['calls']} calls · {len(total['sessions'])} sessions · "
+            f"errors={total['err']} · 整体缓存命中率={fmt_hit(total)} · "
+            f"当日估算总费：**${cost_total_usd:.2f}**（团队池占比 {team_pool_pct:.1f}%）"
+        )
+    else:
+        cost_head_line = (
+            f"- `usage.jsonl` 命中行数：{total['calls']} calls · {len(total['sessions'])} sessions · "
+            f"errors={total['err']} · 整体缓存命中率={fmt_hit(total)} · "
+            "当日估算总费：**N/A（成本采集失败/不可用，见顶部警告）**（团队池占比 N/A）"
+        )
 
     lines = [
         f"# 每日复盘 Stage 1 原始事实包（{args.date}）",
         f"- 采集时间：{dt.datetime.now(SH_TZ).strftime('%Y-%m-%d %H:%M:%S')} (Asia/Shanghai)",
-        (
-            f"- `usage.jsonl` 命中行数：{total['calls']} calls · {len(total['sessions'])} sessions · "
-            f"errors={total['err']} · 整体缓存命中率={fmt_hit(total)} · "
-            f"当日估算总费：**${cost_total_usd:.2f}**（团队池占比 {team_pool_pct:.1f}%）"
-        ),
+        cost_head_line,
+    ]
+    lines.extend(format_cost_warning(csv_data))
+    lines.extend(render_three_dimension_overview(
+        args.date, csv_data, total, by_me, hit_pct_val, north_star, cw_split,
+        stage_durations, noise, anomalies, rework_class,
+    ))
+    lines.extend([
         "",
         sec1_title,
         "```text",
@@ -2562,12 +3686,21 @@ def main():
             f"- 全队当日新建：**{north_star['tot_created']} 项** · 全队当日闭环 Done：**{north_star['tot_done']} 项** · "
             f"当日取消：{north_star['tot_canceled']} 项 · 当前在途：{north_star['tot_active']} 项"
         ),
-        f"- 单位有效交付成本（`$/Done Item`）：**{usd_per_done_str}**（总费 `${cost_total_usd:.2f}` ÷ `{north_star['tot_done']}` Done）",
-        f"- 返工/重开/重判候选 Item：**{len(north_star['candidates'])} 项**（供 Stage 2 逐项核实并计算 R1 一次通过率）",
+        (
+            f"- 单位有效交付成本（`$/Done Item`）：**{usd_per_done_str}**"
+            f"（总费 `${cost_total_usd:.2f}` ÷ `{north_star['tot_done']}` Done）"
+            if cost_available else
+            f"- 单位有效交付成本（`$/Done Item`）：**N/A（成本采集失败/不可用）**"
+            f"（Done `{north_star['tot_done']}` 项）"
+        ),
+        (
+            f"- 返工/重开/重判候选 Item：**{len(north_star['candidates'])} 项**（其中已关联 3.4 真实返工调度的编码返工 "
+            f"**{rework_class['coding_count']} 项**，非编码/运维/治理/仅关键词 **{rework_class['non_coding_count']} 项**已分离；供 Stage 2 核实并计算 R1 一次通过率）"
+        ),
         "",
         "| Bot | 当日新建 | 当日 Done | 当日取消 | 当前在途 | 返工/重开候选 |",
         "|---|---:|---:|---:|---:|---:|",
-    ]
+    ])
     for b in BOTS:
         pb = north_star["per_bot"][b]
         lines.append(
@@ -2576,21 +3709,42 @@ def main():
     if north_star["candidates"]:
         lines.extend([
             "",
-            "### 2.5.1 当日返工/重开/重判候选列表（关键词：`返工`/`重判`/`重开`/`R2`/`NEEDS_FIX` 及状态重开）",
-            "| Bot | Item | 状态 | 命中关键词 | 来源 | 标题 / 摘要 |",
-            "|---|---:|---|---|---|---|",
+            "### 2.5.1 当日返工/重开/重判候选列表（已关联 3.4 真实返工调度分类）",
+            f"- 分类汇总：关键词候选共 **{rework_class['total_keyword']} 项**；编码返工（3.4 有真实返工调度）**{rework_class['coding_count']} 项**；"
+            f"非编码/运维/治理/仅关键词 **{rework_class['non_coding_count']} 项**（"
+            + "、".join(f"{k} {v}" for k, v in sorted(rework_class["cat_counts"].items()) if k != "编码返工")
+            + "）。",
+            "#### 2.5.1a 编码返工候选（3.4 真实返工调度）",
+            "| Bot | Item | 状态 | 真实返工(分) | 命中关键词 | 来源 | 标题 / 摘要 |",
+            "|---|---:|---|---:|---|---|---|",
         ])
-        for c in north_star["candidates"][:30]:
+        for c in rework_class["coding"][:30]:
             kws = ", ".join(f"`{k}`" for k in c["keywords"])
             srcs = "/".join(c["sources"])
             desc = c["title"].replace("|", "\\|")
-            lines.append(f"| {c['bot']} | #{c['number']} | `{c['status']}` | {kws} | {srcs} | {desc} |")
-        if len(north_star["candidates"]) > 30:
-            lines.append(f"- （其余 {len(north_star['candidates']) - 30} 项已省略，全量共 {len(north_star['candidates'])} 项）")
-
-    cost_context = collect_cost_context(csv_data.get("sessions") or {}, bot_states, north_star["all_items_by_bot"])
-    item_mr_costs = build_item_mr_costs(csv_data, cost_context)
-    stage_durations = collect_stage_durations(args.date, all_items_by_bot=north_star["all_items_by_bot"])
+            lines.append(
+                f"| {c['bot']} | #{c['number']} | `{c['status']}` | {c.get('rework_min', 0.0):.1f} | {kws} | {srcs} | {desc} |"
+            )
+        if not rework_class["coding"]:
+            lines.append("| - | - | - | - | - | - | 无（关键词候选均无 3.4 真实返工调度） |")
+        elif len(rework_class["coding"]) > 30:
+            lines.append(f"- （其余 {len(rework_class['coding']) - 30} 项已省略，全量共 {len(rework_class['coding'])} 项）")
+        if rework_class["non_coding"]:
+            lines.extend([
+                "",
+                "#### 2.5.1b 非编码/运维/治理/仅关键词候选（已从编码返工表分离）",
+                "| Bot | Item | 状态 | 分类 | 命中关键词 | 来源 | 标题 / 摘要 |",
+                "|---|---:|---|---|---|---|---|",
+            ])
+            for c in rework_class["non_coding"][:30]:
+                kws = ", ".join(f"`{k}`" for k in c["keywords"])
+                srcs = "/".join(c["sources"])
+                desc = c["title"].replace("|", "\\|")
+                lines.append(
+                    f"| {c['bot']} | #{c['number']} | `{c['status']}` | {c['category']} | {kws} | {srcs} | {desc} |"
+                )
+            if len(rework_class["non_coding"]) > 30:
+                lines.append(f"- （其余 {len(rework_class['non_coding']) - 30} 项已省略，全量共 {len(rework_class['non_coding'])} 项）")
 
     # Section 3: Output / Reasoning & Model Effort Breakdown
     lines.extend([
@@ -2631,13 +3785,15 @@ def main():
         out_m = f"{st['out']/1e6:.2f}"
         lines.append(
             f"| `{m}` | `{e}` | {st['calls']} | {st['err']} | {len(st['sessions'])} | {fmt_hit(st)} | "
-            f"{in_m} | {cr_m} | {cw_m} | {out_m} | {out_c} | {reas_pct} | {p50} | {p90} | ${est_usd:.2f} |"
+            f"{in_m} | {cr_m} | {cw_m} | {out_m} | {out_c} | {reas_pct} | {p50} | {p90} | "
+            f"{f'${est_usd:.2f}' if cost_available else 'N/A'} |"
         )
         if st["out"] > 0 or est_usd > 0:
             effort_summary_rows.append((_model_family(m), m, e, st["calls"], out_c, reas_pct, p50, est_usd))
 
     if omitted_calls > 0:
-        lines.append(f"- 其余零星调用（`<5 calls` 且 `<$0.50`）：{omitted_calls} calls，估算 `${omitted_usd:.2f}`")
+        omitted_cost_str = f"估算 `${omitted_usd:.2f}`" if cost_available else "估算 N/A（成本采集失败/不可用）"
+        lines.append(f"- 其余零星调用（`<5 calls` 且 `<$0.50`）：{omitted_calls} calls，{omitted_cost_str}")
 
     # Compact effort comparison callout for gpt / configured model family aliases
     comp_parts = []
@@ -2645,7 +3801,8 @@ def main():
         f_rows = [r for r in effort_summary_rows if r[0] == fam_tag]
         if f_rows:
             segs = [
-                f"`{fam_tag}:{e}`({calls}c, out/c={out_c}, reas={reas_p}, P50={p50}, ${usd:.2f}/${usd/calls:.4f}/c)"
+                f"`{fam_tag}:{e}`({calls}c, out/c={out_c}, reas={reas_p}, P50={p50}, "
+                f"{f'${usd:.2f}/${usd/calls:.4f}/c' if cost_available else 'USD N/A'})"
                 for _, _, e, calls, out_c, reas_p, p50, usd in sorted(f_rows, key=lambda x: -x[3])
             ]
             comp_parts.append(f"  - **{fam_tag}**：" + " vs ".join(segs))
@@ -2653,13 +3810,20 @@ def main():
         lines.append("- 模型强度对照速览：")
         lines.extend(comp_parts)
 
+    cost_top_heading = (
+        f"### 3.2 当日成本 Top 10 归因榜（按 Session × 角色/目录，总计 ≈ `${cost_total_usd:.2f}`）"
+        if cost_available else
+        "### 3.2 当日成本 Top 10 归因榜（按 Session × 角色/目录，总计 ≈ N/A：成本采集失败/不可用）"
+    )
     lines.extend([
         "",
-        f"### 3.2 当日成本 Top 10 归因榜（按 Session × 角色/目录，总计 ≈ `${cost_total_usd:.2f}`）",
+        cost_top_heading,
         "| # | Session | 角色 / 目录 | 主模型 | calls | 估算 USD | 占比 |",
         "|---:|---|---|---|---:|---:|---:|",
     ])
-    if cost_top10:
+    if not cost_available:
+        lines.append("| - | (成本采集失败/不可用) | - | - | 0 | N/A | N/A |")
+    elif cost_top10:
         for idx, row in enumerate(cost_top10, 1):
             lines.append(
                 f"| {idx} | `{row['sid']}` | {row['role']} | `{row['model']}` | {row['calls']} | ${row['cost']:.2f} | {row['share']:.1f}% |"
@@ -2781,11 +3945,19 @@ def main():
             f"- 单次最大重建：**{mx_cw:,} tok**（`{mx_mod}`，距上轮间隔 `{mx_gap}s`）" if mx_cw else "- 单次最大重建：0",
         ])
         if drop_tot > 0:
-            lines.append("- `cache_write` `rebuild_cr_drop` 三类根因拆解：")
+            lines.append(
+                "- 归因优先级（互斥，按序命中）：`MODEL_SWITCH` > `POOL_FLIP` > `COMPACT_REBUILD` > "
+                "`TTL_EXPIRED` > `PREFIX_MUTATED` > `SAME_PREFIX_OTHER`；"
+                "`MODEL_SWITCH` 比较请求 `model`（避免同模型跨池 served 名不同误判），"
+                "`POOL_FLIP` 比较 `provider`/`providerAccount`，`PREFIX_MUTATED` 比较 `up_parts.system/tools`。"
+            )
             for cause, desc in (
-                ("TTL_EXPIRED", "相邻轮次间隔 >300s"),
+                ("MODEL_SWITCH", "相邻轮次请求模型变化（`model` 优先）"),
+                ("POOL_FLIP", f"相邻轮次池/账号变化（`provider`/`providerAccount`，如 {TEAM_POOL_PROVIDER} ↔ {PRIMARY_PROVIDER}）"),
                 ("COMPACT_REBUILD", "命中同会话 .jsonl compact_boundary"),
-                ("PREFIX_MUTATED", "间隔 ≤300s 且非压缩"),
+                ("TTL_EXPIRED", "同模型同池相邻轮次间隔 >300s"),
+                ("PREFIX_MUTATED", "同模型同池间隔 ≤300s 且 `up_parts.system/tools` 变化"),
+                ("SAME_PREFIX_OTHER", "同模型同池间隔 ≤300s 且 `up_parts` 未见变化"),
             ):
                 cnt = dc.get(cause, 0)
                 tok = dct.get(cause, 0)
@@ -2805,8 +3977,8 @@ def main():
     lines.extend([
         "",
         f"- **`gpt` vs `{MODEL_FAMILY_GEMINI}`（及 `{MODEL_FAMILY_DEEPSEEK}`）中途缓存重建/骤降对照**（`gpt` 计 `cache_write`，`{MODEL_FAMILY_GEMINI}`/`{MODEL_FAMILY_DEEPSEEK}` 因 `cache_write=0` 计未命中 `in ≥15k`）：",
-        "| 模型族 | 计费口径 | Turn-1 冷启 | 中途重建 `≥15k` | 缓存骤降 `cr_drop` | `TTL_EXPIRED` | `COMPACT_REBUILD` | `PREFIX_MUTATED` | 单轮巨型新增 | 单次最大重建 |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 模型族 | 计费口径 | Turn-1 冷启 | 中途重建 `≥15k` | 缓存骤降 `cr_drop` | `MODEL_SWITCH` | `POOL_FLIP` | `TTL_EXPIRED` | `COMPACT_REBUILD` | `PREFIX_MUTATED` | `SAME_PREFIX_OTHER` | 单轮巨型新增 | 单次最大重建 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for fam_key, metric_lbl in (("gpt", "`cache_write`"), (MODEL_FAMILY_GEMINI, "uncached `in`"), (MODEL_FAMILY_DEEPSEEK, "uncached `in`")):
         fb = fam_split.get(fam_key)
@@ -2818,8 +3990,10 @@ def main():
         f_mx = f"{fb['max_rebuild'][0]:,} ({fb['max_rebuild'][2]}s)" if fb["max_rebuild"][0] else "0"
         lines.append(
             f"| `{fam_key}` | {metric_lbl} | {fb['turn1']/1e6:.2f}M | {fb['rebuild_cnt']}次 / {fb['rebuild']/1e6:.2f}M | "
-            f"**{fb['rebuild_cr_drop']}次** | {f_dc.get('TTL_EXPIRED', 0)} | {f_dc.get('COMPACT_REBUILD', 0)} | "
-            f"{f_dc.get('PREFIX_MUTATED', 0)} | {fb['rebuild_huge_new']} | {f_mx} |"
+            f"**{fb['rebuild_cr_drop']}次** | {f_dc.get('MODEL_SWITCH', 0)} | {f_dc.get('POOL_FLIP', 0)} | "
+            f"{f_dc.get('TTL_EXPIRED', 0)} | {f_dc.get('COMPACT_REBUILD', 0)} | "
+            f"{f_dc.get('PREFIX_MUTATED', 0)} | {f_dc.get('SAME_PREFIX_OTHER', 0)} | "
+            f"{fb['rebuild_huge_new']} | {f_mx} |"
         )
 
     # 6.6 Dynamic tool & context noise telemetry (deduplicated by tool_use_id)
@@ -2855,8 +4029,8 @@ def main():
     if prev_kpi:
         rb_m_curr = cw_split["rebuild"] / 1e6
         rows_mom = [
-            ("总费用 (USD)", cost_total_usd, prev_kpi.get("total_usd"), lambda v: f"${v:.2f}", "", False),
-            (TEAM_POOL_LABEL, team_pool_pct, prev_kpi.get("team_pool_pct"), lambda v: f"{v:.1f}%", "", True),
+            ("总费用 (USD)", cost_total_usd if cost_available else None, prev_kpi.get("total_usd"), lambda v: f"${v:.2f}", "", False),
+            (TEAM_POOL_LABEL, team_pool_pct if cost_available else None, prev_kpi.get("team_pool_pct"), lambda v: f"{v:.1f}%", "", True),
             ("整体缓存命中率", hit_pct_val, prev_kpi.get("hit_pct"), lambda v: f"{v:.2f}%", "", True),
             ("`cache_write` 中途重建 (M tok)", rb_m_curr, prev_kpi.get("cw_rebuild_m"), lambda v: f"{v:.2f}M", "", False),
             ("`cache_write` 重建次数", cw_split["rebuild_cnt"], prev_kpi.get("cw_rebuild_cnt"), lambda v: f"{int(v)}", "次", False),
@@ -2871,10 +4045,16 @@ def main():
             "|---|---:|---:|---:|",
         ])
         for lbl, curr_v, prev_v, fval, unit, is_pp in rows_mom:
+            if curr_v is None:
+                p_disp = fval(prev_v) if prev_v is not None else "-"
+                lines.append(f"| {lbl} | {p_disp} | N/A（成本采集失败/不可用） | - |")
+                continue
             p_str, d_str = _fmt_delta(curr_v, prev_v, fval, unit=unit, pp=is_pp)
             lines.append(f"| {lbl} | {p_str} | {fval(curr_v)}{unit if unit and not fval(curr_v).endswith(unit) else ''} | {d_str} |")
     else:
         lines.append(f"- 未找到前一日 `daily-facts-{prev_date}.md`，跳过环比对比。")
+
+    lines.extend(render_ssot_and_overload(noise))
 
     # Section 7: Process Failures, Anomalies & Owner Correction Signals
     lines.extend(["", "## 7. 流程故障、异常与 Owner 纠偏信号自动采集"])
@@ -2969,9 +4149,9 @@ def main():
     for sid in all_sids:
         if sid == "(no-session)":
             continue
-        scost = csv_sessions.get(sid, {}).get("cost", 0.0)
+        scost = csv_sessions.get(sid, {}).get("cost", 0.0) if cost_available else None
         scomp = compact_by_sid.get(sid, 0)
-        if scost > SPIKE_COST_USD or scomp >= SPIKE_COMPACT_CNT:
+        if (cost_available and scost is not None and scost > SPIKE_COST_USD) or scomp >= SPIKE_COMPACT_CNT:
             role = noise["sid_role_map"].get(sid) or f"{csv_sessions.get(sid, {}).get('agent') or 'other'}/ephemeral"
             rec = {"role": role, "sid": sid[:8], "cost": scost, "compacts": scomp}
             spike_sessions.append(rec)
@@ -2979,7 +4159,7 @@ def main():
                 b_lbl = role.split(":", 1)[1].split("/", 1)[0]
                 if b_lbl in BOTS:
                     spike_by_bot[b_lbl].append(rec)
-    spike_sessions.sort(key=lambda x: (-x["cost"], -x["compacts"]))
+    spike_sessions.sort(key=lambda x: (-(x["cost"] if x["cost"] is not None else -1.0), -x["compacts"]))
 
     lines.extend([
         "",
@@ -3037,7 +4217,8 @@ def main():
             f"- 异常尖峰会话（单会话 `>${SPIKE_COST_USD:.0f}` 或自动压缩 `≥{SPIKE_COMPACT_CNT}` 次）：**{len(spike_sessions)} 个**（格式：`[Bot/Dir | 会话前8位 | USD | 压缩次数]`）"
         )
         for sp in spike_sessions[:15]:
-            lines.append(f"  - [{sp['role']} | `{sp['sid']}` | ${sp['cost']:.2f} | 压缩 {sp['compacts']} 次]")
+            cost_disp = f"${sp['cost']:.2f}" if sp.get("cost") is not None else "N/A"
+            lines.append(f"  - [{sp['role']} | `{sp['sid']}` | {cost_disp} | 压缩 {sp['compacts']} 次]")
     else:
         lines.append(f"- 异常尖峰会话（`>${SPIKE_COST_USD:.0f}` 或压缩 `≥{SPIKE_COMPACT_CNT}` 次）：0 个")
 
@@ -3115,9 +4296,11 @@ def main():
             sf_parts.append("外部打回:" + ",".join(f"#{x['number']}" for x in pb["external_rejects"][:5]))
         b_sp = spike_by_bot.get(b) or []
         if b_sp:
-            sf_parts.append(
-                "尖峰会话:" + ",".join(f"`{s['sid']}`(${s['cost']:.2f}/压{s['compacts']}次)" for s in b_sp[:4])
-            )
+            sp_parts = []
+            for s in b_sp[:4]:
+                cost_txt = f"${s['cost']:.2f}" if s.get("cost") is not None else "N/A"
+                sp_parts.append(f"`{s['sid']}`({cost_txt}/压{s['compacts']}次)")
+            sf_parts.append("尖峰会话:" + ",".join(sp_parts))
         b_af = [af for af in afails if af["bot"] == b]
         if b_af:
             sf_parts.append(f"Automation失败:{len(b_af)}次")

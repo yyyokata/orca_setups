@@ -1,12 +1,12 @@
 # 全队模型路由、Action 分工与 Bot 边界规范 v2.1（唯一事实 SSOT）
 
-> 更新日期：2026-12-27（Owner 拍板撤销 `Coder` 角色收口为 3 Bot 编队；Magpie `auto/frontier-model` 团队池并发上限下调至 4；其余规范见 `shared-rules/INDEX.md`）
+> 更新日期：2026-12-28（Owner 拍板：严禁靠 LLM 当并发交警；Magpie `auto/frontier-model` 团队池并发上限临时提至 8，待定稿固定按工作类型分流个人池方案；Worker 派单须标 `[action:A0..A5]`；其余规范见 `shared-rules/INDEX.md`）
 > 适用范围：全队 3 个 Bot（Planner / Lead / Utility）、所有 Orca 周期自动化及 Worker 派发。
 
 ## 一、双池预算口径
 
 - **个人池（`provider-primary` / Agent Plan）**：研发月度免费基础额 **`$1,500`**（每月 1 日重置、**月底清零不结转**）+ Owner 每月备满第 1 档 5% 自付加量包（**`+$750`**，**长期有效可跨月结转**）→ 个人月度目标线约 **`$2,250/月`**（1.5×，日均参考约 `$75/天`），尽量不触碰 10% 二档（>1.5×）与无补贴区（>5×）。
-- **团队池（`provider-secondary`）**：承接 `reasoning-model` 与主力 `frontier-model`（Magpie 网关硬限并发 `4`，超限自动溢出个人池）；须适度克制，把强模型算力留给 A3/A4 高杠杆判断，杜绝低价值巡检与空转重试。
+- **团队池（`provider-secondary`）**：承接 `reasoning-model` 与主力 `frontier-model`（Magpie 网关硬限并发 `8`，超限自动溢出个人池）；严禁由 LLM 做并发调度，高阶模型分流应通过静态按工作类型指定池子实现；保持克制，把强模型算力留给高杠杆判断，杜绝低价值巡检与空转重试。
 
 ## 二、可用模型与合法 effort 唯一表（实测核验）
 
@@ -14,9 +14,9 @@
 |---|---|---|---|
 | `fast-model` | `provider-primary/fast-model[1m]` | **全队统一仅用 `max`**（废弃 `low`/`high`；同价同速，TTFT 0.6s / 命中 97.4%） | A1 收集打包、A2 按 Spec 编码、A5 汇总整理、T0 机械触发器、`haiku`/`SMALL_FAST` 槽位 |
 | `reasoning-model` | `provider-secondary/reasoning-model[1m]` | **`low` / `medium` / `high` / `xhigh`**（**无 `max`**） | 长上下文架构阅读、方案综合、深度复盘、A3/A4 对抗审阅 |
-| `frontier-model` | `auto/frontier-model[1m]`（先走 `provider-secondary` 限 4 并发，溢出走 `provider-primary`） | **`high` / `max`**（`sonnet` 槽位试切 `high`；高危终裁显式 `max`） | 严苛契约/并发边界把关、复杂统筹、A3/A4 对抗审阅与 T4 终裁 |
+| `frontier-model` | `auto/frontier-model[1m]`（先走 `provider-secondary` 限 8 并发，溢出走 `provider-primary`；固定走个人池任务可显式指定 `provider-primary/frontier-model[1m]`） | **`high` / `max`**（`sonnet` 槽位试切 `high`；高危终裁显式 `max`） | 严苛契约/并发边界把关、复杂统筹、A3/A4 对抗审阅与 T4 终裁 |
 
-> **配置红线**：① 传 `--effort` 时 `--model` 必须用基础 `[1m]` ID，绝不带 `:max`/`:xhigh`/`:high` 后缀；② 任务级路由按会话固定，**严禁单会话中途切模型**（否则 Prompt Cache 归零）。
+> **配置红线**：① 传 `--effort` 时 `--model` 必须用基础 `[1m]` ID，绝不带 `:max`/`:xhigh`/`:high` 后缀；② 任务级路由按会话固定，**严禁单会话中途切模型**（否则 Prompt Cache 归零）；③ **派单结构化打标**：派发 Worker 时在标题或 Spec 首行必须显式携带 `[action:A0|A1|A2|A3|A4|A5]`（例如 `[review:L2][tier:T2|action:A2|m:fast-model-max]`），消除下游阶段耗时统计盲猜。
 
 ## 三、原子 Action（A0–A5）× 模型能力边界（全队通用）
 
