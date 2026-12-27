@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -45,6 +46,7 @@ ORCA = os.environ.get("ORCA_CLI_COMMAND", "orca")
 STALLED_SCRIPT = str(_CFG.get("stalled_script") or os.environ.get("STALL_DETECTOR_SCRIPT", os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")))
 RELAY_HEALTH_PATH = Path(str(_CFG.get("relay_health_path") or os.environ.get("RELAY_HEALTH_PATH", os.path.expanduser("~/.orca-relay/health.json"))))
 ARCHIVE_DIR = Path(str(_CFG.get("archive_dir") or os.environ.get("ORCA_ARCHIVE_DIR", os.path.join(ORCA_ROOT, "bots", "utility", "memory", "archive"))))
+ORCHESTRATION_DB = str(_CFG.get("orchestration_db") or os.environ.get("ORCA_ORCHESTRATION_DB", os.path.join(ORCA_ROOT, "orchestration.db")))
 
 SH_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -105,6 +107,57 @@ OWNER_CORRECTION_RE = re.compile(
 SPIKE_COST_USD = 6.0
 SPIKE_COMPACT_CNT = 5
 
+STAGE_ORDER = ("design", "code", "review", "rework", "other")
+STAGE_LABELS = {"design": "设计", "code": "编码", "review": "审核", "rework": "返工", "other": "其他"}
+STAGE_TOP_ITEMS = 25
+_STAGE_ACTION_TAG_RE = re.compile(
+    r"(?<![A-Za-z0-9])action\s*[:：]\s*(A[0-5](?:\s*[/+]\s*A[0-5])*)(?![A-Za-z0-9]|\s*[/+]\s*A)", re.I
+)
+_STAGE_FRONT_ROLE_RE = re.compile(
+    r"(?P<review>独立\s*(?:L[1-3]\s*)?(?:只读)?(?:审阅|审查|复核|复验|审核|审计)|只读审阅席|"
+    r"独立[^\n，。；,;]{0,16}(?:Find|Verify)|(?:独立(?:异构)?|定点)只读(?:诊断|根因核证)|"
+    r"(?:新|原)(?:独立|异构)[^\n，。；,;]{0,16}(?<![A-Za-z0-9])A[34](?![A-Za-z0-9]|\s*(?:残余|已|报告|发现))|"
+    r"原(?:独立[^\n，。；,;]{0,16})?\s*(?<![A-Za-z0-9])A[34](?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])A[34](?![A-Za-z0-9])\s*(?:[：:]|唯一定点|同席|只读|异构|规格|来源措辞|Find|Verify))"
+    r"|(?P<design>^Stage\s*1\b|(?<![A-Za-z0-9])A1(?![A-Za-z0-9])\s*(?:[：:]|续|只补|原文|事实|客观|采集|取证|包装|增补|增量|静态|补齐|Worker)|"
+    r"(?:原(?:独立)?|续)\s*(?<![A-Za-z0-9])A1(?![A-Za-z0-9])|(?<![A-Za-z0-9])A0(?![A-Za-z0-9])\s*(?:客观|补证|取证))"
+    r"|(?P<coding>Coding\s+Worker(?:\s+Task)?|独立\s*编码|续原编码|继续原编码|"
+    r"原\s*(?<![A-Za-z0-9])A2(?![A-Za-z0-9])[^\n，。；,;]{0,20}(?:续接|工作树[^\n，。；,;]{0,12}继续)|"
+    r"(?<![A-Za-z0-9])A2(?![A-Za-z0-9])\s*实现)"
+    r"|(?P<other>(?<![A-Za-z0-9])A5(?![A-Za-z0-9])[^\n，。；,;]{0,12}(?:作者回复|草稿|回评))", re.I,
+)
+_STAGE_SUBJECT_STOP_RE = re.compile(
+    r"不抵(?:扣)?|不计入|不是|已(?:完成|确认|\s*CONFIRMED|\s*PASS|核实)|发现|来源|引用|报告|背景", re.I
+)
+_STAGE_REVIEW_ACTION_RE = re.compile(
+    r"(?P<strong>对抗审查|精简[^\n，。；,;]{0,6}审查|直审|深度审计|只读裁定|"
+    r"定点(?:裁决|终裁|反证)|独立核实|反证|三\s*subject|(?:增量|窄)核验|"
+    r"独立[^\n，。；,;]{0,8}(?:审阅|审查|复核|裁决|终裁|终核)|"
+    r"只读\s*(?:审查|审计|评审|复核|验证|核验|调查|排查)|安全审查|主审|审阅|复核|盲审(?!之?后)|"
+    r"(?:三态|异构)\s*(?:verify|验证|核验|复核|终核|终裁|裁定|裁决|gap)|gap\s*sweep|"
+    r"(?<![A-Za-z])find(?![A-Za-z])|(?<![A-Za-z])verify(?![A-Za-z]))"
+    r"|(?P<weak>终核|终裁|裁决|裁定)", re.I,
+)
+_STAGE_CODING_VERB_RE = re.compile(
+    r"(?P<impl>实现|编码|开发|编写|落地|重写|续写|implement|rewrite)|"
+    r"(?P<rework>返工|整改|返修|修复(?!版)|续修|补修|修补|修正|回炉|重做|重判|二次整改|终局收口|"
+    r"冲突对齐|最小(?:修正|整改|必修)|热修|改码|重推|重打|重放|重交付|"
+    r"(?<![A-Za-z0-9])rebase(?![A-Za-z0-9])|fix\s*review|NEEDS_FIX|(?<![A-Za-z])amend(?![A-Za-z]))", re.I,
+)
+_STAGE_CLOSEOUT_RE = re.compile(
+    r"(已放行|(?<!不)放行|提交推送|(?<!不)推送(?!前)|(?<!不)发布|清理[^\n，。；,;]{0,24}(?:基线|快照|资源|现场)|清场|巡检|压测|"
+    r"(?:CI|Unit|Coverage)\s*(?:恢复)?\s*(?:回读|实读|终态)|终态回读|精确回读|"
+    r"ready\s*(?:送审|交付|收尾)|送审)", re.I,
+)
+_STAGE_DESIGN_RE = re.compile(
+    r"(?P<primary>只读\s*(?:架构|方案)?设计|客观(?:事实|证据)(?:包|前序)|事实包|事实采集|事实打包|"
+    r"补(?:真实)?\s*(?<![A-Za-z0-9])A0(?![A-Za-z0-9])\s*(?:客观)?证据|独立事实)|"
+    r"(?P<fallback>设计|方案|规划|架构|调研|research|spec|plan|收集打包|切片打包|打包|探路|选型|"
+    r"客观卡|静态卡|底稿|导航|切片|证据包|溯源|盘点|摸清|事实刷新|草稿)", re.I,
+)
+_STAGE_LOW_CODING_RE = re.compile(r"迁移|补齐|重构|删除|接续|refactor", re.I)
+_STAGE_R2_RE = re.compile(r"(?<![A-Za-z0-9])R[2-9](?![0-9])")
+_STAGE_ACTION_CLASSES = {"A0": "design", "A1": "design", "A2": "coding", "A3": "review", "A4": "review", "A5": "other"}
 
 def sh_day_bounds(date_str):
     """Return (start_sec, end_sec, utc_start_iso, utc_end_iso) for Asia/Shanghai calendar date."""
@@ -634,6 +687,570 @@ def render_item_mr_costs(data):
     lines.extend([f"- 已归口合计：`${allocated:.4f}`",
                   f"- 未归口（日常问答/无编号会话）：`${total - allocated:.4f}`",
                   f"- 当日总计：`${total:.4f}`（与 Magpie CSV 同一日总成本口径；汇总四位小数尾差归未归口）"])
+    return lines
+
+
+def _parse_orca_utc_epoch(ts):
+    """Parse Orca DB UTC timestamps (naive UTC strings or ISO Z) to epoch seconds; None if invalid."""
+    if ts is None:
+        return None
+    s = str(ts).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        d = dt.datetime.fromisoformat(s)
+    except Exception:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.timestamp()
+
+
+def _ms_epoch_to_sec(value):
+    if value is None:
+        return None
+    try:
+        return float(value) / 1000.0
+    except (TypeError, ValueError):
+        return None
+
+
+def _open_orca_sqlite_ro(path):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+    try:
+        # Older sqlite3 clients cannot parse newer schema triggers; allow read-only introspection.
+        con.execute("PRAGMA writable_schema=ON")
+        con.execute("PRAGMA query_only=ON")
+    except sqlite3.Error:
+        pass
+    return con
+
+
+def _interval_union_sec(intervals):
+    """Return merged length of [start, end] intervals (seconds)."""
+    if not intervals:
+        return 0.0
+    cur_s = cur_e = None
+    total = 0.0
+    for s, e in sorted(intervals):
+        if s > e:
+            continue
+        if cur_s is None:
+            cur_s, cur_e = s, e
+        elif s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    if cur_s is not None:
+        total += cur_e - cur_s
+    return max(0.0, total)
+
+
+def _p90_seconds(values):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * 0.9))]
+
+
+def _stage_spec_front(spec_head):
+    """Read the first heading and adjacent short metadata, never body paragraphs."""
+    lines = str(spec_head or "")[:2048].strip().splitlines()
+    front, subject = [], ""
+    for i, line in enumerate(lines):
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) <= 160 and ((i == 0 and line.startswith("#")) or
+                                re.match(r"^(?:\[(?:action|review|subject|stage|item|tier|m)\s*[:：]|action\s*[:：])", line, re.I)):
+            front.append(line)
+        else:
+            subject = re.split(r"[，,。；;]", line, maxsplit=1)[0]
+            break
+    return "\n".join(front), subject
+
+
+def _stage_action_classes(text):
+    return {
+        _STAGE_ACTION_CLASSES[tag.upper()]
+        for match in _STAGE_ACTION_TAG_RE.finditer(text or "")
+        for tag in re.findall(r"A[0-5]", match.group(1), re.I)
+    }
+
+
+def _stage_front_roles(text):
+    roles = set()
+    for line in (text or "").splitlines():
+        clause = re.split(r"[，,。；;]", line.lstrip("# *"), maxsplit=1)[0]
+        if re.match(r"继续你[^\n]{0,64}的独立\s*(?<![A-Za-z0-9])A[34](?![A-Za-z0-9])\s*上下文", clause):
+            roles.add("review")
+            continue
+        stop = _STAGE_SUBJECT_STOP_RE.search(clause)
+        if len(clause) > 160 or (stop and re.match(r"不|已|报告|引用", stop.group())):
+            continue
+        clause = clause[:stop.start()] if stop else clause
+        matches = {m.lastgroup for m in _STAGE_FRONT_ROLE_RE.finditer(clause)}
+        # A1 can be a batch number in a current independent review heading.
+        roles.update({"review"} if "review" in matches else matches)
+    return roles
+
+
+def _stage_coding_flags(title):
+    # A completed repair preceding CI/Ready is background, not a new repair.
+    current = re.sub(r"(?<!先)修复后(?=[ \t]*(?:CI|原生[ \t]*CI|Ready))", "", title or "", flags=re.I)
+    groups = {m.lastgroup for m in _STAGE_CODING_VERB_RE.finditer(current)}
+    return "impl" in groups, "rework" in groups
+
+
+def _classify_coding_stage(title, is_follow_up):
+    if is_follow_up or _STAGE_R2_RE.search(title or ""):
+        return "rework"
+    impl, rework = _stage_coding_flags(title)
+    return "rework" if rework and not impl else "code"
+
+
+def _stage_resolve_role(role, title, is_follow_up):
+    if role != "coding":
+        return role
+    impl, rework = _stage_coding_flags(title)
+    if _STAGE_CLOSEOUT_RE.search(title or "") and not (impl or rework):
+        return "other"
+    return _classify_coding_stage(title, is_follow_up)
+
+
+def classify_dispatch_stage(title, is_follow_up=False, spec_head=""):
+    """Classify by trusted current role, current title action, then low fallback.
+
+    Complete header action lists: A0/A1 design, A3/A4 review, A5 other;
+    A2 coding except pure closeout. Cross-stage lists do not select a role.
+    Current heading/subject identity excludes references and denied seats;
+    no bare stage token or body paragraph assigns a role. Without a role,
+    explicit read-only design, review, coding/repair and pure closeout precede
+    low migration/completion/refactor fallbacks. Follow-up/R2+ only splits
+    code/rework after coding work is established. This is a bounded heuristic.
+    """
+    t = (title or "").strip()
+    if not t:
+        return "other"
+    front, subject = _stage_spec_front(spec_head)
+    head = t + "\n" + front
+    actions = _stage_action_classes(head)
+    if len(actions) == 1:
+        return _stage_resolve_role(next(iter(actions)), head, is_follow_up)
+    if (re.match(r"^\s*(?:你是|本次仅|仍仅|原|续|继续|同|新|独立|本席)", subject) or
+            re.search(r"(?:独立(?:异构)?|定点)只读(?:诊断|根因核证)", subject)):
+        head += "\n" + subject
+    roles = _stage_front_roles(head)
+    if len(roles) == 1:
+        return _stage_resolve_role(next(iter(roles)), t + "\n" + front, is_follow_up)
+    design = {m.lastgroup for m in _STAGE_DESIGN_RE.finditer(t)}
+    review = {m.lastgroup for m in _STAGE_REVIEW_ACTION_RE.finditer(t)}
+    impl, rework = _stage_coding_flags(t)
+    if "primary" in design and not impl:
+        return "design"
+    if "strong" in review and not impl:
+        return "review"
+    if impl or rework:
+        return _classify_coding_stage(t, is_follow_up)
+    if _STAGE_CLOSEOUT_RE.search(t):
+        return "other"
+    if "weak" in review:
+        return "review"
+    if design:
+        return "design"
+    if _STAGE_LOW_CODING_RE.search(t):
+        return _classify_coding_stage(t, is_follow_up)
+    return "other"
+
+def _build_item_index(all_items_by_bot):
+    items_by_uid = {}
+    ctx_to_uid = {}
+    for bot, items in (all_items_by_bot or {}).items():
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            uid = it.get("uid")
+            if not uid:
+                continue
+            owner = it.get("owner") if isinstance(it.get("owner"), dict) else {}
+            items_by_uid[uid] = {
+                "uid": uid,
+                "number": it.get("number"),
+                "title": (it.get("title") or "").strip(),
+                "status": it.get("status") or "Unknown",
+                "bot": bot or owner.get("name") or "Unknown",
+            }
+            for link in it.get("links") or []:
+                if not isinstance(link, dict):
+                    continue
+                for key in ("ref", "latest"):
+                    cid = link.get(key)
+                    if cid:
+                        ctx_to_uid.setdefault(str(cid), uid)
+    return items_by_uid, ctx_to_uid
+
+
+def _origin_item_uid(origin_ref):
+    ref = (origin_ref or "").strip()
+    if ref.startswith("bot-item:"):
+        return ref[len("bot-item:"):].strip() or None
+    return None
+
+
+def _resolve_dispatch_uid(row, row_by_id, ctx_to_uid):
+    uid = _origin_item_uid(row.get("origin_ref"))
+    if uid:
+        return uid
+    did = row.get("id")
+    if did in ctx_to_uid:
+        return ctx_to_uid[did]
+    cur = row
+    seen = set()
+    for _ in range(32):
+        parent_id = cur.get("follow_up_of_dispatch_id") or cur.get("retry_of_dispatch_id")
+        if not parent_id or parent_id in seen:
+            break
+        seen.add(parent_id)
+        parent = row_by_id.get(parent_id)
+        if not parent:
+            break
+        uid = _origin_item_uid(parent.get("origin_ref"))
+        if uid:
+            return uid
+        if parent_id in ctx_to_uid:
+            return ctx_to_uid[parent_id]
+        cur = parent
+    return None
+
+
+def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
+    con = _open_orca_sqlite_ro(db_path)
+    try:
+        cur = con.execute(
+            "SELECT d.id, d.status, d.dispatched_at, d.completed_at, d.created_at, d.origin_ref, "
+            "d.follow_up_of_dispatch_id, d.retry_of_dispatch_id, "
+            "COALESCE(NULLIF(t.display_name, ''), NULLIF(t.task_title, ''), ''), "
+            "substr(COALESCE(t.spec, ''), 1, 2048) "
+            "FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id"
+        )
+        fetched = cur.fetchall()
+    finally:
+        con.close()
+    rows = []
+    for did, status, started_raw, completed_raw, created_raw, origin_ref, follow_id, retry_id, title, spec_head in fetched:
+        rows.append({
+            "id": did,
+            "status": status or "",
+            "started_raw": started_raw,
+            "settled_raw": completed_raw,
+            "created_raw": created_raw,
+            "origin_ref": origin_ref,
+            "follow_up_of_dispatch_id": follow_id,
+            "retry_of_dispatch_id": retry_id,
+            "title": (title or "").strip(),
+            "spec_head": spec_head or "",
+        })
+    row_by_id = {r["id"]: r for r in rows if r.get("id")}
+    records = []
+    for row in rows:
+        records.append({
+            "id": row["id"],
+            "status": row["status"],
+            "started_present": bool(row["started_raw"]),
+            "settled_present": bool(row["settled_raw"]),
+            "started_sec": _parse_orca_utc_epoch(row["started_raw"]),
+            "settled_sec": _parse_orca_utc_epoch(row["settled_raw"]),
+            "created_sec": _parse_orca_utc_epoch(row["created_raw"]),
+            "is_follow_up": bool(row["follow_up_of_dispatch_id"] or row["retry_of_dispatch_id"]),
+            "title": row["title"],
+            "spec_head": row["spec_head"],
+            "uid": _resolve_dispatch_uid(row, row_by_id, ctx_to_uid),
+        })
+    return records
+
+
+def _load_stage_records_from_item_links(all_items_by_bot, items_by_uid):
+    records = []
+    seen_dids = set()
+    for bot, items in (all_items_by_bot or {}).items():
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            uid = it.get("uid")
+            if not uid:
+                continue
+            item_title = (it.get("title") or "").strip()
+            for idx, link in enumerate(it.get("links") or []):
+                if not isinstance(link, dict):
+                    continue
+                kind = (link.get("kind") or "").strip().lower()
+                if kind and kind != "dispatch":
+                    continue
+                started_raw = link.get("startedAt")
+                settled_raw = link.get("settledAt")
+                if started_raw is None and settled_raw is None:
+                    continue
+                did = str(link.get("latest") or link.get("ref") or f"{uid}:{idx}")
+                if did in seen_dids:
+                    continue
+                seen_dids.add(did)
+                records.append({
+                    "id": did,
+                    "status": link.get("state") or "",
+                    "started_present": started_raw is not None,
+                    "settled_present": settled_raw is not None,
+                    "started_sec": _ms_epoch_to_sec(started_raw),
+                    "settled_sec": _ms_epoch_to_sec(settled_raw),
+                    "title": (link.get("title") or item_title or "").strip(),
+                    "spec_head": "",
+                    "uid": uid,
+                })
+    return records
+
+
+def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
+    """Collect per-stage dispatch durations and per-item activity efficiency for one Asia/Shanghai date."""
+    day_start_s, day_end_s, _, _ = sh_day_bounds(date_str)
+    if all_items_by_bot is None:
+        all_items_by_bot = {}
+    items_by_uid, ctx_to_uid = _build_item_index(all_items_by_bot)
+    resolved_db = db_path if db_path is not None else ORCHESTRATION_DB
+    source_note = ""
+    records = []
+    source = "none"
+    if resolved_db and os.path.exists(resolved_db):
+        try:
+            records = _load_stage_records_from_db(resolved_db, items_by_uid, ctx_to_uid)
+            source = "sqlite"
+        except Exception as exc:
+            source_note = f"orchestration.db 读取失败（{type(exc).__name__}），已降级为 item links（仅最新一轮，未展开 follow-up 链）"
+    else:
+        source_note = "orchestration.db 不存在，已降级为 item links（仅最新一轮，未展开 follow-up 链）"
+    if source != "sqlite":
+        records = _load_stage_records_from_item_links(all_items_by_bot, items_by_uid)
+        source = "item_links" if all_items_by_bot else "none"
+
+    invalid_count = 0
+    running_count = 0
+    running_by_uid = Counter()
+    terminal_records = []
+    for rec in records:
+        status = (rec.get("status") or "").strip().lower()
+        if status == "pending":
+            continue
+        started_sec = rec.get("started_sec")
+        settled_sec = rec.get("settled_sec")
+        created_sec = rec.get("created_sec")
+        # Unify date attribution before counting: valid settled -> valid started -> valid created.
+        date_sec = (
+            settled_sec if settled_sec is not None
+            else started_sec if started_sec is not None
+            else created_sec
+        )
+        if date_sec is None or not (day_start_s <= date_sec < day_end_s):
+            continue
+        if rec.get("settled_present"):
+            if started_sec is None or settled_sec is None or settled_sec < started_sec:
+                invalid_count += 1
+                continue
+            rec = dict(rec)
+            rec["duration_sec"] = settled_sec - started_sec
+            rec["stage"] = classify_dispatch_stage(
+                rec.get("title"), bool(rec.get("is_follow_up")), rec.get("spec_head") or ""
+            )
+            terminal_records.append(rec)
+        elif status in ("dispatched", "running", "in_progress", "working", "active"):
+            if started_sec is None:
+                invalid_count += 1
+                continue
+            running_count += 1
+            if rec.get("uid"):
+                running_by_uid[rec["uid"]] += 1
+        else:
+            invalid_count += 1
+
+    stage_secs = defaultdict(list)
+    stage_items = defaultdict(set)
+    item_agg = {}
+    total_active_sec = 0.0
+    unattributed_count = 0
+    for rec in terminal_records:
+        dur = rec["duration_sec"]
+        stage = rec["stage"]
+        total_active_sec += dur
+        stage_secs[stage].append(dur)
+        uid = rec.get("uid")
+        if not uid or uid not in items_by_uid:
+            unattributed_count += 1
+            continue
+        stage_items[stage].add(uid)
+        row = item_agg.get(uid)
+        if row is None:
+            meta = items_by_uid[uid]
+            row = {
+                "uid": uid,
+                "number": meta.get("number"),
+                "bot": meta.get("bot") or "Unknown",
+                "title": meta.get("title") or "",
+                "status": meta.get("status") or "Unknown",
+                "stages": {key: 0.0 for key in STAGE_ORDER},
+                "worker_total_sec": 0.0,
+                "intervals": [],
+                "dispatch_count": 0,
+                "running_count": running_by_uid.get(uid, 0),
+            }
+            item_agg[uid] = row
+        row["stages"][stage] += dur
+        row["worker_total_sec"] += dur
+        row["intervals"].append((rec["started_sec"], rec["settled_sec"]))
+        row["dispatch_count"] += 1
+        if not row["title"]:
+            row["title"] = rec.get("title") or ""
+
+    item_rows = []
+    for row in item_agg.values():
+        intervals = sorted(row.pop("intervals"))
+        wall_span = (max(e for _, e in intervals) - min(s for s, _ in intervals)) if intervals else 0.0
+        active_union = _interval_union_sec(intervals)
+        row["active_union_sec"] = active_union
+        row["wall_span_sec"] = wall_span
+        row["wait_gap_sec"] = max(0.0, wall_span - active_union)
+        item_rows.append(row)
+    item_rows.sort(key=lambda r: (-r["worker_total_sec"], str(r["number"]), r["uid"]))
+
+    stages = {}
+    for key in STAGE_ORDER:
+        vals = stage_secs.get(key, [])
+        total_s = sum(vals)
+        stages[key] = {
+            "dispatches": len(vals),
+            "items": len(stage_items.get(key, set())),
+            "total_sec": total_s,
+            "pct": (total_s * 100.0 / total_active_sec) if total_active_sec > 0 else 0.0,
+            "median_sec": statistics.median(vals) if vals else 0.0,
+            "p90_sec": _p90_seconds(vals),
+            "mean_sec": (total_s / len(vals)) if vals else 0.0,
+        }
+    code_total = stages["code"]["total_sec"]
+    ratios = [
+        min(1.0, row["active_union_sec"] / row["wall_span_sec"])
+        for row in item_rows if row["wall_span_sec"] > 0
+    ]
+    return {
+        "date": date_str,
+        "source": source,
+        "source_note": source_note,
+        "settled_count": len(terminal_records),
+        "running_count": running_count,
+        "invalid_count": invalid_count,
+        "unattributed_count": unattributed_count,
+        "item_count": len(item_rows),
+        "total_active_sec": total_active_sec,
+        "stages": stages,
+        "review_code_ratio": (stages["review"]["total_sec"] / code_total) if code_total > 0 else None,
+        "rework_share_pct": stages["rework"]["pct"],
+        "avg_active_ratio_pct": ((sum(ratios) * 100.0 / len(ratios)) if ratios else 0.0),
+        "items": item_rows,
+    }
+
+
+def _fmt_stage_min(sec):
+    return f"{(sec or 0.0) / 60.0:.1f}"
+
+
+def render_stage_durations(data):
+    lines = ["", "### 3.4 任务分阶段执行耗时与效率（设计 / 编码 / 审核 / 返工）"]
+    source = data.get("source") or "none"
+    if source == "sqlite":
+        source_desc = "orchestration.db 只读 `dispatch_contexts` JOIN `tasks`"
+    elif source == "item_links":
+        source_desc = "Orca Item `links` 降级源（未展开多轮 follow-up，仅链接最新一轮）"
+    else:
+        source_desc = "无可用调度数据"
+    if data.get("source_note"):
+        source_desc += f"；{data['source_note']}"
+    lines.append(
+        "- 口径：日期窗口按 `--date` 的 Asia/Shanghai 本地自然日 `[00:00, 24:00)`；日期归属统一取可解析的 `settledAt` → "
+        "`startedAt` → `createdAt`（坏的 `startedAt` 不阻止回退），先排除非目标日与 `pending`；有效终态按归属日计入"
+        "（跨日任务全程计入结算日，不重复计入前日）；有效运行中仅计入 `running_count`，不参与均值/中位；"
+        "仅目标日内终态缺/负时长、运行中缺 started 等真正异常计入跳过数。"
+    )
+    lines.append(
+        f"- 数据源：{source_desc}；有效终态调度 **{data.get('settled_count', 0)} 条** / Item **{data.get('item_count', 0)} 个**；"
+        f"`running` **{data.get('running_count', 0)} 条**；非法/缺时间戳跳过 **{data.get('invalid_count', 0)} 条**；"
+        f"未归因调度 **{data.get('unattributed_count', 0)} 条**（仅计入阶段汇总）。"
+    )
+    if not data.get("settled_count"):
+        lines.append("- 当日无有效终态调度记录（已安全降级，不生成阶段表）。")
+        return lines
+    lines.extend([
+        "",
+        "| 阶段 | 调度数 | 任务数 | 活跃总时长(分) | 活跃占比 | 中位(分) | P90(分) | 均值(分) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    stages = data.get("stages") or {}
+    for key in STAGE_ORDER:
+        st = stages.get(key) or {}
+        lines.append(
+            f"| {STAGE_LABELS[key]} | {st.get('dispatches', 0)} | {st.get('items', 0)} | "
+            f"{_fmt_stage_min(st.get('total_sec'))} | {st.get('pct', 0.0):.1f}% | "
+            f"{_fmt_stage_min(st.get('median_sec'))} | {_fmt_stage_min(st.get('p90_sec'))} | "
+            f"{_fmt_stage_min(st.get('mean_sec'))} |"
+        )
+    ratio = data.get("review_code_ratio")
+    ratio_txt = f"{ratio:.2f}" if isinstance(ratio, (int, float)) else "N/A（编码时长为 0）"
+    review_min = _fmt_stage_min((stages.get("review") or {}).get("total_sec"))
+    code_min = _fmt_stage_min((stages.get("code") or {}).get("total_sec"))
+    lines.append(
+        f"- 效率派生：**审核/编码耗时比** = {ratio_txt}（审核 {review_min} 分 / 编码 {code_min} 分） · "
+        f"**返工耗时占比** = {data.get('rework_share_pct', 0.0):.1f}% · "
+        f"**平均活跃占比** = {data.get('avg_active_ratio_pct', 0.0):.1f}%（各 Item 并集活跃时长 / 端到端墙钟跨度的均值）"
+    )
+    lines.append(
+        "- 阶段分类优先级（单一入口）：可信当前角色 → 当前标题主动作 → 少量低优兜底。action 仅看标题及首标题/"
+        "紧邻短元信息头，完整 A0/A1 → 设计、A3/A4 → 审核、A5 → 其他、A2 → 编码侧（纯收尾 → 其他）；"
+        "跨阶段组合不硬取首项。当前身份仅取首标题及紧邻主体起始子句，不扫正文引用/已完成背景/否定席位，裸阶段号不抢角色。"
+        "无单一角色时明确只读采集/事实包/设计先行，当前实现或整改不被审查对象词或混合推送吞掉；明确审阅/核实/反证 → 审核；"
+        "无当前编码整改的 CI/发布/推送/清理/巡检/压测 → 其他（修复版是对象，推送前是准备）；迁移/补齐/重构/删除/接续仅低优兜底。"
+        "仅编码侧按 follow-up/retry、R2+ 与当前纠正动作区分返工/编码，其余归其他。"
+        "`[review:Lx]` 标签不单独作为审核依据。"
+    )
+    rows = data.get("items") or []
+    top = rows[:STAGE_TOP_ITEMS]
+    lines.extend([
+        "",
+        f"#### 3.4.1 Item 分阶段耗时明细（按 Worker 累计活跃时长 Top {STAGE_TOP_ITEMS}；时长单位：分钟）",
+        "| Item | Bot | 任务标题（截断） | 状态 | 设计 | 编码 | 审核 | 返工 | 其他 | Worker累计活跃 | 端到端墙钟 | 间隙/等待 |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for row in top:
+        num = row.get("number")
+        item_lbl = f"#{num}" if num is not None else f"`{str(row.get('uid') or '-')[:8]}`"
+        title = (row.get("title") or "").replace("\n", " ").replace("|", "\\|")
+        if len(title) > 36:
+            title = title[:36] + "…"
+        st = row.get("stages") or {}
+        lines.append(
+            f"| {item_lbl} | {row.get('bot', 'Unknown')} | {title or '-'} | `{row.get('status', 'Unknown')}` | "
+            f"{_fmt_stage_min(st.get('design'))} | {_fmt_stage_min(st.get('code'))} | {_fmt_stage_min(st.get('review'))} | "
+            f"{_fmt_stage_min(st.get('rework'))} | {_fmt_stage_min(st.get('other'))} | {_fmt_stage_min(row.get('worker_total_sec'))} | "
+            f"{_fmt_stage_min(row.get('wall_span_sec'))} | {_fmt_stage_min(row.get('wait_gap_sec'))} |"
+        )
+    if len(rows) > len(top):
+        omitted = rows[len(top):]
+        omitted_sec = sum(r.get("worker_total_sec", 0.0) for r in omitted)
+        lines.append(f"- 其余 {len(omitted)} 个 Item 已省略（Worker 累计活跃合计 {_fmt_stage_min(omitted_sec)} 分）。")
+    top_sec = sum(r.get("worker_total_sec", 0.0) for r in top)
+    lines.append(
+        f"- 汇总：有效终态调度 {data.get('settled_count', 0)} 条、Worker 累计活跃合计 {_fmt_stage_min(data.get('total_active_sec'))} 分；"
+        f"Top {len(top)} Item 合计活跃 {_fmt_stage_min(top_sec)} 分；"
+        f"`running` {data.get('running_count', 0)} 条、未归因 {data.get('unattributed_count', 0)} 条。"
+    )
     return lines
 
 
@@ -1973,6 +2590,7 @@ def main():
 
     cost_context = collect_cost_context(csv_data.get("sessions") or {}, bot_states, north_star["all_items_by_bot"])
     item_mr_costs = build_item_mr_costs(csv_data, cost_context)
+    stage_durations = collect_stage_durations(args.date, all_items_by_bot=north_star["all_items_by_bot"])
 
     # Section 3: Output / Reasoning & Model Effort Breakdown
     lines.extend([
@@ -2050,6 +2668,7 @@ def main():
         lines.append("| - | (无记录) | - | - | 0 | $0.00 | 0.0% |")
 
     lines.extend(render_item_mr_costs(item_mr_costs))
+    lines.extend(render_stage_durations(stage_durations))
     lines.extend(["", "## 4. 全队 3 Bot 活跃状态与灰度标签统计"])
     if tags_found:
         lines.append("- 已识别灰度标签：")

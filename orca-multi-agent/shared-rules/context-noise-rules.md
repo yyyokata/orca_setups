@@ -29,9 +29,13 @@
 
 ## 二、子对话「即完即关」规范（压低 `other chats 48h` 动态噪音）
 
-- **Bot 自主开启且 Owner 全程未参与的子对话**（如 Bot 间协作、事实征集、规则同步、定时巡检、单点派发）：任务完结、结果回传并落盘/入台账后，**由发起方/接收方立即关闭该子对话**，不等 6h 兜底清理。
+- **Bot 自主开启且 Owner 全程未参与的子对话**（如 Bot 间协作、事实征集、规则同步、定时巡检、单点派发）：任务完结、结果回传并落盘/入台账后，**由发起方/接收方立即关闭该子对话**，不等定时兜底清理。
+- **销账防僵尸锁死硬纪律（入站 + 外发双锁）**：
+  1. **入站先销再关**：由 `--type handoff/question` 触发的收件会话，结案、Rollover 或关闭前，**必须先用 `orca orchestration reply --id <msg>` 回执销账**（禁止未回执就先关收件会话，否则会把仍在活着的发件会话永久锁死成 `open_bot_requests` 僵尸且报 `session_caller_not_live`），并同步结案已完成的关联 Item。
+  2. **严禁外发无回复 `handoff` 自锁**：Orca 会锁定**发送方**直到对方 `reply --id`；结案回报、Rollover 接力或通知关闭时，**严禁**从待关闭子对话另起 `--type handoff`/`question` 发往自己、他会话或即将关闭的会话（汇报一律只用原线程 `reply --id`，不要为了“请求关闭子对话”再发新 `handoff`）。
+  3. 销账与结案完成后立刻自执行 `orca bot chats close <chat-id>`。
 - **Owner 参与边界**：原则上 Owner 仅直接参与 **Planner** 与 **Utility** 的子对话；清理/关闭子对话时，凡 Owner 发言参与过且仍在途的对话（尤其是Planner、Utility下）**严禁误关**。
-- 6h 自动清理巡检（`cron_cleanup_chats.py`）按同口径兜底扫清遗漏的已完结无 Owner 参与子对话。
+- `30m` 自动清理巡检（`cron_cleanup_chats.py`）按同口径高频兜底扫清遗漏的已完结无 Owner 参与子对话。
 
 ## 三、边界确认（明确不做低 ROI 切分）
 

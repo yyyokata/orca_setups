@@ -1,4 +1,4 @@
-# 全队代码审查协议 v1.5（唯一事实 SSOT）
+# 全队代码审查协议 v1.6（唯一事实 SSOT）
 
 > 适用所有纳管仓（`project-a`、`torch`/`project-b`、`shared-skills`、`orca_setups` 等）及**全队自研脚本/工具代码（含 `Utility` 负责的 A0 运维、巡检、监控与脱敏同步脚本）**，标准完全客观统一，**全队 3 Bot 零豁免**。优先级：明确用户要求 > 仓内 `AGENTS.md` > 本协议。
 
@@ -34,9 +34,16 @@
 
 | 档位 | 适用范围 | Action 与强模型配法 |
 |---|---|---|
-| **L1** | 文档、配置、孤立小修、单测补齐（无公共接口与核心链路改动） | A0/A1（轻采或跳过）→ **1 席强模型**（`reasoning-model:high` 或 `frontier-model:high`）过 3 Subject 收口 |
-| **L2** | 常规功能、Bugfix、一般 Ready MR、R2+ 增量复核 | A0/A1（`fast-model:max`）→ **强模型 A（`reasoning-model:high`）全 3 Subject Find** → **异构强模型 B（`frontier-model:high`）Verify + Gap Sweep** → A5 |
-| **L3** | 公共契约、多模块联动、并发/锁/生命周期、性能关键路径、架构大改 | A0/A1（`fast-model:max`）→ **双强（`frontier-model`+`reasoning-model`）平行 Find** → **强模型（`frontier-model:max`/`reasoning-model:xhigh`）Verify + Gap Sweep** → A5 |
+| **L1** | ① 文档、配置、孤立小修、单测补齐（无公共接口与核心链路改动）；② **多 MR 串栈本地开发线的中间未合入 MR（Draft/WIP，不独立合入主干）**；③ **满足下方 `≤200` 行条件的 R2+ 定点增量复核** | A0/A1（轻采或跳过）→ **1 席强模型**（首审用 `reasoning-model:high` 或 `frontier-model:high`；中间串栈 MR 聚焦「设计一致性 + 正确性」，不反复抠边缘精简/防御补丁；R2+ 定点复核直走单席异构 `frontier-model:high` A4 Verify + Gap Sweep） |
+| **L2** | 常规功能、Bugfix、一般 Ready MR、**超阈值/触高危边界的 R2+ 增量复核**、**独立合入主干的 MR** | A0/A1（`fast-model:max`）→ **强模型 A（`reasoning-model:high`）全 3 Subject Find** → **异构强模型 B（`frontier-model:high`）Verify + Gap Sweep** → A5 |
+| **L3** | 公共契约、多模块联动、并发/锁/生命周期、性能关键路径、架构大改、**整条多 MR 串栈开发线收口转 Ready 前的链顶累计大审**（视风险选 L2 或 L3） | A0/A1（`fast-model:max`）→ **双强（`frontier-model`+`reasoning-model`）平行 Find** → **强模型（`frontier-model:max`/`reasoning-model:xhigh`）Verify + Gap Sweep** → A5 |
+
+- **多 MR 串栈开发线分层门禁**：
+  - 仅限**不会独立合入 `main`/`master` 的串栈中间 Draft/WIP MR**：中间阶段按 **L1 单席**仅审「设计一致性 + 正确性」，将全量 Simplicity/Performance 清扫收口到**整条开发线完结转 Ready 前做 1 次链顶累计完整 L2/L3（全 3 Subject）**；
+  - 凡拟**独立合入主干**的任意 MR，合入前仍必须通过完整 L2/L3，严禁“中间降 L1 又提前合主干”引发事后追溯返工。
+- **R2+ 增量复核 `≤200` 行单席降级条件**：
+  - 当且仅当本轮增量 Diff 同时满足：① **非测试生产代码新增/修改行 `≤ 200` 行**（纯删除瘦身与单测文件不挤占额度，但单测改动仍纳入审查范围）；② **未新增公共接口/新模块，且未触及并发锁/状态机/安全边界**（任一触及则不论行数强制保留双席 L2）；
+  - 满足时跳过 A3 `reasoning-model:high`，直接由**单席异构 `frontier-model:high`（A4 Verify + Gap Sweep）**一次完成修复核验、单测核对与回归扫描。
 
 ## 四、严重度定级（触发难易度 × 严重程度 × 影响面，三 Subject 同权）
 
