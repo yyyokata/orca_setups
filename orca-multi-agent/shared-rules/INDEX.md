@@ -8,7 +8,7 @@
 | `model-tier-table.md` | 双池预算、模型与合法 `effort` 红线、Action（A0–A5）、3 Bot 边界、T0–T4 与灰度打标 |
 | `code-review-protocol.md` | 3 正交 Subject × 4 Action、L1–L3、P0–P3 与精简纪律；同目录 `prep_review_pack.py` 为 A0 静态证据包与准入门禁入口 |
 | `production-reality-profile.md` | 线上实际情况画像（A4 概率过滤唯一参照；缺维度时向 Owner 提 1 句问题原地补齐） |
-| `ops-and-ci-gates.md` | 防死锁硬门禁、0-Token CI 观察器（`ci_watch.py`）、严禁 LLM 当并发交警、外部写授权边界表、成本改动标准 A/B 门禁 |
+| `ops-and-ci-gates.md` | 防死锁硬门禁、0-Token CI 观察器（`ci_watch.py`）、共享 MR+Item SQLite 增量台账（`mr_ledger.py`，`sync`/`query`/`render`/`ack`，`owner_ack_sha`/`decided_note` 防重复置顶）、严禁 LLM 当并发交警、外部写授权边界表、成本改动标准 A/B 门禁 |
 | `context-noise-rules.md` | 对话降噪纪律、Rollover 阈值、Home 1 次压缩免请示换新、子对话即完即关 |
 | `handoff-protocol.md` | 换新 / 跨 Bot / 停滞 `≤40` 行标准交接卡格式（配套 `extract_handoff_card.py`、`repomap.py`） |
 | `doc-hygiene-and-ssot.md` | 三层事实源边界、单文件 `≤8KB` 天花板、去版本号哑指针与 Pull-on-read 更新纪律 |

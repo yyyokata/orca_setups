@@ -72,6 +72,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2801,6 +2802,64 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _log_ledger_err(msg: str, log_file: str | None) -> None:
+    sys.stderr.write(msg)
+    if not log_file:
+        return
+    try:
+        err_st = os.fstat(sys.stderr.fileno())
+        if os.path.exists(log_file):
+            log_st = os.stat(log_file)
+            if (err_st.st_dev, err_st.st_ino) == (log_st.st_dev, log_st.st_ino):
+                return
+    except Exception:
+        pass
+    try:
+        _ensure_parent_dir(log_file, mode=0o700)
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(msg)
+    except Exception:
+        pass
+
+
+def _trigger_mr_ledger_sync(env: dict[str, str], log_file: str | None) -> None:
+    if os.environ.get("ORCA_CI_WATCH_SKIP_LEDGER") == "1":
+        return
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mr_ledger.py")
+    if not os.path.exists(script):
+        return
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, script, "sync", "--incremental"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        out, err_txt = proc.communicate(timeout=90)
+        if proc.returncode != 0:
+            now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+            detail = (err_txt or out).strip()[:200]
+            _log_ledger_err(f"[{now_str}] [mr_ledger] sync failed rc={proc.returncode}: {detail}\n", log_file)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+        now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+        _log_ledger_err(f"[{now_str}] [mr_ledger] sync timeout after 90s (process group killed)\n", log_file)
+    except Exception as exc:
+        now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+        _log_ledger_err(f"[{now_str}] [mr_ledger] sync error: {type(exc).__name__}: {exc}\n", log_file)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -2885,9 +2944,11 @@ def main(argv: list[str] | None = None) -> int:
                     sys.stdout.write(log_text)
                 if live:
                     write_log_if_needed(log_text, args.log_file)
-                return 0
             finally:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        if live:
+            _trigger_mr_ledger_sync(env=env, log_file=args.log_file)
+        return 0
 
     return 2
 
