@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only, zero-LLM BASE..HEAD review evidence and pre-entry gate (stdlib)."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
 
 def _load_local_profile():
     path = os.environ.get('ORCA_LOCAL_PROFILE') or os.path.expanduser('~/.orca/local-profile.json')
@@ -23,13 +25,146 @@ def _load_local_profile():
 
 _PROFILE = _load_local_profile()
 _CFG = _PROFILE.get('prep_review_pack') if isinstance(_PROFILE.get('prep_review_pack'), dict) else {}
+
+
+def _sanitize_profile_sections(raw):
+    if not isinstance(raw, dict):
+        return {}
+    sections = {}
+    for name, heading in raw.items():
+        if isinstance(name, str) and name and isinstance(heading, str) and heading:
+            sections[name] = heading
+    return sections
+
+
+def _sanitize_profile_matchers(raw):
+    if not isinstance(raw, list):
+        return []
+    matchers = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        profile = item.get('profile')
+        if not isinstance(profile, str) or not profile:
+            continue
+        substrings = []
+        raw_substrings = item.get('substrings')
+        if isinstance(raw_substrings, list):
+            for value in raw_substrings:
+                if isinstance(value, str) and value:
+                    substrings.append(value.lower())
+        tokens = []
+        raw_tokens = item.get('tokens')
+        if isinstance(raw_tokens, list):
+            for value in raw_tokens:
+                if isinstance(value, str) and value:
+                    tokens.append(value.lower())
+        if not substrings and not tokens:
+            continue
+        matchers.append({
+            'profile': profile,
+            'substrings': substrings,
+            'tokens': tokens,
+        })
+    return matchers
+
+
+def _load_profile_config(raw_profile=None):
+    profile = _load_local_profile() if raw_profile is None else raw_profile
+    cfg = profile.get('prep_review_pack') if isinstance(profile, dict) else None
+    if not isinstance(cfg, dict):
+        return {}, []
+    return (_sanitize_profile_sections(cfg.get('profile_sections')),
+            _sanitize_profile_matchers(cfg.get('profile_matchers')))
+
+
+PROFILE_SECTIONS, PROFILE_MATCHERS = _load_profile_config(_PROFILE)
+
+
+def _cfg_path(*keys):
+    for key in keys:
+        value = _CFG.get(key)
+        if value:
+            return Path(str(value)).expanduser()
+    return None
+
+
 REPOMAP = Path(os.environ.get(
     'ORCA_REPOMAP', str(_CFG.get('repomap') or Path(__file__).resolve().with_name('repomap.py'))))
 STATIC_PYTHON = Path(os.environ.get(
     'STATIC_REVIEW_PYTHON', str(_CFG.get('static_python') or '/tmp/static-review-env/bin/python')))
 STATIC_ROOT = Path(os.environ.get(
     'STATIC_REVIEW_ROOT', str(_CFG.get('static_root') or Path.home() / '.agents' / 'skills' / 'static-review')))
-PACK_LIMIT = 12 * 1024
+PROTOCOL_FILE = Path(
+    os.environ.get('ORCA_REVIEW_PROTOCOL')
+    or str(_cfg_path('protocol_file', 'protocol') or Path(__file__).resolve().with_name('code-review-protocol.md'))
+).expanduser()
+REALITY_PROFILE_FILE = Path(
+    os.environ.get('ORCA_REALITY_PROFILE')
+    or str(_cfg_path('profile_file', 'reality_profile', 'reality_profile_file', 'profile')
+           or Path(__file__).resolve().with_name('production-reality-profile.md'))
+).expanduser()
+PACK_LIMIT = 32 * 1024
+ARCH_RENDER_LIMIT = 4200
+GATE_REASON_LIMIT = 1000
+STATIC_RENDER_LIMIT = 1800
+TOPO_RENDER_LIMIT = 2000
+NEIGHBORS_RENDER_LIMIT = 1000
+
+DOC_SUFFIXES = {
+    '.md', '.markdown', '.rst', '.adoc', '.org',
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.pdf',
+}
+DOC_TXT_NAMES = {
+    'README.TXT', 'LICENSE.TXT', 'CHANGELOG.TXT', 'NOTICE.TXT',
+    'AUTHORS.TXT', 'CONTRIBUTING.TXT', 'HISTORY.TXT',
+}
+DOC_DIR_RE = re.compile(r'(^|/)docs?/', re.I)
+PROD_TXT_RE = re.compile(r'(^|/)(?:cmakelists|requirements[^/]*|constraints[^/]*)\.txt$', re.I)
+DOC_STEMS = {'README', 'CHANGELOG', 'LICENSE', 'NOTICE', 'AUTHORS', 'CONTRIBUTING', 'HISTORY'}
+TEST_DIR_RE = re.compile(
+    r'(^|/)(tests?|__tests__|fixtures?|testdata|unit_tests?|integration_tests?|e2e)/', re.I)
+TEST_FILE_RES = (
+    re.compile(r'(^|/)test_[^/]+$', re.I),
+    re.compile(r'_tests?\.[^/.]+$', re.I),
+    re.compile(r'\.test\.[^/.]+$', re.I),
+    re.compile(r'\.spec\.[^/.]+$', re.I),
+    re.compile(r'(^|/)conftest\.py$', re.I),
+)
+
+L3_EXACT_TOKENS = {
+    'lock', 'locks', 'mutex', 'mutexes', 'vram', 'gc',
+    'auth', 'authn', 'authz',
+    'router', 'routers', 'routing',
+    'spinlock', 'rwlock', 'filelock', 'flock', 'deadlock',
+    'mempool', 'allocator', 'allocators',
+}
+L3_PREFIXES = (
+    'concurren', 'thread', 'atomic', 'cuda', 'ring', 'lifecycle',
+    'schedul', 'readypool', 'credential', 'redact', 'desensit', 'dispatch',
+    'authenticat', 'authoriz', 'oauth', 'cred',
+)
+L3_MEMORY_PARTNERS = (
+    'gpu', 'vram', 'pool', 'alloc', 'allocation', 'allocations', 'allocator',
+    'arena', 'slab', 'ring', 'leak',
+)
+AUDIT_PUBLIC_SAFETY_RE = re.compile(r'audit[-_]public[-_]safety', re.I)
+L2_INFRA_PATTERNS = (
+    re.compile(r'(^|/)crontab([/._-]|$)', re.I),
+    re.compile(r'(^|/)hooks([/._-]|$)', re.I),
+    re.compile(r'(^|/)pre[_-]?bash[_-]?guard([/._-]|$)', re.I),
+    re.compile(r'(^|/)pre[_-]?read[_-]?guard([/._-]|$)', re.I),
+    re.compile(r'(^|/)post[_-]?compact[_-]?pointer([/._-]|$)', re.I),
+    re.compile(r'(^|/)ci[_-]?watch([/._-]|$)', re.I),
+    re.compile(r'(^|/)prep[_-]?review[_-]?pack([/._-]|$)', re.I),
+    re.compile(r'(^|/)(?:(?:python|cpp)[_-])?static[_-]review([/._-]|$)', re.I),
+)
+
+ANCHOR_ORDER = {
+    'single': ('common', 'subjects', 'a3', 'a4', 'tiers', 'l1', 'matrix', 'discipline'),
+    'a3': ('common', 'subjects', 'a3', 'tiers', 'matrix', 'discipline'),
+    'a4': ('common', 'subjects', 'a4', 'tiers', 'matrix', 'discipline'),
+}
 
 
 def run(cmd, cwd, timeout=30):
@@ -48,9 +183,152 @@ def text(data):
     return data.decode('utf-8', 'replace')
 
 
-def clip(value, limit):
-    raw = value.encode('utf-8')
-    return raw[:limit].decode('utf-8', 'ignore') if len(raw) > limit else value
+def is_doc(path):
+    norm = str(path).replace('\\', '/')
+    name = norm.rsplit('/', 1)[-1]
+    if PROD_TXT_RE.search(norm):
+        return False
+    suffix = Path(name).suffix.lower()
+    if suffix in DOC_SUFFIXES:
+        return True
+    if suffix == '.txt':
+        return bool(DOC_DIR_RE.search(norm)) or name.upper() in DOC_TXT_NAMES
+    return suffix == '' and name.upper() in DOC_STEMS
+
+
+def is_test(path):
+    norm = str(path).replace('\\', '/')
+    if PROD_TXT_RE.search(norm):
+        return False
+    if TEST_DIR_RE.search(norm):
+        return True
+    return any(pattern.search(norm) for pattern in TEST_FILE_RES)
+
+
+def _is_prod_path(path):
+    return not is_doc(path) and not is_test(path)
+
+
+def classify_row(row):
+    path = row.get('path') or ''
+    old = row.get('old_path')
+    candidates = [path] + ([old] if old else [])
+    if any(_is_prod_path(p) for p in candidates):
+        return 'prod'
+    if any(is_test(p) for p in candidates):
+        return 'test'
+    if any(is_doc(p) for p in candidates):
+        return 'doc'
+    return 'prod'
+
+
+def classify_rows(rows):
+    prod_files, test_files, doc_files = [], [], []
+    for row in rows:
+        category = classify_row(row)
+        if category == 'prod':
+            prod_files.append(row)
+        elif category == 'test':
+            test_files.append(row)
+        else:
+            doc_files.append(row)
+    prod_files_count = len(prod_files)
+    prod_added = sum(int(r.get('added', 0) or 0) for r in prod_files)
+    prod_deleted = sum(int(r.get('deleted', 0) or 0) for r in prod_files)
+    doc_only = bool(rows) and prod_files_count == 0 and len(test_files) == 0 and len(doc_files) > 0
+    test_only = bool(rows) and prod_files_count == 0 and len(test_files) > 0
+    pure_delete = bool(prod_files) and all(
+        int(r.get('added', 0) or 0) == 0
+        and not r.get('binary', False)
+        and (int(r.get('deleted', 0) or 0) > 0 or r.get('kind') == 'deleted')
+        for r in prod_files)
+    return {
+        'prod_files': prod_files,
+        'test_files': test_files,
+        'doc_files': doc_files,
+        'prod_files_count': prod_files_count,
+        'prod_added': prod_added,
+        'prod_deleted': prod_deleted,
+        'test_files_count': len(test_files),
+        'doc_files_count': len(doc_files),
+        'test_only': test_only,
+        'doc_only': doc_only,
+        'pure_delete': pure_delete,
+    }
+
+
+def _split_camel(value):
+    value = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', value)
+    return re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', value)
+
+
+def path_tokens(path):
+    norm = str(path).replace('\\', '/')
+    tokens = []
+    for part in re.split(r'[_.\-/]+', norm):
+        if not part:
+            continue
+        for chunk in _split_camel(part).split():
+            if chunk:
+                tokens.append(chunk.lower())
+    return tokens
+
+
+def _l3_token_match(token):
+    return token in L3_EXACT_TOKENS or token.startswith(L3_PREFIXES)
+
+
+def l3_hits(path):
+    hits = []
+    tokens = path_tokens(path)
+    for token in tokens:
+        if _l3_token_match(token):
+            hits.append(token)
+    if 'memory' in tokens:
+        for partner in L3_MEMORY_PARTNERS:
+            if partner in tokens:
+                hits.append(f'memory+{partner}')
+                break
+    if not hits:
+        for index in range(len(tokens) - 1):
+            if tokens[index] == 'ready' and tokens[index + 1] == 'pool':
+                hits.append('readypool')
+                break
+    if AUDIT_PUBLIC_SAFETY_RE.search(str(path).replace('\\', '/')):
+        hits.append('audit-public-safety')
+    return sorted(set(hits))
+
+
+def _l3_risks_for_rows(prod_files):
+    risks = []
+    for row in prod_files:
+        for key in ('path', 'old_path'):
+            name = row.get(key)
+            if not name:
+                continue
+            hits = l3_hits(name)
+            if hits:
+                risks.append(f"{name} [{', '.join(hits)}]")
+    return sorted(set(risks))
+
+
+def _l2_infra_for_rows(prod_files):
+    hits = []
+    for row in prod_files:
+        old = row.get('old_path')
+        new = row.get('path') or ''
+        if old and _is_prod_path(old) and not _is_prod_path(new):
+            hits.append(f'{old} -> {new} [prod to non-prod rename]')
+        for key in ('path', 'old_path'):
+            name = row.get(key)
+            if not name:
+                continue
+            norm = str(name).replace('\\', '/')
+            for pattern in L2_INFRA_PATTERNS:
+                if pattern.search(norm):
+                    hits.append(name)
+                    break
+    return sorted(set(hits))
 
 
 def changed_files(repo, base, head):
@@ -86,23 +364,229 @@ def changed_files(repo, base, head):
     return rows, stats
 
 
-def is_test(path):
-    return bool(re.search(r'(^|/)tests?/|(^|/)test_|_test\.', path))
-
-
-def level_hint(rows, stats):
-    risks = sorted({p for r in rows for p in Path(r['path']).parts
-                    if not is_test(r['path']) and
-                    re.search(r'^(core|public|common|utils|include|api|interfaces?|locks?|concurrency|concurrent|threading|lifecycle|runtime|engine)([_.-]|$)', p, re.I)})
-    if risks or stats['files'] > 15 or stats['changed_lines'] > 800:
+def level_hint(rows, stats=None, mode='full'):
+    stats = stats or {}
+    cls = classify_rows(rows)
+    prod_files = cls['prod_files']
+    l3_risks = _l3_risks_for_rows(prod_files)
+    l2_infra_paths = _l2_infra_for_rows(prod_files)
+    total_added = stats.get('added_lines')
+    if total_added is None:
+        total_added = sum(int(r.get('added', 0) or 0) for r in rows)
+    total_deleted = stats.get('deleted_lines')
+    if total_deleted is None:
+        total_deleted = sum(int(r.get('deleted', 0) or 0) for r in rows)
+    reasons = [
+        f"{len(rows)} files, +{total_added}/-{total_deleted} lines (net {total_added - total_deleted})",
+        f"prod: {cls['prod_files_count']} files, prod_added={cls['prod_added']}, "
+        f"prod_deleted={cls['prod_deleted']}; test={cls['test_files_count']}, doc={cls['doc_files_count']}",
+    ]
+    level = 'L1'
+    added_prod = any(r.get('kind') == 'added' for r in prod_files)
+    if not rows:
+        reasons.append('empty diff -> L1')
+    elif cls['doc_only']:
+        reasons.append('doc_only -> L1')
+    elif cls['test_only']:
+        reasons.append('test_only -> L1')
+    elif l3_risks or cls['prod_added'] > 800 or cls['prod_files_count'] > 15:
         level = 'L3'
-    elif stats['files'] > 4 or stats['changed_lines'] > 100:
+        if l3_risks:
+            reasons.append('L3 risk paths: ' + ', '.join(l3_risks))
+        if cls['prod_added'] > 800:
+            reasons.append(f"prod_added > 800 ({cls['prod_added']})")
+        if cls['prod_files_count'] > 15:
+            reasons.append(f"prod_files_count > 15 ({cls['prod_files_count']})")
+    elif l2_infra_paths:
         level = 'L2'
+        reasons.append('L2 infra paths: ' + ', '.join(l2_infra_paths))
+    elif (mode == 'incremental' and cls['prod_added'] <= 200
+          and not added_prod):
+        level = 'L1 (incremental)'
+        reasons.append('incremental <= 200 prod_added, no added prod files, no L2 infra/rename -> L1 (incremental)')
+    elif (cls['prod_files_count'] >= 2 or cls['prod_added'] > 80
+          or (mode == 'incremental' and added_prod)):
+        level = 'L2'
+        if cls['prod_files_count'] >= 2:
+            reasons.append(f"prod_files_count >= 2 ({cls['prod_files_count']})")
+        if cls['prod_added'] > 80:
+            reasons.append(f"prod_added > 80 ({cls['prod_added']})")
+        if mode == 'incremental' and added_prod:
+            reasons.append('incremental change adds production file -> L2')
     else:
-        level = 'L1'
-    return {'level': level, 'reasons': [f"{stats['files']} files, +{stats['added_lines']}/-{stats['deleted_lines']} lines (net {stats['net_lines']})",
-                                      'non-test risk paths: ' + (', '.join(risks) or 'none')],
-            'advisory_only': True}
+        reasons.append('isolated single prod file <= 80 prod_added without risk paths -> L1')
+    return {
+        'level': level,
+        'reasons': reasons,
+        'advisory_only': True,
+        'l3_risks': l3_risks,
+        'l2_infra_paths': l2_infra_paths,
+    }
+
+
+def _matcher_name_hit(name, matcher):
+    if any(part in name for part in matcher.get('substrings') or ()):
+        return True
+    tokens = {token for token in re.split(r'[^a-z0-9]+', name) if token}
+    return any(token in tokens for token in matcher.get('tokens') or ())
+
+
+def detect_profile(repo, matchers=None, sections=None):
+    matchers = _sanitize_profile_matchers(PROFILE_MATCHERS if matchers is None else matchers)
+    sections = _sanitize_profile_sections(PROFILE_SECTIONS if sections is None else sections)
+    repo = Path(repo)
+    names = [repo.name.lower()]
+    parent_name = repo.parent.name.lower() if repo.parent else ''
+    if parent_name:
+        names.append(parent_name)
+    for name in names:
+        for matcher in matchers:
+            profile = matcher.get('profile')
+            if profile not in sections:
+                continue
+            if _matcher_name_hit(name, matcher):
+                return profile
+    return 'none'
+
+
+def load_protocol(role, path):
+    info = {
+        'path': str(path),
+        'sha256': None,
+        'anchors_loaded': [],
+        'missing_anchors': [],
+        'degraded': False,
+        'errors': [],
+        'sections': {},
+    }
+    if role == 'none':
+        return info
+    requested = ANCHOR_ORDER.get(role, ())
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        info['degraded'] = True
+        info['missing_anchors'] = list(requested)
+        info['errors'].append(f'protocol file unavailable: {path} ({type(exc).__name__})')
+        return info
+    info['sha256'] = hashlib.sha256(raw).hexdigest()[:8]
+    try:
+        content = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        info['degraded'] = True
+        info['missing_anchors'] = list(requested)
+        info['errors'].append(f'protocol file not valid UTF-8: {path} ({exc})')
+        return info
+    positions = {}
+    errors = []
+    for name in requested:
+        start_re = re.compile(r'<!--\s*review:' + re.escape(name) + r':start\s*-->')
+        end_re = re.compile(r'<!--\s*review:' + re.escape(name) + r':end\s*-->')
+        starts = list(start_re.finditer(content))
+        ends = list(end_re.finditer(content))
+        if not starts and not ends:
+            errors.append(f'missing anchor: {name}')
+            continue
+        if len(starts) != 1 or len(ends) != 1:
+            if len(starts) > 1 or len(ends) > 1:
+                errors.append(f'duplicate anchor: {name} (start={len(starts)}, end={len(ends)})')
+            else:
+                errors.append(f'incomplete anchor: {name} (start={len(starts)}, end={len(ends)})')
+            continue
+        start, end = starts[0], ends[0]
+        if start.end() > end.start():
+            errors.append(f'out-of-order anchor: {name}')
+            continue
+        positions[name] = (start.end(), end.start())
+    order_names = sorted(positions, key=lambda key: positions[key][0])
+    bad = set()
+    for index, left in enumerate(order_names):
+        for right in order_names[index + 1:]:
+            if positions[left][1] > positions[right][0]:
+                errors.append(f'overlapping anchor pair: {left}, {right}')
+                bad.update((left, right))
+    for name in bad:
+        positions.pop(name, None)
+    for name in requested:
+        if name in positions:
+            start, end = positions[name]
+            info['sections'][name] = content[start:end]
+            info['anchors_loaded'].append(name)
+    info['missing_anchors'] = [name for name in requested if name not in info['sections']]
+    info['errors'] = errors
+    info['degraded'] = bool(info['missing_anchors'] or errors)
+    return info
+
+
+def _anchors_meta(protocol):
+    return {key: value for key, value in protocol.items() if key != 'sections'}
+
+
+def load_reality_profile(profile_path, role, profile, repo, sections=None, matchers=None):
+    path = Path(profile_path)
+    info = {
+        'path': str(path),
+        'profile': 'none',
+        'matched': False,
+        'sha256': None,
+        'section_sha256': None,
+        'degraded': False,
+        'errors': [],
+        'section': None,
+    }
+    if role not in ('a4', 'single'):
+        return info
+    resolved_sections = _sanitize_profile_sections(PROFILE_SECTIONS if sections is None else sections)
+    resolved = (detect_profile(repo, matchers=matchers, sections=resolved_sections)
+                if profile == 'auto' else profile)
+    info['profile'] = resolved
+    if resolved == 'none':
+        return info
+    heading = resolved_sections.get(resolved)
+    if not heading:
+        info['degraded'] = True
+        info['errors'].append(f'unknown profile section mapping: {resolved}')
+        return info
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        info['degraded'] = True
+        info['errors'].append(f'reality profile file unavailable: {path} ({type(exc).__name__})')
+        return info
+    info['sha256'] = hashlib.sha256(raw).hexdigest()[:8]
+    try:
+        content = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        info['degraded'] = True
+        info['errors'].append(f'reality profile file not valid UTF-8: {path} ({exc})')
+        return info
+    match = re.search(r'(?m)^' + re.escape(heading), content)
+    if not match:
+        info['degraded'] = True
+        info['errors'].append(f'reality profile section heading missing: {heading} in {path}')
+        return info
+    next_match = re.search(r'(?m)^## ', content[match.end():])
+    end = match.end() + next_match.start() if next_match else len(content)
+    section = content[match.start():end]
+    if not section.strip():
+        info['degraded'] = True
+        info['errors'].append(f'reality profile section empty: {heading} in {path}')
+        return info
+    info['section'] = section
+    info['section_sha256'] = hashlib.sha256(section.encode('utf-8')).hexdigest()[:8]
+    info['matched'] = True
+    return info
+
+
+def _profile_meta(profile):
+    return {
+        'path': profile.get('path'),
+        'matched': bool(profile.get('matched', False)),
+        'sha256': profile.get('sha256'),
+        'section_sha256': profile.get('section_sha256'),
+        'degraded': bool(profile.get('degraded', False)),
+        'errors': list(profile.get('errors') or []),
+    }
 
 
 def snapshot(repo, head, dest):
@@ -233,30 +717,206 @@ def static_review(repo, source, out, base, head, rows, skip, unsupported):
                         '仅部分静态证据，禁下负面结论' if rc == 1 else '身份/契约失配，拒收')}
 
 
-def render_pack(manifest, out, arch='', topo='', neighbors=''):
-    core = (f"# A0 Review Pack\n本次验证范围：{manifest['mode']} BASE..HEAD；整 MR 语义基准 SHA：{manifest['base_sha']}\n"
-            f"- BASE: {manifest['base_sha']}\n- HEAD: {manifest['head_sha']}\n- merge-base: {manifest['merge_base']}\n"
-            f"- Gate: **{manifest['gate']}** — {clip(manifest['gate_reason'], 1000)}\n"
-            f"- Level hint (advisory): {manifest['level_hint']['level']} — {'; '.join(manifest['level_hint']['reasons'])}\n"
-            f"- Static: {clip(json.dumps(manifest['static_review'], ensure_ascii=False), 1800)}\n"
-            '- 恢复建议：空 diff 请重新选择 BASE/HEAD；冲突请先解决并提交；static exit 2 请修复身份/契约后重采。\n'
-            '- 未验证边界：静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。\n'
-            f"- 完整产物：{out / 'manifest.json'}；{out / 'diff.patch'}；{out / 'architecture.md'}；{out / 'topology.md'}；{out / 'neighborhood.md'}\n")
-    sections = []
-    for title, content, cap, artifact in [('[always:arch]', arch, 4200, 'architecture.md'),
-                                        ('邻域拓扑', topo, 2000, 'topology.md'),
-                                        ('新增/改名邻域 3 问目录证据', neighbors, 1000, 'neighborhood.md')]:
-        if content:
-            excerpt = clip(content, cap)
-            suffix = f'\n[有序截断；完整原文：{out / artifact}]' if excerpt != content else ''
-            sections.append(f'\n## {title}\n{excerpt}{suffix}\n')
+def _utf8_len(value):
+    return len(value.encode('utf-8'))
+
+
+def _utf8_prefix(value, limit):
+    if limit <= 0:
+        return ''
+    data = value.encode('utf-8')
+    if len(data) <= limit:
+        return value
+    return data[:limit].decode('utf-8', 'ignore')
+
+
+def _cap_text_with_pointer(text, pointer, limit):
+    if _utf8_len(text) <= limit:
+        return text
+    if _utf8_len(pointer) >= limit:
+        return _utf8_prefix(pointer, limit)
+    return _utf8_prefix(text, limit - _utf8_len(pointer)) + pointer
+
+
+def _core_header(manifest, out):
+    manifest_path = out / 'manifest.json'
+    gate_reason = _cap_text_with_pointer(
+        str(manifest['gate_reason']),
+        f' … [截断；完整信息：{manifest_path}]',
+        GATE_REASON_LIMIT,
+    )
+    static_display = _cap_text_with_pointer(
+        json.dumps(manifest['static_review'], ensure_ascii=False),
+        f' [截断；完整信息：{manifest_path}]',
+        STATIC_RENDER_LIMIT,
+    )
+    level_hint = manifest['level_hint']
+    lines = [
+        '# A0 Review Pack',
+        f"本次验证范围：{manifest['mode']} BASE..HEAD；整 MR 语义基准 SHA：{manifest['base_sha']}",
+        f"- BASE: {manifest['base_sha']}",
+        f"- HEAD: {manifest['head_sha']}",
+        f"- merge-base: {manifest['merge_base']}",
+        f"- Gate: **{manifest['gate']}** — {gate_reason}",
+        f"- Level: {manifest['effective_level']}（level_hint: {level_hint['level']}；advisory only）",
+        f"- Role: {manifest['role']}",
+    ]
+    protocol = manifest.get('protocol') or {}
+    if manifest['role'] != 'none':
+        sha = protocol.get('sha256') or 'unavailable'
+        degraded = 'yes' if protocol.get('degraded') else 'no'
+        lines.append(f"- Protocol: {protocol.get('path', '')} sha256={sha} degraded={degraded}")
+    else:
+        lines.append('- Protocol: (not requested; role=none)')
+    reality = manifest.get('reality_profile') or {}
+    if manifest['role'] == 'a3':
+        lines.append('- 线上画像提示：依赖线上拓扑/概率的发现标 `PLAUSIBLE` 交 A4 对照 '
+                     '`production-reality-profile.md` 核对，A3 不必全量读取画像。')
+    elif manifest['role'] in ('a4', 'single'):
+        profile = manifest.get('profile') or 'none'
+        if profile != 'none':
+            sha = reality.get('sha256') or 'unavailable'
+            section_sha = reality.get('section_sha256') or 'unavailable'
+            degraded = 'yes' if reality.get('degraded') else 'no'
+            lines.append(f"- Profile: {profile} sha256={sha} section_sha256={section_sha} degraded={degraded}")
+        else:
+            lines.append('- Profile: none')
+    lines.append(f"- Static: {static_display}")
+    lines.append('- 恢复建议：空 diff 请重新选择 BASE/HEAD；冲突请先解决并提交；static exit 2 请修复身份/契约后重采。')
+    lines.append('- 未验证边界：静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。')
+    lines.append(f"- 完整产物：{out / 'manifest.json'}；{out / 'diff.patch'}；{out / 'architecture.md'}；"
+                 f"{out / 'topology.md'}；{out / 'neighborhood.md'}")
+    return '\n'.join(lines) + '\n'
+
+
+def _protocol_block(manifest, protocol):
+    role = manifest['role']
+    if role == 'none':
+        return ''
+    info = protocol or {}
+    sections = info.get('sections') or {}
+    requested = ANCHOR_ORDER.get(role, ())
+    path = info.get('path') or ''
+    sha = info.get('sha256') or 'unavailable'
+    parts = [f"\n## Protocol Sections（role={role}；锚点原文 100% 内联；sha256={sha}）\n"]
+    if info.get('degraded'):
+        problems = '; '.join(info.get('errors') or []) or ('missing anchors: ' + ', '.join(requested))
+        parts.append(f"\n> [降级提示] 协议原文提取不完整：{problems}；原文文件：{path}\n")
+    for name in requested:
+        if name in sections:
+            parts.append(sections[name])
+        else:
+            parts.append(f"\n[协议原文缺失：锚点 {name}；原文文件：{path}]\n")
+    return ''.join(parts)
+
+
+def _profile_block(manifest, profile):
+    if manifest['role'] not in ('a4', 'single'):
+        return ''
+    info = profile or {}
+    profile_name = info.get('profile') or 'none'
+    if profile_name == 'none':
+        return ''
+    path = info.get('path') or ''
+    if info.get('degraded'):
+        problems = '; '.join(info.get('errors') or []) or 'profile unavailable'
+        return (f"\n## Single-repo Reality Profile（{profile_name}；降级）\n"
+                f"> [降级提示] 单仓线上画像提取失败：{problems}；原文文件：{path}\n")
+    section = info.get('section')
+    if not section:
+        return (f"\n## Single-repo Reality Profile（{profile_name}；降级）\n"
+                f"> [降级提示] 单仓线上画像内容为空；原文文件：{path}\n")
+    sha = info.get('sha256') or 'unavailable'
+    section_sha = info.get('section_sha256') or 'unavailable'
+    return (f"\n## Single-repo Reality Profile（{profile_name}；sha256={sha}；"
+            f"section_sha256={section_sha}）\n{section}\n")
+
+
+def _files_block(manifest, out):
     files = '\n'.join(f"- {r['status']} {r['path']}" for r in manifest['changed_files'])
-    sections.append('\n## Changed files\n' + clip(files, 1200) + f'\n完整清单：{out / "manifest.json"}\n')
-    result = core + ''.join(sections)
-    if len(result.encode('utf-8')) > PACK_LIMIT:
-        suffix = f'\n[总大小硬截断；完整区段：{out / "manifest.json"} 及上述原文文件]\n'
-        result = clip(result, PACK_LIMIT - len(suffix.encode('utf-8'))) + suffix
-    return result
+    return f"\n## Changed files\n{files}\n完整清单：{out / 'manifest.json'}\n"
+
+
+def _elastic_full(title, content):
+    return f"\n## {title}\n{content}\n"
+
+
+def _elastic_folded(title, out, artifact):
+    return f"\n## {title}\n[预算折叠；完整原文：{out / artifact}]\n"
+
+
+def _cap_section(title, content, artifact, limit):
+    full = _elastic_full(title, content)
+    if _utf8_len(full) <= limit:
+        return full, _utf8_len(content)
+    header = f'\n## {title}\n'
+    pointer = f'\n[截断；完整原文：{artifact}]\n'
+    available = limit - _utf8_len(header)
+    if available <= 0:
+        return _utf8_prefix(header, limit), 0
+    if _utf8_len(pointer) >= available:
+        return header + _utf8_prefix(pointer, available), 0
+    body = _utf8_prefix(content, available - _utf8_len(pointer))
+    return header + body + pointer, _utf8_len(body)
+
+
+def render_pack(manifest, out, arch='', topo='', neighbors='', protocol=None, profile=None):
+    core = _core_header(manifest, out)
+    protocol_block = _protocol_block(manifest, protocol)
+    profile_block = _profile_block(manifest, profile)
+    arch_block = ''
+    if arch:
+        arch_block = _cap_section('[always:arch]', arch, out / 'architecture.md', ARCH_RENDER_LIMIT)[0]
+    files_block = _files_block(manifest, out)
+    guaranteed = core + protocol_block + profile_block + arch_block + files_block
+    if _utf8_len(guaranteed) > PACK_LIMIT:
+        guaranteed += '\n> [预算提示] 保底原文超 32KiB 目标预算；已保留全部保底原文，较长弹性节折叠为指针。\n'
+    remaining = PACK_LIMIT - _utf8_len(guaranteed)
+    sections = []
+    if topo:
+        sections.append(('邻域拓扑', topo, 'topology.md', TOPO_RENDER_LIMIT, True))
+    if neighbors:
+        sections.append(('新增/改名邻域 3 问目录证据', neighbors, 'neighborhood.md', NEIGHBORS_RENDER_LIMIT, False))
+    if not sections:
+        return guaranteed
+    options_per_section = []
+    for title, content, artifact, limit, is_topo in sections:
+        full_text, retained = _cap_section(title, content, out / artifact, limit)
+        folded_text = _elastic_folded(title, out, artifact)
+        if _utf8_len(folded_text) >= _utf8_len(full_text):
+            opts = [('full', full_text, retained, True)]
+        else:
+            opts = [('full', full_text, retained, True), ('fold', folded_text, 0, False)]
+        options_per_section.append((is_topo, opts))
+    combos = []
+    if len(options_per_section) == 1:
+        is_topo, options = options_per_section[0]
+        for _, text, retained, full_flag in options:
+            combos.append({
+                'text': text,
+                'bytes': _utf8_len(text),
+                'retained': retained,
+                'topo_full': bool(is_topo and full_flag),
+            })
+    else:
+        topo_is, topo_options = options_per_section[0]
+        _, neighbors_options = options_per_section[1]
+        for topo_opt in topo_options:
+            for neighbors_opt in neighbors_options:
+                text = topo_opt[1] + neighbors_opt[1]
+                combos.append({
+                    'text': text,
+                    'bytes': _utf8_len(text),
+                    'retained': topo_opt[2] + neighbors_opt[2],
+                    'topo_full': bool(topo_is and topo_opt[3]),
+                })
+    feasible = [combo for combo in combos if combo['bytes'] <= remaining]
+    if feasible:
+        chosen = max(feasible, key=lambda combo: (combo['retained'], 1 if combo['topo_full'] else 0))
+    else:
+        chosen = min(combos, key=lambda combo: (
+            combo['bytes'], -combo['retained'], 0 if combo['topo_full'] else 1))
+    return guaranteed + chosen['text']
 
 
 def main(argv=None):
@@ -268,6 +928,14 @@ def main(argv=None):
     parser.add_argument('--mode', choices=['full', 'incremental'], default='full')
     parser.add_argument('--skip-static', action='store_true')
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--level', choices=['auto', 'L1', 'L2', 'L3'], default='auto')
+    parser.add_argument('--role', choices=['none', 'single', 'a3', 'a4'], default='none')
+    parser.add_argument('--profile', default='auto',
+                        help='Profile name from local-profile.json, auto, or none')
+    parser.add_argument('--protocol-file', type=Path, default=None,
+                        help='Override code-review-protocol.md path')
+    parser.add_argument('--profile-file', type=Path, default=None,
+                        help='Override production-reality-profile.md path')
     parser.add_argument('--repomap', type=Path, default=None,
                         help='Override repomap.py path (default: env ORCA_REPOMAP or sibling)')
     parser.add_argument('--static-python', type=Path, default=None,
@@ -275,13 +943,23 @@ def main(argv=None):
     parser.add_argument('--static-root', type=Path, default=None,
                         help='Override static-review skill root (default: env STATIC_REVIEW_ROOT)')
     args = parser.parse_args(argv)
-    global REPOMAP, STATIC_PYTHON, STATIC_ROOT
+    if args.profile not in ('auto', 'none') and args.profile not in PROFILE_SECTIONS:
+        available = ', '.join(sorted(PROFILE_SECTIONS)) or '(none configured)'
+        parser.error(
+            f"invalid --profile {args.profile!r}; choose auto, none, or one of: {available}; "
+            "configure profile_sections in local-profile.json"
+        )
+    global REPOMAP, STATIC_PYTHON, STATIC_ROOT, PROTOCOL_FILE, REALITY_PROFILE_FILE
     if args.repomap is not None:
         REPOMAP = args.repomap.expanduser()
     if args.static_python is not None:
         STATIC_PYTHON = args.static_python.expanduser()
     if args.static_root is not None:
         STATIC_ROOT = args.static_root.expanduser()
+    if args.protocol_file is not None:
+        PROTOCOL_FILE = args.protocol_file.expanduser()
+    if args.profile_file is not None:
+        REALITY_PROFILE_FILE = args.profile_file.expanduser()
     repo, out = args.repo.expanduser().resolve(), args.out.expanduser().resolve()
     try:
         root = Path(text(git(repo, 'rev-parse', '--show-toplevel')).strip()).resolve()
@@ -313,13 +991,38 @@ def main(argv=None):
                 gate, reason = 'REJECT_STATIC_EXIT2', static['summary']
         for name, content in [('architecture.md', arch), ('topology.md', topo), ('neighborhood.md', neighbors)]:
             (out / name).write_text(content, encoding='utf-8')
-        manifest = {'base_sha': base, 'head_sha': head, 'merge_base': merge, 'mode': args.mode,
-                    'gate': gate, 'gate_reason': reason, 'level_hint': level_hint(rows, stats),
-                    'stats': stats, 'changed_files': rows, 'static_review': static,
-                    'artifacts': {n: str(out / n) for n in ('manifest.json', 'review-pack.md', 'diff.patch',
-                                                         'architecture.md', 'topology.md', 'neighborhood.md')}}
+        cls = classify_rows(rows)
+        hint = level_hint(rows, stats, args.mode)
+        effective_level = hint['level'].split()[0] if args.level == 'auto' else args.level
+        protocol_full = load_protocol(args.role, PROTOCOL_FILE)
+        profile_full = load_reality_profile(REALITY_PROFILE_FILE, args.role, args.profile, repo)
+        manifest = {
+            'base_sha': base, 'head_sha': head, 'merge_base': merge, 'mode': args.mode,
+            'gate': gate, 'gate_reason': reason,
+            'effective_level': effective_level,
+            'role': args.role,
+            'profile': profile_full.get('profile', 'none'),
+            'prod_files_count': cls['prod_files_count'],
+            'prod_added': cls['prod_added'],
+            'prod_deleted': cls['prod_deleted'],
+            'test_files_count': cls['test_files_count'],
+            'doc_files_count': cls['doc_files_count'],
+            'test_only': cls['test_only'],
+            'doc_only': cls['doc_only'],
+            'pure_delete': cls['pure_delete'],
+            'level_hint': hint,
+            'stats': stats,
+            'changed_files': rows,
+            'static_review': static,
+            'protocol': _anchors_meta(protocol_full),
+            'reality_profile': _profile_meta(profile_full),
+            'artifacts': {n: str(out / n) for n in ('manifest.json', 'review-pack.md', 'diff.patch',
+                                                 'architecture.md', 'topology.md', 'neighborhood.md')},
+        }
         (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        (out / 'review-pack.md').write_text(render_pack(manifest, out, arch, topo, neighbors), encoding='utf-8')
+        (out / 'review-pack.md').write_text(
+            render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full),
+            encoding='utf-8')
         print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
         return 0 if gate == 'PASS' else 2
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
