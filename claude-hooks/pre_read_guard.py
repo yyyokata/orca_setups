@@ -31,6 +31,13 @@ import os
 import re
 import stat
 import sys
+import time
+
+def _tel(action, saved=0, code=0):
+    try:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_read_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}, ensure_ascii=False) + "\n")
+    except Exception: pass
 
 SIZE_LIMIT_BYTES = 16384  # 16 KB
 DUP_MIN_BYTES = 6144  # 6 KB
@@ -337,6 +344,7 @@ def _deny(reason: str) -> int:
 
 
 def main() -> int:
+    action, saved = "pass", 0
     try:
         raw = sys.stdin.read()
         if not raw.strip():
@@ -390,6 +398,7 @@ def main() -> int:
         limit = tool_input.get("limit")
         pages = tool_input.get("pages")
         has_slice = offset is not None or limit is not None or pages is not None
+        slice_total_bytes = None
 
         # Size rule: unsliced full reads whose raw size or rendered cat -n
         # estimate exceeds 16KB are denied and must never be recorded as read
@@ -407,6 +416,7 @@ def main() -> int:
                     f"请先用 `rg -n` / `Grep` 定位目标行号，再使用 `Read(file_path=..., offset=<行号>, limit={suggested})` 分段读取"
                     f"（例如查看文件头：`offset=1, limit={suggested}`）。"
                 )
+                action, saved = "block", max(0, st_size - SIZE_LIMIT_BYTES)
                 return _deny(reason)
             if st_size > 0 and not is_binary_file(resolved_path):
                 lines, is_est = count_lines_fast(resolved_path, st_size)
@@ -420,6 +430,7 @@ def main() -> int:
                         f"请先用 `rg -n` / `Grep` 定位目标行号，再使用 `Read(file_path=..., offset=<行号>, limit={suggested})` 分段读取"
                         f"（例如查看文件头：`offset=1, limit={suggested}`）。"
                     )
+                    action, saved = "block", max(0, rendered_est - SIZE_LIMIT_BYTES)
                     return _deny(reason)
 
         # Slice rule: stream the target line range and deny only when the real
@@ -437,6 +448,7 @@ def main() -> int:
                     status, lines_read, total_bytes, max_fit = measure_slice(
                         resolved_path, start_line, max_lines
                     )
+                    slice_total_bytes = total_bytes
                     if status == "deny" and not is_binary_file(resolved_path):
                         avg_width = max(1, total_bytes // max(1, lines_read))
                         suggested = max(1, min(max_fit, max_lines - 1))
@@ -451,6 +463,8 @@ def main() -> int:
                             f"平均约 {avg_width:,} B/行）。请缩小切片，例如 "
                             f"`Read(file_path=..., offset={start_line}, limit={suggested})`。"
                         )
+                        est_slice_bytes = min(st_size, avg_width * max_lines)
+                        action, saved = "bound", max(0, est_slice_bytes - SIZE_LIMIT_BYTES)
                         return _deny(reason)
 
         # Duplicate-read rule: unchanged files > 6KB read again in the same
@@ -466,6 +480,7 @@ def main() -> int:
                             f"[pre_read_guard] 拦截同会话重复读取：`{base}` 大小 {st_size:,} B，"
                             f"{DUP_DENY_HINT}。"
                         )
+                        action, saved = "block", (slice_total_bytes if has_slice and slice_total_bytes is not None else st_size)
                         return _deny(reason)
 
         print("{}")
@@ -473,6 +488,8 @@ def main() -> int:
     except Exception:
         print("{}")
         return 0
+    finally:
+        _tel(action, saved)
 
 
 if __name__ == "__main__":

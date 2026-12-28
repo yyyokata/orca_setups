@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-token 6-hour Orca sub-chat cleanup + stalled-loop scan cron gate.
+"""Zero-token 6-hour Orca sub-chat cleanup cron gate.
 
 
 Features:
   - Explicit cron-safe PATH & ORCA_CLI_COMMAND setup
   - Non-blocking flock re-entrancy guard
-  - Runs detect_stalled_loops.py; alerts planner (--chat new --type handoff) when findingCount >= 1
-    and automatically protects all chats referenced in findings
   - Enforces 5 hard protection redlines with strict fail-safe on CLI/JSON parse errors
-  - Enforces cleanup rules (periodic/one-shot runs, bot notify/cron >=30m, collab/sync >=15m, idle >24h)
+  - Enforces cleanup rules (periodic/one-shot runs, bot notify/cron >=30m, cross-bot handoff / project sub-chat / collab / sync >=15m, idle >24h)
   - Removes expired disabled --once automations after >=24h grace, protecting enabled/recurring/Stage2
     registry/active-run entries; corrupt registry fails closed
   - Tracks first_refused_at for refused chats in live state and auto-clears on close/recovery
@@ -27,6 +25,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -66,7 +65,6 @@ DEFAULT_STATE_FILE = os.environ.get(
     "ORCA_CLEANUP_STATE",
     str(_CFG.get("state_file") or os.path.join(ORCA_ROOT, "state", "cron-cleanup-state.json")),
 )
-DEFAULT_STALLED_DEDUPE_FILE = "/tmp/orca-cron-stalled-dedupe.json"
 CLAUDE_PROJECTS_DIR = os.environ.get("CLAUDE_PROJECTS_DIR") or str(
     _COLLECT_CFG.get("claude_projects_dir") or os.path.join(HOME, ".claude", "projects")
 )
@@ -74,6 +72,7 @@ AGENT_SESSION_DB = os.environ.get("ORCA_AGENT_SESSION_DB") or str(
     _COLLECT_CFG.get("agent_session_db") or _CFG.get("agent_session_db") or os.path.join(ORCA_ROOT, "agent-session-domain.db")
 )
 PROFILE_STATE_DB = os.environ.get("ORCA_PROFILE_STATE_DB") or str(_CFG.get("profile_state_db") or os.path.join(ORCA_ROOT, "profiles", "local-default", "profile-state.db"))
+ORCHESTRATION_DB = os.environ.get("ORCA_ORCHESTRATION_DB") or str(_CFG.get("orchestration_db") or os.path.join(ORCA_ROOT, "orchestration.db"))
 BOT_SESSION_PROJECTS: dict[str, str] = {}
 for _src in (_COLLECT_CFG, _PROFILE.get("stage1") if isinstance(_PROFILE.get("stage1"), dict) else {}):
     for _row in (_src.get("bot_dirs") or []):
@@ -82,11 +81,6 @@ for _src in (_COLLECT_CFG, _PROFILE.get("stage1") if isinstance(_PROFILE.get("st
             _proj = str(_row[2]) if len(_row) >= 3 else re.sub(r"[^A-Za-z0-9]", "-", str(_row[1]))
             if _label and _proj:
                 BOT_SESSION_PROJECTS[_label] = _proj
-STALLED_DEDUPE_WINDOW_S = 20 * 60
-STALL_SCRIPT = os.environ.get(
-    "STALL_DETECTOR_SCRIPT",
-    str(_CFG.get("stall_script") or os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")),
-)
 SOURCE_TAG = str(_CFG.get("source_tag") or "cron_cleanup_chats.py")
 ORCA_FROM_HANDLE = "cron-cleanup-gate"
 
@@ -139,6 +133,14 @@ ONE_SHOT_OR_SHELL_RUN_RE = re.compile(
 TIER_TAG_RE = re.compile(r"\[(?:tier|review):[^\]]+\]", re.IGNORECASE)
 _BOT_PREFIX_NAMES = [str(x) for x in (_CFG.get("bot_prefix_names") or ["utility", "planner", "lead", "worker", "your owner's agent"])]
 BOT_PREFIX_RE = re.compile(r"^(?:" + "|".join(re.escape(x) for x in _BOT_PREFIX_NAMES) + r")\s*:\s*", re.IGNORECASE)
+_BOT_HANDOFF_NAMES = [str(x) for x in dict.fromkeys(list(_BOTS_MAP.values()) + _BOT_PREFIX_NAMES + DEFAULT_BOTS) if x and x != "your owner's agent"]
+BOT_HANDOFF_PREFIX_RE = re.compile(r"^(" + "|".join(re.escape(x) for x in _BOT_HANDOFF_NAMES) + r")\s*[:：]\s*", re.IGNORECASE)
+REVIEW_TAG_RE = re.compile(r"\[review\s*:", re.IGNORECASE)
+AGENT_MAIL_RE = re.compile(r"^────\s*From:\s*(?:ORCA_SESSION_ID|STRUCTWORKER_)", re.IGNORECASE)
+OWNER_AGENT_PREFIX = "your owner's agent"
+BRIDGE_CHAT_PREFIX = "fei" + "shu-bridge:"
+BRIDGE_SENDER_ADDRESS = "fei" + "shu-bridge"
+HOUSEKEEPING_TEXT_PREFIXES = ("Tidy-up: tidy your memory", "Look around: find what is waiting", "[长会话轻提醒]")
 _UTILITY_BOT_NAME = str(_BOTS_MAP.get("utility") or "utility")
 _NOTIFY_PREFIX_NAMES = [
     str(x)
@@ -171,7 +173,6 @@ BOT_SYNC_KEYWORDS = (
 OWNER_BOTS = set(str(x) for x in (_CFG.get("owner_bots") or ["utility", "planner"]))
 INTERNAL_COLLAB_BOTS = set(str(x) for x in (_CFG.get("internal_collab_bots") or ["lead", "worker"]))
 PLANNER_BOT = str(_BOTS_MAP.get("planner") or "planner")
-PLANNER_ADDR = f"bot:{PLANNER_BOT}"
 OWNER_PROSE_HINTS = ("我", "你", "一下", "么", "吗", "？", "?", "吧", "说来", "好奇", "刚才", "咱们")
 
 
@@ -238,25 +239,6 @@ def parse_orca_json_output(rc: int, stdout: str, stderr: str, label: str) -> dic
     if not isinstance(result, dict):
         raise RuntimeError(f"{label} missing result object")
     return result
-
-
-def parse_stalled_output(rc: int, stdout: str, stderr: str) -> dict[str, Any]:
-    if rc != 0:
-        raise RuntimeError(
-            f"detect_stalled_loops.py failed (rc={rc}): {(stderr or stdout).strip()[:300]}"
-        )
-    if not stdout or not stdout.strip():
-        raise RuntimeError("detect_stalled_loops.py returned empty stdout")
-    try:
-        data = json.loads(stdout)
-    except Exception as exc:
-        raise RuntimeError(f"detect_stalled_loops.py invalid JSON: {exc}") from exc
-    if not isinstance(data, dict) or data.get("ok") is not True:
-        raise RuntimeError("detect_stalled_loops.py returned ok != true")
-    findings = data.get("findings")
-    if not isinstance(findings, list):
-        raise RuntimeError("detect_stalled_loops.py missing findings list")
-    return data
 
 
 PARENT_SESSION_RE = re.compile(r"structured-agent-session-([0-9a-f-]{36})", re.IGNORECASE)
@@ -633,6 +615,85 @@ def is_fast_notify_chat(title: str) -> bool:
     return bool(FAST_NOTIFY_PREFIX_RE.match((title or "").strip()))
 
 
+def is_cross_bot_handoff_title(bot: str, title: str) -> bool:
+    m = BOT_HANDOFF_PREFIX_RE.match((title or "").strip())
+    return bool(m and m.group(1).strip().lower() != (bot or "").strip().lower())
+
+
+def is_project_subchat_chat(title: str, last_asked: str = "") -> bool:
+    t = (title or "").strip()
+    if not t or t.lower().startswith(OWNER_AGENT_PREFIX) or t.lower().startswith(BRIDGE_CHAT_PREFIX):
+        return False
+    if REVIEW_TAG_RE.search(t) or ITEM_REF_RE.search(t):
+        return True
+    return bool(AGENT_MAIL_RE.match((last_asked or "").strip()))
+
+
+def _is_bridge_sender(sender: Any) -> bool:
+    if not isinstance(sender, dict):
+        return False
+    party = sender.get("party") if isinstance(sender.get("party"), dict) else {}
+    return any(str(v or "").strip().lower().startswith(BRIDGE_SENDER_ADDRESS)
+               for v in (sender.get("name"), party.get("address"), party.get("terminalHandle")))
+
+
+def _journal_message_kind(body: Any) -> str:
+    if not isinstance(body, dict):
+        return "invalid"
+    blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else []
+    text = " ".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict)).strip()
+    if body.get("origin") == "restart-continuation" or any(text.startswith(p) for p in HOUSEKEEPING_TEXT_PREFIXES):
+        return "housekeeping"
+    if body.get("typedBy"):
+        return "human"
+    fr = body.get("from")
+    if isinstance(fr, dict) and fr.get("kind") == "agent":
+        senders = fr.get("senders") if isinstance(fr.get("senders"), list) else []
+        if not senders:
+            return "unknown"
+        return "human" if any(_is_bridge_sender(s) for s in senders) else "bot_agent"
+    if body.get("origin") == "automation-run" or body.get("automationRun"):
+        return "automation"
+    return "unknown"
+
+
+def _is_bot_initiated_by_journal(bodies: list[Any]) -> bool:
+    kinds = [_journal_message_kind(b) for b in bodies]
+    if not kinds or any(k in ("human", "invalid") for k in kinds):
+        return False
+    non = [k for k in kinds if k != "housekeeping"]
+    return bool(non) and non[0] in ("bot_agent", "automation") and all(k in ("bot_agent", "automation") for k in non)
+
+
+def load_bot_initiated_chat_ids(
+    chats: list[dict[str, Any]], *, session_db_path: str | None = None, orch_db_path: str | None = None, profile_db_path: str | None = None
+) -> set[str]:
+    """Read-only: chat IDs whose native journal first non-housekeeping input is Bot/Agent/Automation with no human participation."""
+    cids = list(dict.fromkeys(str(c.get("id") or "").strip() for c in chats
+                              if isinstance(c, dict) and c.get("id") and not c.get("closed")))
+    cids = [c for c in cids if c]
+    if not cids:
+        return set()
+    rows_by_sid: dict[str, list[Any]] = {}
+    try:
+        for i in range(0, len(cids), 400):
+            batch = cids[i:i + 400]
+            ph = ",".join("?" * len(batch))
+            rows = _sqlite_rows(session_db_path or AGENT_SESSION_DB,
+                f"SELECT session_id, payload_json FROM journal_items WHERE hidden=0 AND kind='message' AND message_role='user' AND session_id IN ({ph}) ORDER BY session_id, sequence, sequence_index, ordinal",
+                tuple(batch))
+            for sid, pj in rows:
+                try:
+                    parsed = json.loads(pj)
+                    body = parsed.get("body") if isinstance(parsed, dict) else None
+                except Exception:
+                    body = None
+                rows_by_sid.setdefault(str(sid), []).append(body)
+    except Exception:
+        return set()
+    return {cid for cid in cids if _is_bot_initiated_by_journal(rows_by_sid.get(cid, []))}
+
+
 def is_excluded_from_text_item_protection(title: str) -> bool:
     """Periodic/one-shot runs, one-way bot/cron notifications, sync & tmp chats never get text-based item protection."""
     t = (title or "").strip()
@@ -804,15 +865,16 @@ def classify_bot_chats(
     person_session_ids: set[str],
     automation_session_ids: set[str],
     targeted_auto_chat_ids: set[str],
-    stalled_chat_ids: set[str],
     all_open_item_numbers: set[int],
     enabled_recurring_auto_bases: set[str] | None = None,
     self_session_id: str = "",
     broadcast_state_chat_id: str = "", broadcast_state_created_ms: int = 0,
     broadcast_meta: dict[str, dict[str, Any]] | None = None, broadcast_guard_fail_closed: bool = False,
+    bot_initiated_chat_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Classify all non-closed chats of a bot into protected / kept / close candidates."""
     open_chats = [c for c in chats if isinstance(c, dict) and not c.get("closed")]
+    initiated_ids = bot_initiated_chat_ids or set()
     chats_by_id = {str(c.get("id") or ""): c for c in open_chats if c.get("id")}
     item_index = build_open_item_index(bot, items, all_open_item_numbers, chats_by_id)
 
@@ -878,9 +940,7 @@ def classify_bot_chats(
             reasons.append("active_under_5m")
         if cid in targeted_auto_chat_ids:
             reasons.append("automation_target")
-        # Redline 4: Stalled alert or open Item
-        if cid in stalled_chat_ids:
-            reasons.append("stalled_alert")
+        # Redline 4: Open Item
         item_reason = match_open_item_reason(bot, c, item_index, age_ms=age_ms)
         if item_reason:
             reasons.append(item_reason)
@@ -918,12 +978,16 @@ def classify_bot_chats(
             if age_ms >= ONE_SHOT_RUN_IDLE_MS:
                 close_rule = "rule1_inactive_or_oneshot_run_30m"
         elif cid not in active_latest_periodic_ids:
-            if is_sync_or_tmp and age_ms >= BOT_COLLAB_IDLE_MS:
+            if is_sync_or_tmp and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
                 close_rule = "rule2_bot_sync_or_tmp_15m"
             elif is_fast_notify:
                 if age_ms >= FAST_NOTIFY_IDLE_MS:
                     close_rule = "rule2_bot_notify_or_cron_30m"
-            elif bot in INTERNAL_COLLAB_BOTS and age_ms >= BOT_COLLAB_IDLE_MS:
+            elif is_cross_bot_handoff_title(bot, title) and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
+                close_rule = "rule2_bot_cross_bot_or_project_15m"
+            elif is_project_subchat_chat(title, str(c.get("lastAsked") or "")) and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
+                close_rule = "rule2_bot_cross_bot_or_project_15m"
+            elif bot in INTERNAL_COLLAB_BOTS and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
                 close_rule = "rule2_bot_internal_collab_15m"
 
         if close_rule is None and age_ms > GENERAL_IDLE_MS:
@@ -965,53 +1029,6 @@ def classify_bot_chats(
         "kept": kept,
         "candidates": candidates,
     }
-
-
-def format_stalled_alert_body(report: dict[str, Any], source_tag: str, now_str: str) -> str:
-    findings = report.get("findings") or []
-    lines = [
-        f"来源：`{source_tag}`",
-        f"扫描时间：{now_str}（Asia/Shanghai）",
-        f"扫描 Waiting Item 数：{report.get('scannedWaitingItems', 0)}，命中异常数：{len(findings)}",
-        "",
-        f"以下为 0-Token 空转死锁 / 守护异常扫描命中的结构化明细，请{PLANNER_BOT}介入核查并解锁（本脚本严格只读，未改代码、未删任务，且已自动保护所有命中会话不予清理）：",
-        "",
-    ]
-    for idx, f in enumerate(findings, 1):
-        timers = f.get("activeTimers") or []
-        timer_str = ", ".join(
-            f"{t.get('id', '')[:8]}({t.get('name', '')})" if isinstance(t, dict) else str(t)
-            for t in timers
-        ) or "(none)"
-        evidence_parts = []
-        if f.get("reason"):
-            evidence_parts.append(str(f["reason"]))
-        if f.get("recentAutoLinks") is not None:
-            evidence_parts.append(f"recentAutoLinks={f['recentAutoLinks']}")
-        if f.get("recentStagnantComments") is not None:
-            evidence_parts.append(f"recentStagnantComments={f['recentStagnantComments']}")
-        if f.get("daemon"):
-            evidence_parts.append(f"daemon={f['daemon']}")
-        if f.get("channel"):
-            evidence_parts.append(f"channel={f['channel']}")
-        if f.get("pids"):
-            evidence_parts.append(f"pids={f['pids']}")
-
-        lines.extend(
-            [
-                f"### 命中 {idx}",
-                f"- bot: `{f.get('bot')}`",
-                f"- item: `{f.get('item')}`",
-                f"- title: {f.get('title')}",
-                f"- chatId: `{f.get('chatId') or ''}`",
-                f"- rule: `{f.get('rule')}`",
-                f"- activeTimers: {timer_str}",
-                f"- waitText: {f.get('waitText') or '(none)'}",
-                f"- 证据摘要: {'; '.join(evidence_parts) or '(none)'}",
-                "",
-            ]
-        )
-    return "\n".join(lines).strip() + "\n"
 
 
 def send_handoff(
@@ -1125,39 +1142,6 @@ def close_chats_batched(
             }
         )
     return results
-
-
-def filter_new_stalled_findings(
-    findings: list[dict[str, Any]],
-    dedupe_file: str | None,
-    now_s: float,
-    record: bool,
-) -> list[dict[str, Any]]:
-    if not dedupe_file or not findings:
-        return findings
-    seen: dict[str, float] = {}
-    try:
-        if os.path.exists(dedupe_file):
-            with open(dedupe_file, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if isinstance(raw, dict):
-                seen = {k: float(v) for k, v in raw.items() if now_s - float(v) < STALLED_DEDUPE_WINDOW_S}
-    except Exception:
-        seen = {}
-    fresh: list[dict[str, Any]] = []
-    for f in findings:
-        fp = f"{f.get('bot')}|{f.get('item')}|{f.get('rule')}|{str(f.get('waitText') or '')[:80]}"
-        if fp not in seen:
-            fresh.append(f)
-            if record:
-                seen[fp] = now_s
-    if record and fresh:
-        try:
-            with open(dedupe_file, "w", encoding="utf-8") as fh:
-                json.dump(seen, fh, ensure_ascii=False)
-        except Exception:
-            pass
-    return fresh
 
 
 def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
@@ -1378,12 +1362,33 @@ def _open_orca_sqlite_ro(path: str):
     return con
 
 
+def _sqlite_rows_node(path: str, sql: str, args: tuple = ()) -> list[tuple]:
+    node = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/bin/node")
+    code = ("const{DatabaseSync}=require('node:sqlite');const fs=require('fs');"
+            "const d=JSON.parse(fs.readFileSync(0,'utf8'));"
+            "const db=new DatabaseSync(d.p,{readOnly:true});"
+            "try{db.exec('PRAGMA busy_timeout=2000');}catch(e){}"
+            "const rows=db.prepare(d.q).all(...d.a);db.close();"
+            "process.stdout.write(JSON.stringify(rows.map(r=>Object.values(r))));")
+    proc = subprocess.run([node, "-e", code], input=json.dumps({"p": path, "q": sql, "a": list(args)}),
+                          capture_output=True, text=True, timeout=5)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "node sqlite failed").strip()[:300])
+    return [tuple(r) for r in json.loads(proc.stdout or "[]")]
+
+
 def _sqlite_rows(path: str, sql: str, args: tuple = ()) -> list[tuple]:
-    con = _open_orca_sqlite_ro(path)
     try:
-        return con.execute(sql, args).fetchall()
-    finally:
-        con.close()
+        con = _open_orca_sqlite_ro(path)
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+    except Exception as exc:
+        try:
+            return _sqlite_rows_node(path, sql, args)
+        except Exception:
+            raise exc
 
 
 def load_broadcast_chat_metadata(
@@ -1722,7 +1727,6 @@ def execute_cleanup(
     live: bool,
     now_ms: int | None = None,
     env: dict[str, str] | None = None,
-    dedupe_file: str | None = None,
     state_file: str | None = None,
     stage2_registry_file: str | None = None,
     broadcast_state_file: str | None = None, session_db_path: str | None = None, profile_db_path: str | None = None,
@@ -1742,10 +1746,6 @@ def execute_cleanup(
         "mode": "live" if live else "dry-run",
         "timestamp": now_str,
         "source": SOURCE_TAG,
-        "stalledFindings": 0,
-        "stalledAlertSent": False,
-        "stalledAlertDeduped": False,
-        "stalledAlertPreview": None,
         "errors": [],
         "warnings": [],
         "bots": {},
@@ -1770,57 +1770,7 @@ def execute_cleanup(
         "reminderSuppressed": "",
     }
 
-    # 1. Run detect_stalled_loops.py (fail-safe: abort cleanup if scan fails)
-    stalled_chat_ids: set[str] = set()
-    stalled_report: dict[str, Any] | None = None
-    rc, out, err = cmd_runner([sys.executable, STALL_SCRIPT], timeout=90, env=run_env)
-    try:
-        stalled_report = parse_stalled_output(rc, out, err)
-        findings = stalled_report.get("findings") or []
-        summary["stalledFindings"] = len(findings)
-        for f in findings:
-            if isinstance(f, dict) and f.get("chatId"):
-                stalled_chat_ids.add(str(f["chatId"]).strip())
-    except Exception as exc:
-        summary["ok"] = False
-        summary["errors"].append(f"stalled_scan: {exc}")
-        return summary
-
-    # 1b. Alert planner if findingCount >= 1 (with optional 20m identical-finding dedupe)
-    if summary["stalledFindings"] >= 1 and stalled_report is not None:
-        fresh_findings = filter_new_stalled_findings(
-            list(stalled_report.get("findings") or []),
-            dedupe_file,
-            now_ts_ms / 1000.0,
-            record=False,
-        )
-        if not fresh_findings:
-            summary["stalledAlertDeduped"] = True
-        else:
-            report_to_send = dict(stalled_report)
-            report_to_send["findings"] = fresh_findings
-            alert_body = format_stalled_alert_body(report_to_send, SOURCE_TAG, now_str)
-            summary["stalledAlertPreview"] = alert_body
-            if live:
-                sent, detail = send_handoff(
-                    orca_bin,
-                    PLANNER_ADDR,
-                    "空转死锁告警（6h长期巡检）",
-                    alert_body,
-                    new_chat=True,
-                    env=send_env,
-                    cmd_runner=cmd_runner,
-                )
-                summary["stalledAlertSent"] = sent
-                if sent:
-                    filter_new_stalled_findings(
-                        fresh_findings, dedupe_file, now_ts_ms / 1000.0, record=True
-                    )
-                else:
-                    summary["ok"] = False
-                    summary["errors"].append(f"stalled_alert_send: {detail}")
-
-    # 2. Fetch worktree ps --since 24h --json (fail-safe: abort cleanup if failed)
+    # 1. Fetch worktree ps --since 24h --json (fail-safe: abort cleanup if failed)
     rc, out, err = cmd_runner(
         [orca_bin, "worktree", "ps", "--since", "24h", "--json"],
         timeout=45,
@@ -1913,6 +1863,10 @@ def execute_cleanup(
     b_state_chat_id = str(b_state.get("chatId") or "").strip()
     b_state_created_ms = int(b_state["createdAtMs"]) if _is_positive_number(b_state.get("createdAtMs")) else 0
     broadcast_meta, broadcast_fail_closed = load_broadcast_chat_metadata(bot_chats_map, session_db_path=session_db_path, profile_db_path=profile_db_path)
+    bot_initiated_chat_ids = load_bot_initiated_chat_ids(
+        [c for cs in bot_chats_map.values() for c in (cs or []) if isinstance(c, dict)],
+        session_db_path=session_db_path,
+    )
 
     # 4. Classify and optionally close in batches of <=100
     for b in bots:
@@ -1930,11 +1884,11 @@ def execute_cleanup(
             person_session_ids=bot_person_ids,
             automation_session_ids=automation_ids,
             targeted_auto_chat_ids=targeted_auto_chat_ids,
-            stalled_chat_ids=stalled_chat_ids,
             all_open_item_numbers=all_open_item_numbers,
             enabled_recurring_auto_bases=enabled_recurring_auto_bases,
             self_session_id=self_sid,
             broadcast_state_chat_id=b_state_chat_id, broadcast_state_created_ms=b_state_created_ms, broadcast_meta=broadcast_meta, broadcast_guard_fail_closed=broadcast_fail_closed,
+            bot_initiated_chat_ids=bot_initiated_chat_ids,
         )
         candidate_ids = [c["id"] for c in plan["candidates"]]
         summary["totalCandidates"] += len(candidate_ids)
@@ -2155,7 +2109,6 @@ def execute_cleanup(
 def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
     parts = [
         f"[{summary['timestamp']}] [cron_cleanup_chats] mode={summary['mode']} ok={summary['ok']} "
-        f"stalled={summary['stalledFindings']} alert_sent={summary['stalledAlertSent']} "
         f"candidates={summary['totalCandidates']}"
     ]
     for b, info in summary.get("bots", {}).items():
@@ -2283,6 +2236,13 @@ def write_log_if_needed(text: str, log_file: str) -> None:
         f.write(text)
 
 
+def _tel(action: str, code: int = 0) -> None:
+    try:
+        ts = dt.datetime.now().astimezone().isoformat(timespec="seconds"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts, "component": "cron_cleanup_chats", "action": action, "bytes_saved": 0, "exit": int(code)}, ensure_ascii=False) + "\n")
+    except Exception: pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode_group = parser.add_mutually_exclusive_group()
@@ -2315,18 +2275,27 @@ def main() -> int:
         sys.stdout.write(msg)
         if live:
             write_log_if_needed(msg, args.log_file)
+        _tel("skip", 0)
         return 0
 
     try:
-        summary = execute_cleanup(
-            bots=args.bots,
-            live=live,
-            env=env,
-            dedupe_file=DEFAULT_STALLED_DEDUPE_FILE,
-            state_file=args.state_file,
-            stage2_registry_file=args.stage2_registry_file,
-            broadcast_state_file=args.broadcast_state_file,
-        )
+        try:
+            summary = execute_cleanup(
+                bots=args.bots,
+                live=live,
+                env=env,
+                state_file=args.state_file,
+                stage2_registry_file=args.stage2_registry_file,
+                broadcast_state_file=args.broadcast_state_file,
+            )
+        except Exception as exc:
+            now_str = dt.datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+            msg = f"[{now_str}] [cron_cleanup_chats] mode={'live' if live else 'dry-run'} ok=False fatal: {exc}\n"
+            sys.stdout.write(msg)
+            if live:
+                write_log_if_needed(msg, args.log_file)
+            _tel("error", 1)
+            return 1
         log_text = format_log_entry(summary, verbose=args.verbose or (not live))
         if args.json:
             sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
@@ -2334,7 +2303,9 @@ def main() -> int:
             sys.stdout.write(log_text)
         if live:
             write_log_if_needed(log_text, args.log_file)
-        return 0 if summary["ok"] else 1
+        code = 0 if summary["ok"] else 1
+        _tel("dry_run" if not live else ("ok" if summary["ok"] else "error"), code)
+        return code
     finally:
         try:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)

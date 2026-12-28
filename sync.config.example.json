@@ -78,12 +78,7 @@
       ]
     }
   ],
-  "ignore": [
-    {
-      "path": "~/.orca/bots/shared-rules/watch_audit_cost.py",
-      "reason": "One-off private audit script; never published."
-    }
-  ],
+  "ignore": [],
   "files": [
     {
       "name": "shared-rules-docs",
@@ -183,21 +178,13 @@
         "cron_cleanup_chats.py",
         "cron_canary_gate.py",
         "cron_daily_stage1.py",
-        "collect_daily_facts.py",
+        "daily_topdown_report.mjs",
         "calibrate_canary.py",
-        "cron_sync_setups.py",
-        "audit_cron_effectiveness.py"
+        "cron_sync_setups.py"
       ],
       "exclude": [
         "tests/**"
       ]
-    },
-    {
-      "name": "utility-bot-audit-test",
-      "source": "~/.orca/bots/<utility-bot>/scripts/tests/test_audit_cron_effectiveness.py",
-      "target": "ops-scripts/tests/test_audit_cron_effectiveness.py",
-      "kind": "file",
-      "mode": "mirror"
     },
     {
       "name": "utility-bot-tests",

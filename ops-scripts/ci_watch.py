@@ -2453,7 +2453,7 @@ def evaluate_entry(
         extra_fp_payload = {
             "base": curr_fp,
             "extra": {
-                rid: [v.get("state"), v.get("status"), bool(v.get("passed")), bool(v.get("failed"))]
+                rid: [v.get("state"), v.get("status"), bool(v.get("passed")), bool(v.get("failed")), str(v.get("detail") or "")]
                 for rid, v in sorted(extra_statuses.items())
             },
             "require": [
@@ -2539,16 +2539,22 @@ def evaluate_entry(
         }
 
     probe_candidates = analysis["running_required"] + analysis["unknown_required"]
-    probe_result = probe_checks(
-        provider,
-        repo,
-        mr,
-        analysis["source_branch"],
-        sha,
-        probe_candidates,
-        env=env,
-        cmd_runner=cmd_runner,
-    )
+    if not probe_candidates and extra_active:
+        probe_result = {
+            "verdict": "active", "terminal_findings": [], "unknown_findings": [],
+            "active_findings": [
+                {"source": "extra-run", "run_id": v.get("run_id"), "pipeline": v.get("pipeline"), "status": v.get("status"), "detail": v.get("detail"), "url": v.get("url")}
+                for v in extra_active
+            ],
+            "summary": "; ".join(
+                f"{v.get('pipeline') or v.get('run_id') or 'unknown'}={v.get('status') or 'unknown'}"
+                for v in extra_active[:4]
+            ),
+        }
+    else:
+        probe_result = probe_checks(
+            provider, repo, mr, analysis["source_branch"], sha, probe_candidates, env=env, cmd_runner=cmd_runner,
+        )
     probe_summary_text = f"{probe_result['verdict']}: {probe_result['summary']}"
     probe_at_key, probe_summary_key = _probe_state_keys()
     updated["last_probe_check_at"] = now_iso

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-token 4-hour canary calibration + stalled-loop scan cron gate.
+"""Zero-token 4-hour canary calibration cron gate.
 
 
 Features:
   - Explicit cron-safe PATH & ORCA_CLI_COMMAND setup
   - Non-blocking flock re-entrancy guard
-  - Runs calibrate_canary.py and detect_stalled_loops.py
-  - Alerts planner (--chat new --type handoff) when findingCount >= 1
+  - Runs calibrate_canary.py
   - Evaluates the 4 canary alert categories:
       1) Rollback redlines: 4h cache hit <90% (calls >=50), or any (model, effort) error rate >3% (calls >=20)
       2) G1-G4 promotion thresholds reached (deduplicated against patrol: tags)
@@ -57,20 +56,12 @@ DEFAULT_LOG_FILE = os.environ.get(
     str(_CFG.get("log_file") or os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-canary.log")),
 )
 DEFAULT_LOCK_FILE = "/tmp/orca-cron-canary-gate.lock"
-DEFAULT_STALLED_DEDUPE_FILE = "/tmp/orca-cron-stalled-dedupe.json"
-STALLED_DEDUPE_WINDOW_S = 20 * 60
 CALIBRATE_SCRIPT = os.environ.get(
     "CALIBRATE_CANARY_SCRIPT",
     str(_CFG.get("calibrate_script") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibrate_canary.py")),
 )
-STALL_SCRIPT = os.environ.get(
-    "STALL_DETECTOR_SCRIPT",
-    str(_CFG.get("stall_script") or os.path.join(ORCA_ROOT, "bots", "patrol", "scripts", "detect_stalled_loops.py")),
-)
 SOURCE_TAG = str(_CFG.get("source_tag") or "cron_canary_gate.py")
-PLANNER_BOT = str(_BOTS_MAP.get("planner") or "planner")
 UTILITY_BOT = str(_BOTS_MAP.get("utility") or "utility")
-PLANNER_ADDR = f"bot:{PLANNER_BOT}"
 UTILITY_ADDR = f"bot:{UTILITY_BOT}"
 PRIMARY_POOL_MATCH = str(_CFG.get("primary_pool_match") or "primary-pool")
 METRIC_KEY = str(_CFG.get("metric_key") or "primaryPoolUsd4h")
@@ -184,24 +175,6 @@ def run_cmd_default(
         return proc.returncode, proc.stdout, proc.stderr
     except Exception as exc:
         return -1, "", str(exc)
-
-
-def parse_stalled_output(rc: int, stdout: str, stderr: str) -> dict[str, Any]:
-    if rc != 0:
-        raise RuntimeError(
-            f"detect_stalled_loops.py failed (rc={rc}): {(stderr or stdout).strip()[:300]}"
-        )
-    if not stdout or not stdout.strip():
-        raise RuntimeError("detect_stalled_loops.py returned empty stdout")
-    try:
-        data = json.loads(stdout)
-    except Exception as exc:
-        raise RuntimeError(f"detect_stalled_loops.py invalid JSON: {exc}") from exc
-    if not isinstance(data, dict) or data.get("ok") is not True:
-        raise RuntimeError("detect_stalled_loops.py returned ok != true")
-    if not isinstance(data.get("findings"), list):
-        raise RuntimeError("detect_stalled_loops.py missing findings list")
-    return data
 
 
 def parse_canary_output(stdout: str) -> dict[str, Any]:
@@ -414,63 +387,15 @@ def evaluate_canary_redlines(
     return triggers
 
 
-def format_stalled_alert_body(report: dict[str, Any], source_tag: str, now_str: str) -> str:
-    findings = report.get("findings") or []
-    lines = [
-        f"来源：`{source_tag}`",
-        f"扫描时间：{now_str}（Asia/Shanghai）",
-        f"扫描 Waiting Item 数：{report.get('scannedWaitingItems', 0)}，命中异常数：{len(findings)}",
-        "",
-        f"以下为 4h 灰度校正门控顺带检出的 0-Token 空转死锁 / 守护异常明细，请{PLANNER_BOT}介入核查并解锁（本脚本严格只读，未改代码、未删任务）：",
-        "",
-    ]
-    for idx, f in enumerate(findings, 1):
-        timers = f.get("activeTimers") or []
-        timer_str = ", ".join(
-            f"{t.get('id', '')[:8]}({t.get('name', '')})" if isinstance(t, dict) else str(t)
-            for t in timers
-        ) or "(none)"
-        evidence_parts = []
-        if f.get("reason"):
-            evidence_parts.append(str(f["reason"]))
-        if f.get("recentAutoLinks") is not None:
-            evidence_parts.append(f"recentAutoLinks={f['recentAutoLinks']}")
-        if f.get("recentStagnantComments") is not None:
-            evidence_parts.append(f"recentStagnantComments={f['recentStagnantComments']}")
-        if f.get("daemon"):
-            evidence_parts.append(f"daemon={f['daemon']}")
-        if f.get("channel"):
-            evidence_parts.append(f"channel={f['channel']}")
-        if f.get("pids"):
-            evidence_parts.append(f"pids={f['pids']}")
-
-        lines.extend(
-            [
-                f"### 命中 {idx}",
-                f"- bot: `{f.get('bot')}`",
-                f"- item: `{f.get('item')}`",
-                f"- title: {f.get('title')}",
-                f"- chatId: `{f.get('chatId') or ''}`",
-                f"- rule: `{f.get('rule')}`",
-                f"- activeTimers: {timer_str}",
-                f"- waitText: {f.get('waitText') or '(none)'}",
-                f"- 证据摘要: {'; '.join(evidence_parts) or '(none)'}",
-                "",
-            ]
-        )
-    return "\n".join(lines).strip() + "\n"
-
-
 def format_canary_alert_body(
     metrics: dict[str, Any],
     triggers: list[dict[str, str]],
-    stalled_count: int,
     now_str: str,
 ) -> str:
     primary_str = f"${metrics[METRIC_KEY]:.2f}" if metrics.get(METRIC_KEY) is not None else "N/A"
     lines = [
         f"来源：`{SOURCE_TAG}` · 时间：{now_str} CST",
-        f"近 4h 概览：calls={metrics['windowCalls']} · cache_hit={metrics['overallHitPct']:.2f}% · {SPEND_LABEL}={primary_str} · 空转异常={stalled_count}",
+        f"近 4h 概览：calls={metrics['windowCalls']} · cache_hit={metrics['overallHitPct']:.2f}% · {SPEND_LABEL}={primary_str}",
         "",
         "命中红线：",
     ]
@@ -542,45 +467,11 @@ def send_handoff(
             pass
 
 
-def filter_new_stalled_findings(
-    findings: list[dict[str, Any]],
-    dedupe_file: str | None,
-    now_s: float,
-    record: bool,
-) -> list[dict[str, Any]]:
-    if not dedupe_file or not findings:
-        return findings
-    seen: dict[str, float] = {}
-    try:
-        if os.path.exists(dedupe_file):
-            with open(dedupe_file, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if isinstance(raw, dict):
-                seen = {k: float(v) for k, v in raw.items() if now_s - float(v) < STALLED_DEDUPE_WINDOW_S}
-    except Exception:
-        seen = {}
-    fresh: list[dict[str, Any]] = []
-    for f in findings:
-        fp = f"{f.get('bot')}|{f.get('item')}|{f.get('rule')}|{str(f.get('waitText') or '')[:80]}"
-        if fp not in seen:
-            fresh.append(f)
-            if record:
-                seen[fp] = now_s
-    if record and fresh:
-        try:
-            with open(dedupe_file, "w", encoding="utf-8") as fh:
-                json.dump(seen, fh, ensure_ascii=False)
-        except Exception:
-            pass
-    return fresh
-
-
 def execute_canary_gate(
     *,
     live: bool,
     now_cst: dt.datetime | None = None,
     env: dict[str, str] | None = None,
-    dedupe_file: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> dict[str, Any]:
     run_env = env if env is not None else build_cron_env(strip_session_id=True)
@@ -593,10 +484,6 @@ def execute_canary_gate(
         "mode": "live" if live else "dry-run",
         "timestamp": now_str,
         "source": SOURCE_TAG,
-        "stalledFindings": 0,
-        "stalledAlertSent": False,
-        "stalledAlertDeduped": False,
-        "stalledAlertPreview": None,
         "canaryTriggers": [],
         "canaryAlertSent": False,
         "canaryAlertPreview": None,
@@ -604,46 +491,7 @@ def execute_canary_gate(
         "errors": [],
     }
 
-    # 1. Run detect_stalled_loops.py
-    rc_s, out_s, err_s = cmd_runner([sys.executable, STALL_SCRIPT], timeout=90, env=run_env)
-    try:
-        stalled_report = parse_stalled_output(rc_s, out_s, err_s)
-        all_findings = list(stalled_report.get("findings") or [])
-        summary["stalledFindings"] = len(all_findings)
-        if summary["stalledFindings"] >= 1:
-            fresh = filter_new_stalled_findings(
-                all_findings, dedupe_file, now_dt.timestamp(), record=False
-            )
-            if not fresh:
-                summary["stalledAlertDeduped"] = True
-            else:
-                report_to_send = dict(stalled_report)
-                report_to_send["findings"] = fresh
-                body = format_stalled_alert_body(report_to_send, SOURCE_TAG, now_str)
-                summary["stalledAlertPreview"] = body
-                if live:
-                    sent, detail = send_handoff(
-                        orca_bin,
-                        PLANNER_ADDR,
-                        "空转死锁告警（4h校正扫描）",
-                        body,
-                        new_chat=True,
-                        env=run_env,
-                        cmd_runner=cmd_runner,
-                    )
-                    summary["stalledAlertSent"] = sent
-                    if sent:
-                        filter_new_stalled_findings(
-                            fresh, dedupe_file, now_dt.timestamp(), record=True
-                        )
-                    else:
-                        summary["ok"] = False
-                        summary["errors"].append(f"stalled_alert_send: {detail}")
-    except Exception as exc:
-        summary["ok"] = False
-        summary["errors"].append(f"stalled_scan: {exc}")
-
-    # 2. Run calibrate_canary.py
+    # 1. Run calibrate_canary.py
     rc_c, out_c, err_c = cmd_runner([sys.executable, CALIBRATE_SCRIPT, *CALIBRATE_ARGS], timeout=90, env=run_env)
     if rc_c != 0:
         summary["ok"] = False
@@ -665,9 +513,7 @@ def execute_canary_gate(
     summary["canaryTriggers"] = triggers
 
     if triggers:
-        alert_body = format_canary_alert_body(
-            metrics, triggers, summary["stalledFindings"], now_str
-        )
+        alert_body = format_canary_alert_body(metrics, triggers, now_str)
         summary["canaryAlertPreview"] = alert_body
         if live:
             sent, detail = send_handoff(
@@ -702,9 +548,7 @@ def format_log_entry(summary: dict[str, Any]) -> str:
         f"[{summary['timestamp']}] [cron_canary_gate] mode={summary['mode']} ok={summary['ok']} "
         f"calls={m.get('windowCalls', 'N/A')} hit={m.get('overallHitPct', 'N/A')}% "
         f"{LOG_METRIC_LABEL}={primary_s} buckets=({bucket_s}) "
-        f"triggers={len(summary.get('canaryTriggers') or [])} canary_alert_sent={summary['canaryAlertSent']} "
-        f"stalled={summary['stalledFindings']} stalled_alert_sent={summary['stalledAlertSent']} "
-        f"stalled_alert_deduped={summary['stalledAlertDeduped']}"
+        f"triggers={len(summary.get('canaryTriggers') or [])} canary_alert_sent={summary['canaryAlertSent']}"
     ]
     for t in summary.get("canaryTriggers") or []:
         lines.append(f"  TRIGGER [{t['category']}]: {t['detail']}")
@@ -725,6 +569,13 @@ def write_log_if_needed(text: str, log_file: str) -> None:
         pass
     with open(log_file, "a", encoding="utf-8") as f:
         f.write(text)
+
+
+def _tel(action: str, code: int = 0) -> None:
+    try:
+        ts = dt.datetime.now().astimezone().isoformat(timespec="seconds"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts, "component": "cron_canary_gate", "action": action, "bytes_saved": 0, "exit": int(code)}, ensure_ascii=False) + "\n")
+    except Exception: pass
 
 
 def main() -> int:
@@ -750,12 +601,20 @@ def main() -> int:
         sys.stdout.write(msg)
         if live:
             write_log_if_needed(msg, args.log_file)
+        _tel("skip", 0)
         return 0
 
     try:
-        summary = execute_canary_gate(
-            live=live, env=env, dedupe_file=DEFAULT_STALLED_DEDUPE_FILE
-        )
+        try:
+            summary = execute_canary_gate(live=live, env=env)
+        except Exception as exc:
+            now_str = dt.datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+            msg = f"[{now_str}] [cron_canary_gate] mode={'live' if live else 'dry-run'} ok=False fatal: {exc}\n"
+            sys.stdout.write(msg)
+            if live:
+                write_log_if_needed(msg, args.log_file)
+            _tel("error", 1)
+            return 1
         log_text = format_log_entry(summary)
         if args.json:
             sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
@@ -763,7 +622,17 @@ def main() -> int:
             sys.stdout.write(log_text)
         if live:
             write_log_if_needed(log_text, args.log_file)
-        return 0 if summary["ok"] else 1
+        code = 0 if summary["ok"] else 1
+        if not live:
+            action = "dry_run"
+        elif not summary["ok"]:
+            action = "error"
+        elif summary.get("canaryAlertSent"):
+            action = "alert"
+        else:
+            action = "ok"
+        _tel(action, code)
+        return code
     finally:
         try:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)

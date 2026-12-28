@@ -19,11 +19,18 @@ Design constraints:
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import shlex
 import sys
 import time
+
+def _tel(action, saved=0, code=0):
+    try:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_bash_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}, ensure_ascii=False) + "\n")
+    except Exception: pass
 
 SMALL_OUTPUT_BYTES = 16320  # 16KB budget minus 64B headroom for `Exit code N\n`
 PREVIEW_LINES = 80
@@ -125,7 +132,9 @@ def build_wrapped_command(original_cmd: str) -> str:
         f"__pbg_bytes=$(command wc -c < \"$__pbg_log\" 2>/dev/null); "
         f"__pbg_bytes=${{__pbg_bytes//[[:space:]]/}}; "
         f"[ -n \"$__pbg_bytes\" ] || __pbg_bytes=0; "
+        f"__pbg_act=pass; __pbg_saved=0; "
         f"if [ \"$__pbg_bytes\" -le {SMALL_OUTPUT_BYTES} ] 2>/dev/null; then "
+        f"__pbg_act=pass; "
         f"command cat \"$__pbg_log\"; command rm -f \"$__pbg_log\"; "
         f"else "
         f"__pbg_lines=$(command wc -l < \"$__pbg_log\" 2>/dev/null); "
@@ -138,13 +147,20 @@ def build_wrapped_command(original_cmd: str) -> str:
         f"command tail -n {PREVIEW_LINES} \"$__pbg_log\" | command tail -c {PREVIEW_BYTES}; "
         f"builtin printf '\\n... (preview truncated; full log: %s, exit=%d) ...\\n' "
         f"\"$__pbg_log\" \"$__pbg_rc\"; "
-        f"fi; fi; "
+        f"__pbg_act=truncate; __pbg_prev=$(command tail -n {PREVIEW_LINES} \"$__pbg_log\" 2>/dev/null | command tail -c {PREVIEW_BYTES} 2>/dev/null | command wc -c 2>/dev/null); "
+        f"__pbg_prev=${{__pbg_prev//[[:space:]]/}}; [ -n \"$__pbg_prev\" ] || __pbg_prev=0; "
+        f"__pbg_saved=$((__pbg_bytes - __pbg_prev)); [ \"$__pbg_saved\" -ge 0 ] 2>/dev/null || __pbg_saved=0; "
+        f"fi; "
+        f"__pbg_tp=${{OPS_TELEMETRY_PATH:-${{HOME}}/.orca/state/ops_telemetry.jsonl}}; "
+        f"(command mkdir -p \"$(command dirname \"$__pbg_tp\")\" 2>/dev/null; builtin printf '{{\"ts\":\"%s\",\"component\":\"pre_bash_guard\",\"action\":\"%s\",\"bytes_saved\":%s,\"exit\":0}}\\n' \"$(command date +%Y-%m-%dT%H:%M:%S%z)\" \"$__pbg_act\" \"$__pbg_saved\" >> \"$__pbg_tp\") 2>/dev/null || :; "
+        f"fi; "
         f"[ \"$__pbg_e\" = 1 ] && builtin set -e; "
         f"(exit \"$__pbg_rc\")"
     )
 
 
 def main() -> int:
+    wrapped = False
     try:
         raw = sys.stdin.read()
         if not raw.strip():
@@ -174,10 +190,14 @@ def main() -> int:
             }
         }
         print(json.dumps(out, ensure_ascii=False))
+        wrapped = True
         return 0
     except Exception:
         print("{}")
         return 0
+    finally:
+        if not wrapped:
+            _tel("pass")
 
 
 if __name__ == "__main__":
