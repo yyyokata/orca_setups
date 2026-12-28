@@ -158,6 +158,38 @@ class ReviewPackTests(unittest.TestCase):
             rc, manifest = self.build(skip=False)
             self.assertEqual((rc, manifest['static_review']['status']), (0, 'skipped'))
 
+    def test_unsupported_symlink_scope(self):
+        skill = self.root / 'skill'
+        for name in ('collect_evidence.py', 'mr_fact_card.py'):
+            path = skill / 'scripts/diff' / name
+            path.parent.mkdir(parents=True, exist_ok=True); path.touch()
+        (self.repo / 'ext').mkdir()
+        (self.repo / 'ext/link').symlink_to('../AGENTS.md')
+        self.write('ext/dir_to_link/a.py', 'x = 1\n')
+        self.commit()
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        with patch.object(pack, 'STATIC_ROOT', skill), patch.object(pack, 'STATIC_PYTHON', Path(sys.executable)):
+            # 1) Untouched baseline symlink + sibling prefix non-match -> PASS with skipped static_review
+            self.write('ext/link_v2/mod.py', 'def f():\n    return 1\n'); self.commit()
+            rc, manifest = self.build(skip=False)
+            self.assertEqual((rc, manifest['gate'], manifest['static_review']['status']), (0, 'PASS', 'skipped'))
+            self.assertEqual(manifest['static_review']['skipped_unsupported'], ['ext/link'])
+            self.assertIn('ext/link', (self.out / 'review-pack.md').read_text())
+            # 2) Direct symlink added in diff -> REJECT_STATIC_EXIT2
+            self.base = self.git('rev-parse', 'HEAD').strip()
+            (self.repo / 'bad.py').symlink_to('ext/link_v2/mod.py'); self.commit()
+            rc, manifest = self.build(skip=False)
+            self.assertEqual((rc, manifest['gate'], manifest['static_review']['exit_code']), (2, 'REJECT_STATIC_EXIT2', 2))
+            self.assertIn('bad.py', manifest['gate_reason'])
+            # 3) Parent dir replaced by symlink while child .py deleted -> REJECT_STATIC_EXIT2
+            self.git('rm', 'bad.py'); self.commit()
+            self.base = self.git('rev-parse', 'HEAD').strip()
+            self.git('rm', 'ext/dir_to_link/a.py')
+            (self.repo / 'ext/dir_to_link').symlink_to('../AGENTS.md'); self.commit()
+            rc, manifest = self.build(skip=False)
+            self.assertEqual((rc, manifest['gate'], manifest['static_review']['exit_code']), (2, 'REJECT_STATIC_EXIT2', 2))
+            self.assertIn('ext/dir_to_link', manifest['gate_reason'])
+
     def test_repomap_timeout_and_failure(self):
         self.write('module.py', 'def clean():\n    pass\n'); self.commit()
         script = self.root / 'map.py'; script.touch()

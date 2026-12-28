@@ -33,13 +33,45 @@ import stat
 import sys
 import time
 
-def _tel(action, saved=0, code=0):
+def _tel(action, saved=0, code=0, tier="", file_bytes=0, extra=0):
     try:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_read_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}, ensure_ascii=False) + "\n")
+        rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_read_guard", "action": action, "bytes_saved": int(saved), "exit": int(code), "tier": tier, "file_bytes": int(file_bytes)}
+        if extra: rec["extra_bytes"] = int(extra)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
 
-SIZE_LIMIT_BYTES = 16384  # 16 KB
+SIZE_LIMIT_BYTES = 16384  # 16 KB (logdata & legacy mode)
+REGULAR_LIMIT_BYTES = 32768  # 32 KB (regular source/config/docs)
+ARTIFACT_LIMIT_BYTES = 98304  # 96 KB (review artifacts & shared rules)
+SHARED_RULES_DIR = os.path.realpath(os.path.expanduser("~/.orca/bots/shared-rules"))
+LOGDATA_BASENAMES = {"evidence.json", "fact-card.json", "evidence-bundle.json", "syntax-inventory.json"}
+LOGDATA_EXTS = {".log", ".jsonl", ".ndjson", ".csv", ".tsv", ".txt", ".xml", ".sql", ".har"}
+JSON_KEEP = {"verdict.json", "manifest.json", "artifact-index.json"}
+ARTIFACT_BASENAMES = {
+    "verdict.json", "manifest.json", "diff.patch", "architecture.md", "topology.md",
+    "neighborhood.md", "call-chain.md", "fact-card.md", "facts.md", "a1-brief.md",
+}
+ARTIFACT_PREFIXES = ("review-pack", "review_bundle", "findings-", "a3_findings", "a4-verdict")
+
+
+def _classify_budget(file_path: str, resolved_path: str) -> tuple[str, int]:
+    if os.environ.get("ORCA_READ_GUARD_MODE") == "legacy":
+        return ("legacy", SIZE_LIMIT_BYTES)
+    bases = (os.path.basename(file_path), os.path.basename(resolved_path))
+    paths = (file_path, resolved_path)
+    ext = os.path.splitext(bases[1])[1].lower()
+    if (any("/tmp/claude-out/" in p or "/static-evidence/" in p for p in paths)
+            or any(b in LOGDATA_BASENAMES for b in bases)
+            or ext in LOGDATA_EXTS
+            or (ext == ".json" and not any(b in JSON_KEEP for b in bases))):
+        return ("logdata", SIZE_LIMIT_BYTES)
+    if (any(b in ARTIFACT_BASENAMES for b in bases)
+            or any(b.startswith(p) and b.endswith(".md") for b in bases for p in ARTIFACT_PREFIXES)
+            or any(b.endswith((".diff", ".patch")) for b in bases)
+            or (resolved_path.startswith(SHARED_RULES_DIR + os.sep) and ext == ".md")):
+        return ("artifact", ARTIFACT_LIMIT_BYTES)
+    return ("regular", REGULAR_LIMIT_BYTES)
 DUP_MIN_BYTES = 6144  # 6 KB
 FAST_LINECOUNT_CAP = 10 * 1024 * 1024  # 10 MB
 STATE_MAX_ENTRIES = 200
@@ -120,9 +152,9 @@ def _line_prefix_len(lineno: int) -> int:
     return len(str(lineno)) + 1
 
 
-def _suggest_slice_limit(path: str) -> int:
-    """Return a limit (<=200) guaranteed to fit the rendered 16KB budget."""
-    status, _lines_read, _total, max_fit = measure_slice(path, 1, READ_DEFAULT_LIMIT)
+def _suggest_slice_limit(path: str, limit_bytes: int = SIZE_LIMIT_BYTES) -> int:
+    """Return a limit (<=200) guaranteed to fit the rendered byte budget."""
+    status, _lines_read, _total, max_fit = measure_slice(path, 1, READ_DEFAULT_LIMIT, limit_bytes)
     return 200 if status == "allow" else max(1, min(max_fit, 200))
 
 
@@ -139,7 +171,7 @@ def _prefix_overhead_upto(lines: int) -> int:
     return total
 
 
-def measure_slice(path: str, start_line: int, max_lines: int):
+def measure_slice(path: str, start_line: int, max_lines: int, limit_bytes: int = SIZE_LIMIT_BYTES):
     """Stream the requested line range and account rendered `cat -n` bytes.
 
     Returns (status, lines_read, total_bytes, max_fit_lines), where status is
@@ -164,11 +196,11 @@ def measure_slice(path: str, start_line: int, max_lines: int):
                 f.seek(-len(parts[remaining_skip]), os.SEEK_CUR)
                 remaining_skip = 0
 
-            first = f.readline(SIZE_LIMIT_BYTES + 1)
+            first = f.readline(limit_bytes + 1)
             if not first:
                 return ("allow", 0, 0, 0)  # offset past EOF
             total = len(first) + _line_prefix_len(start_line)
-            if total > SIZE_LIMIT_BYTES:
+            if total > limit_bytes:
                 # Huge first line (or prefix tips it over budget): do not
                 # exempt a multi-line request. The caller handles limit<=1
                 # without measuring; a multi-line request is denied with a
@@ -179,13 +211,13 @@ def measure_slice(path: str, start_line: int, max_lines: int):
             lines = 1
             max_fit = 1
             while lines < max_lines:
-                budget = SIZE_LIMIT_BYTES - total + 1
+                budget = limit_bytes - total + 1
                 line = f.readline(budget)
                 if not line:
                     break
                 lines += 1
                 total += len(line) + _line_prefix_len(start_line + lines - 1)
-                if total > SIZE_LIMIT_BYTES:
+                if total > limit_bytes:
                     return ("deny", lines, total, max_fit)
                 max_fit = lines
                 if not line.endswith(b"\n"):
@@ -344,7 +376,7 @@ def _deny(reason: str) -> int:
 
 
 def main() -> int:
-    action, saved = "pass", 0
+    action, saved, tier, file_bytes, extra, limit_bytes = "pass", 0, "", 0, 0, SIZE_LIMIT_BYTES
     try:
         raw = sys.stdin.read()
         if not raw.strip():
@@ -393,44 +425,46 @@ def main() -> int:
             return 0
         st_size = st.st_size
         mtime_ns = st.st_mtime_ns
+        tier, limit_bytes = _classify_budget(file_path, resolved_path); file_bytes = st_size
 
         offset = tool_input.get("offset")
         limit = tool_input.get("limit")
         pages = tool_input.get("pages")
         has_slice = offset is not None or limit is not None or pages is not None
         slice_total_bytes = None
+        effective = 0
 
         # Size rule: unsliced full reads whose raw size or rendered cat -n
-        # estimate exceeds 16KB are denied and must never be recorded as read
+        # estimate exceeds the tier budget are denied and must never be recorded as read
         # in the duplicate-read state.
         if not has_slice:
-            if st_size > SIZE_LIMIT_BYTES:
+            if st_size > limit_bytes:
                 if is_binary_file(resolved_path):
                     print("{}")
                     return 0
                 lines, is_est = count_lines_fast(resolved_path, st_size)
                 line_str = f"约 {lines:,} 行" if is_est else f"{lines:,} 行"
-                suggested = _suggest_slice_limit(resolved_path)
+                suggested = _suggest_slice_limit(resolved_path, limit_bytes)
                 reason = (
-                    f"[pre_read_guard] 拦截无切片整读：`{base}` 大小 {st_size:,} B（{line_str}，超过 {SIZE_LIMIT_BYTES:,} B 阈值）。"
+                    f"[pre_read_guard] 拦截无切片整读：`{base}` 大小 {st_size:,} B（{line_str}，超过 {limit_bytes:,} B 阈值）。"
                     f"请先用 `rg -n` / `Grep` 定位目标行号，再使用 `Read(file_path=..., offset=<行号>, limit={suggested})` 分段读取"
                     f"（例如查看文件头：`offset=1, limit={suggested}`）。"
                 )
-                action, saved = "block", max(0, st_size - SIZE_LIMIT_BYTES)
+                action, saved = "block", max(0, st_size - limit_bytes)
                 return _deny(reason)
             if st_size > 0 and not is_binary_file(resolved_path):
                 lines, is_est = count_lines_fast(resolved_path, st_size)
-                rendered_est = st_size + _prefix_overhead_upto(lines)
-                if rendered_est > SIZE_LIMIT_BYTES:
+                rendered_est = st_size + _prefix_overhead_upto(lines); effective = rendered_est
+                if rendered_est > limit_bytes:
                     line_str = f"约 {lines:,} 行" if is_est else f"{lines:,} 行"
-                    suggested = _suggest_slice_limit(resolved_path)
+                    suggested = _suggest_slice_limit(resolved_path, limit_bytes)
                     reason = (
                         f"[pre_read_guard] 拦截无切片整读：`{base}` 大小 {st_size:,} B（{line_str}，"
-                        f"叠加 `cat -n` 行号前缀后约 {rendered_est:,} B，超过 {SIZE_LIMIT_BYTES:,} B 预算）。"
+                        f"叠加 `cat -n` 行号前缀后约 {rendered_est:,} B，超过 {limit_bytes:,} B 预算）。"
                         f"请先用 `rg -n` / `Grep` 定位目标行号，再使用 `Read(file_path=..., offset=<行号>, limit={suggested})` 分段读取"
                         f"（例如查看文件头：`offset=1, limit={suggested}`）。"
                     )
-                    action, saved = "block", max(0, rendered_est - SIZE_LIMIT_BYTES)
+                    action, saved = "block", max(0, rendered_est - limit_bytes)
                     return _deny(reason)
 
         # Slice rule: stream the target line range and deny only when the real
@@ -446,9 +480,9 @@ def main() -> int:
                 if max_lines > 1:
                     start_line = off_val if off_val is not None and off_val > 1 else 1
                     status, lines_read, total_bytes, max_fit = measure_slice(
-                        resolved_path, start_line, max_lines
+                        resolved_path, start_line, max_lines, limit_bytes
                     )
-                    slice_total_bytes = total_bytes
+                    slice_total_bytes = total_bytes; effective = total_bytes
                     if status == "deny" and not is_binary_file(resolved_path):
                         avg_width = max(1, total_bytes // max(1, lines_read))
                         suggested = max(1, min(max_fit, max_lines - 1))
@@ -459,12 +493,12 @@ def main() -> int:
                         )
                         reason = (
                             f"[pre_read_guard] 拦截大切片读取：`{base}` 的 {req} 在 {lines_read} 行内"
-                            f"累计渲染后至少 {total_bytes:,} B（含 cat -n 行号前缀，超过 {SIZE_LIMIT_BYTES:,} B 预算，"
+                            f"累计渲染后至少 {total_bytes:,} B（含 cat -n 行号前缀，超过 {limit_bytes:,} B 预算，"
                             f"平均约 {avg_width:,} B/行）。请缩小切片，例如 "
                             f"`Read(file_path=..., offset={start_line}, limit={suggested})`。"
                         )
                         est_slice_bytes = min(st_size, avg_width * max_lines)
-                        action, saved = "bound", max(0, est_slice_bytes - SIZE_LIMIT_BYTES)
+                        action, saved = "bound", max(0, est_slice_bytes - limit_bytes)
                         return _deny(reason)
 
         # Duplicate-read rule: unchanged files > 6KB read again in the same
@@ -483,13 +517,15 @@ def main() -> int:
                         action, saved = "block", (slice_total_bytes if has_slice and slice_total_bytes is not None else st_size)
                         return _deny(reason)
 
+        if effective > SIZE_LIMIT_BYTES and limit_bytes > SIZE_LIMIT_BYTES:
+            action, saved, extra = "pass_raised", 0, effective - SIZE_LIMIT_BYTES
         print("{}")
         return 0
     except Exception:
         print("{}")
         return 0
     finally:
-        _tel(action, saved)
+        _tel(action, saved, tier=tier, file_bytes=file_bytes, extra=extra)
 
 
 if __name__ == "__main__":

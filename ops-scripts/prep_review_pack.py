@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
 """Read-only, zero-LLM BASE..HEAD review evidence and pre-entry gate (stdlib)."""
-import argparse
-import hashlib
-import json
-import os
-import re
-import subprocess
-import sys
-import tempfile
+import argparse, ast, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 
@@ -603,7 +596,7 @@ def snapshot(repo, head, dest):
             continue
         meta, path = record.split(b'\t', 1)
         mode, kind, sha = meta.split()
-        if kind != b'blob' or mode == b'120000':
+        if kind != b'blob' or mode not in (b'100644', b'100755'):
             unsupported.append(text(path)); continue
         entries.append((mode, sha, text(path)))
     batch = subprocess.run(['git', '-C', str(repo), 'cat-file', '--batch'],
@@ -690,6 +683,16 @@ def topology(source, rows):
     return '\n'.join(blocks) or '(no surviving changed directory)'
 
 
+def _unsupported_in_diff(unsupported, rows):
+    changed = [p.strip('/') for r in rows for p in (r.get('path'), r.get('old_path')) if p]
+    hits = []
+    for item in unsupported:
+        norm = item.strip('/')
+        if any(c == norm or c.startswith(norm + '/') or norm.startswith(c + '/') for c in changed):
+            hits.append(item)
+    return hits
+
+
 def static_review(repo, source, out, base, head, rows, skip, unsupported):
     entry = STATIC_ROOT / 'scripts/diff/collect_evidence.py'
     card = STATIC_ROOT / 'scripts/diff/mr_fact_card.py'
@@ -698,7 +701,15 @@ def static_review(repo, source, out, base, head, rows, skip, unsupported):
     if not STATIC_PYTHON.is_file() or not entry.is_file() or not card.is_file():
         return {'status': 'skipped', 'reason': 'analysis Python / complete skill entry missing'}
     if unsupported:
-        return {'status': 'rejected', 'exit_code': 2, 'summary': 'unsupported HEAD symlink/submodule: ' + ', '.join(unsupported)}
+        hit = _unsupported_in_diff(unsupported, rows)
+        if hit:
+            return {'status': 'rejected', 'exit_code': 2,
+                    'summary': 'unsupported HEAD symlink/submodule in diff scope: ' + ', '.join(hit)}
+        return {
+            'status': 'skipped',
+            'reason': 'baseline HEAD symlink/submodule outside diff scope; python-static-review requires regular-blob-only HEAD',
+            'skipped_unsupported': list(unsupported),
+        }
     evidence, facts = out / 'static-evidence', out / 'static-card'
     stages = []
     for script, args in [(entry, ['--source', source, '--output', evidence]),
@@ -716,8 +727,15 @@ def static_review(repo, source, out, base, head, rows, skip, unsupported):
         if rc == 2:
             break
     rc = 2 if any(s['exit_code'] == 2 for s in stages) else (1 if any(s['exit_code'] != 0 for s in stages) else 0)
+    pruned = False
+    if (facts / 'fact-card.md').is_file() and os.environ.get('ORCA_KEEP_RAW_STATIC') != '1':
+        pruned = evidence.exists()
+        shutil.rmtree(evidence, ignore_errors=True)
+        big = facts / 'fact-card.json'
+        if big.is_file() and big.stat().st_size > 262144:
+            big.unlink()
     return {'status': 'complete' if rc == 0 else 'partial' if rc == 1 else 'rejected',
-            'exit_code': rc, 'stages': stages, 'output_paths': [str(evidence), str(facts)],
+            'exit_code': rc, 'stages': stages, 'output_paths': [str(p) for p in (evidence, facts) if p.exists()], 'pruned_raw_static': pruned,
             'summary': ('限定静态流程完整；不证明无缺陷' if rc == 0 else
                         '仅部分静态证据，禁下负面结论' if rc == 1 else '身份/契约失配，拒收')}
 
@@ -781,6 +799,8 @@ def _core_header(manifest, out):
         f"- Level: {manifest['effective_level']}（level_hint: {level_hint['level']}；advisory only）",
         f"- Role: {manifest['role']}",
     ]
+    if manifest.get('bundle_parts'):
+        lines.append(f"- Review bundle: {out / 'review_bundle.md'}（{len(manifest['bundle_parts'])} 片，{manifest.get('bundle_bytes', 0):,} B；优先整读，禁无故重跑 git diff）")
     protocol = manifest.get('protocol') or {}
     if manifest['role'] != 'none':
         sha = protocol.get('sha256') or 'unavailable'
@@ -804,7 +824,13 @@ def _core_header(manifest, out):
     lines.append(_scope_triage_line(manifest, out))
     lines.append(f"- Static: {static_display}")
     lines.append('- 恢复建议：空 diff 请重新选择 BASE/HEAD；冲突请先解决并提交；static exit 2 请修复身份/契约后重采。')
-    lines.append('- 未验证边界：静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。')
+    unverified = '静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。'
+    skipped_unsupported = (manifest.get('static_review') or {}).get('skipped_unsupported') or []
+    if skipped_unsupported:
+        sample = ', '.join(skipped_unsupported[:8])
+        extra = f' 等共 {len(skipped_unsupported)} 项' if len(skipped_unsupported) > 8 else ''
+        unverified += f'基线存在未改动 symlink/submodule（{sample}{extra}），已跳过 python-static-review，无 Python 静态事实卡。'
+    lines.append(f'- 未验证边界：{unverified}')
     lines.append(f"- 完整产物：{out / 'manifest.json'}；{out / 'diff.patch'}；{out / 'architecture.md'}；"
                  f"{out / 'topology.md'}；{out / 'neighborhood.md'}")
     return '\n'.join(lines) + '\n'
@@ -956,6 +982,77 @@ def render_role_copy(out, role):
     return target
 
 
+BUNDLE_PART_LIMIT = 65536
+BUNDLE_DATA_SUFFIXES = {'.json', '.jsonl', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.csv', '.tsv', '.xml', '.lock', '.txt'}
+def _bundle_split(doc, limit):
+    chunks, data = [], doc.encode('utf-8')
+    while len(data) > limit: cut = data.rfind(b'\n', 0, limit); cut = cut if cut > 0 else limit - 1; chunks.append(data[:cut + 1]); data = data[cut + 1:]
+    return chunks + ([data] if data else [])
+def build_review_bundle(source, out, rows, patch_bytes, meta):
+    patch = text(patch_bytes); stats = meta.get('stats') or {}; diff_ptr = out / 'diff.patch'
+    doc = [f"# Review bundle ({meta.get('base', '')[:12]}..{meta.get('head', '')[:12]})", f"- BASE..HEAD: {meta.get('base')} .. {meta.get('head')}；{stats.get('files', len(rows))} files, +{stats.get('added_lines', 0)}/-{stats.get('deleted_lines', 0)} lines", "- 本 bundle 已含改动 diff、改动符号完整函数体与 1 跳调用方位置，禁止无故重跑全量 `git diff` / `git show`；bundle 标明省略处请局部 `Read(offset, limit)` 或单文件 pathspec 核验。", '', '## 1. Diff']
+    if _utf8_len(patch) <= 49152: doc.append(patch)
+    else:
+        budget, parts = 120000 - 128, []
+        for block in filter(str.strip, re.split(r'(?m)^(?=diff --git )', patch)):
+            m = re.search(r'^diff --git a/.*? b/(.*?)$', block, re.M); name = m.group(1) if m else '?'
+            piece = _utf8_prefix(block, min(max(0, budget), 32768)) if budget > 0 else f'- [diff 预算耗尽；完整原文：{diff_ptr}] {name}'
+            miss = [l for l in block.splitlines() if l.startswith('@@') and l not in piece] if budget > 0 else []
+            if miss: piece += '\n[hunk headers]\n' + '\n'.join(miss[:40])
+            parts.append(piece); budget -= _utf8_len(piece)
+        tail = f'\n[diff 已按文件截断；完整原文：{diff_ptr}]'; doc.append(_utf8_prefix('\n'.join(parts), 120000 - _utf8_len(tail) - 16) + tail)
+    ranges, hunks, cur, n, h, oldp, syms, missed = {}, {}, None, 0, None, None, [], []
+    for line in patch.splitlines():
+        if line.startswith('diff --git '): cur = None; h = None; m = re.search(r'^diff --git a/.*? b/(.*?)$', line); oldp = m.group(1) if m else None
+        elif line.startswith('+++ '): cur = line[6:].strip() if line.startswith('+++ b/') else None; n = 0; h = None; (ranges.setdefault(cur, set()), hunks.setdefault(cur, [])) if cur else (missed.append(oldp) if oldp else None)
+        elif cur and line.startswith('@@'): m = re.match(r'@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)', line); n = int(m.group(1)); h = [n, m.group(2).strip(), []]; hunks[cur].append(h)
+        elif cur is not None and line.startswith('+') and not line.startswith('+++ '): ranges[cur].add(n); h and h[2].append(n); n += 1
+        elif cur is not None and line.startswith('-') and not line.startswith('--- '): a_ = max(1, n); ranges[cur].add(a_); h and h[2].append(a_)
+        elif cur is not None and line.startswith(' '): n += 1
+    for path, lset in ranges.items():
+        fp = source / path; suffix = Path(path).suffix.lower()
+        if not lset or not fp.is_file(): (missed.append(path) if lset else None); continue
+        if suffix == '.py':
+            try: src_ = fp.read_text(encoding='utf-8', errors='replace'); tree = ast.parse(src_)
+            except (SyntaxError, ValueError, OSError): missed.append(path); continue
+            lines_ = src_.splitlines(); nodes = [x for x in ast.walk(tree) if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]; cand = {}; norm = sorted({max(1, min(len(lines_), ln)) for ln in lset})
+            for ln in norm:
+                hits = [x for x in nodes if x.lineno <= ln <= (x.end_lineno or x.lineno)]
+                if hits: x = min(hits, key=lambda z: (isinstance(z, ast.ClassDef), (z.end_lineno or z.lineno) - z.lineno, -z.lineno)); cand[(x.lineno, x.end_lineno or x.lineno)] = x.name
+            unc = [ln for ln in norm if not any(s <= ln <= e for s, e in cand)]; (missed.append(f'{path}:{unc[0]}..{unc[-1]}') if unc else None); syms.extend((path, name, s, e, '\n'.join(lines_[s - 1:e]), '') for (s, e), name in sorted(cand.items()))
+        elif not is_doc(path) and suffix not in BUNDLE_DATA_SUFFIXES:
+            with fp.open('rb') as fh: raw = fh.read(4096)
+            if b'\x00' in raw: missed.append(path); continue
+            lines_ = fp.read_text(encoding='utf-8', errors='replace').splitlines()
+            for hh in hunks.get(path, []):
+                lns_ = [max(1, min(len(lines_), x)) for x in hh[2]] or [max(1, min(len(lines_), hh[0]))]; a, b = max(1, min(lns_) - 20), max(1, min(len(lines_), max(lns_) + 20)); m = re.search(r'(?:def|class|func|function|fn|struct)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})', hh[1]) or re.search(r'(?:[A-Za-z_]\w*::)*([A-Za-z_]\w{3,})\s*\(', hh[1]); name = m.group(1) if m else ''; tag = ' [heuristic ±20L window]' + ('' if name else ' [no symbol extracted]'); (missed.append(path) if not name else None); syms.append((path, name, a, b, '\n'.join(lines_[a - 1:b]), tag))
+    missed += [r['path'] for r in rows if r.get('kind') == 'deleted' and all(x[0] != r['path'] for x in syms)]; hdr2 = '\n## 2. 改动符号完整函数/类体'; doc.append(hdr2); used = _utf8_len(hdr2) + 1
+    for path, name, a, b, code, tag in sorted(syms):
+        if used >= 24576: doc.append(f'- [符号预算耗尽；其余见 diff.patch/源文件] {path}'); break
+        lim = min(6144, 24576 - used - 1); head = f'### {path}:{a}-{b}' + (f' `{name}`' if name else '') + tag + '\n'; full = head + '```\n' + code + '\n```\n'
+        if _utf8_len(full) > lim:
+            mkmax = f'\n[omitted: {path}:{b}-{b} (symbol {a}-{b}); 完整见 diff.patch/源文件]\n'; room = lim - _utf8_len(head) - 8 - _utf8_len(mkmax)
+            if room < 0: doc.append(f'- [符号预算耗尽；其余见 diff.patch/源文件] {path}'); break
+            body = _utf8_prefix(code, room); cut = max(a, min(b, a + body.count('\n'))); full = head + '```\n' + body + f'\n[omitted: {path}:{cut}-{b} (symbol {a}-{b}); 完整见 diff.patch/源文件]\n' + '```\n'
+        doc.append(full); used += _utf8_len(full) + 1
+    for p in dict.fromkeys(missed): doc.append(f'- [omitted/no enclosing symbol: {p}]')
+    hdr3 = '## 3. 1 跳调用方/引用位置'; doc.append(hdr3); clines, cused, rg = [], _utf8_len(hdr3) + 1, shutil.which('rg'); seen = set(); names = [(name, path, a) for path, name, a, b, code, tag in syms if len(name) >= 4 and name not in {'main', 'run', 'init', 'get', 'set', 'test'} and name.isidentifier() and not (name.startswith('__') and name.endswith('__')) and not (name in seen or seen.add(name))]
+    for name, path, dline in names:
+        if cused >= 12288: break
+        try: raw_lines = subprocess.run([rg, '-n', '-w', '--no-heading', name, str(source)] if rg else ['grep', '-rnw', '--binary-files=without-match', name, str(source)], capture_output=True, text=True, timeout=5).stdout.splitlines()
+        except (OSError, subprocess.TimeoutExpired): raw_lines = []
+        hits = [f'{p[0][len(str(source)) + 1:] if p[0].startswith(str(source) + os.sep) else p[0]}:{p[1]}' for raw in raw_lines for p in [raw.split(':', 2)] if len(p) == 3 and p[1].isdigit() and not (p[0] == str(source / path) and int(p[1]) == dline)][:8]
+        line = _utf8_prefix(f'- {name} ({path}:{dline}): ' + (', '.join(hits) or '(no refs)'), 12288 - cused)
+        if line: clines.append(line); cused += _utf8_len(line) + 1
+    doc.extend(clines or ['(no symbols)']); fp = out / 'static-card' / 'fact-card.md'; doc.append('\n## 4. 静态事实卡'); doc.append(_utf8_prefix(fp.read_text(encoding='utf-8', errors='replace') if fp.is_file() else '(static fact-card.md unavailable)', 12240))
+    body = '\n'.join(doc).rstrip('\n') + '\n'; max_raw = 4 * (BUNDLE_PART_LIMIT - 1024) - 2048
+    if _utf8_len(body) > max_raw:
+        keep = _utf8_prefix(body, max_raw - 8192); body = _utf8_prefix(keep + '\n## 省略文件清单（超 256KB 硬顶）\n' + '\n'.join('- ' + r['path'] for r in rows if r['path'] not in keep) + '\n', max_raw)
+    chunks = _bundle_split(body, BUNDLE_PART_LIMIT - 1024); [old.unlink() for old in out.glob('review_bundle.part*.md')]
+    names_ = ['review_bundle.md'] + [f'review_bundle.part{i:02d}.md' for i in range(2, min(4, len(chunks)) + 1)]
+    if len(chunks) > 1: chunks[0] = _utf8_prefix('> 分片索引：' + ' | '.join(f'{names_[i]} -> {out / names_[i]}' for i in range(len(names_))) + '\n', 1024).encode('utf-8') + chunks[0]
+    for i, chunk in enumerate(chunks[:4]): (out / names_[i]).write_bytes(chunk)
+    parts = [str(out / names_[i]) for i in range(len(names_))]; return {'bundle_bytes': sum(len(c) for c in chunks[:4]), 'bundle_parts': parts}
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path)
@@ -1029,12 +1126,16 @@ def main(argv=None):
         (out / 'diff.patch').write_bytes(patch)
         arch = topo = neighbors = ''
         static = {'status': 'skipped', 'reason': 'pre-entry gate rejected'}
+        bundle = {}
         if gate == 'PASS':
             with tempfile.TemporaryDirectory(prefix='review-head-', dir=out) as tmp:
                 source = Path(tmp)
                 unsupported = snapshot(repo, head, source)
                 arch, topo, neighbors = architecture(source, rows), topology(source, rows), neighborhood(source, rows)
                 static = static_review(repo, source, out, base, head, rows, args.skip_static, unsupported)
+                if static.get('exit_code') != 2:
+                    try: bundle = build_review_bundle(source, out, rows, patch, {'base': base, 'head': head, 'stats': stats})
+                    except Exception: bundle = {}
             if static.get('exit_code') == 2:
                 gate, reason = 'REJECT_STATIC_EXIT2', static['summary']
         for name, content in [('architecture.md', arch), ('topology.md', topo), ('neighborhood.md', neighbors)]:
@@ -1064,10 +1165,12 @@ def main(argv=None):
             'stats': stats,
             'changed_files': rows,
             'static_review': static,
+            'bundle_bytes': bundle.get('bundle_bytes', 0),
+            'bundle_parts': bundle.get('bundle_parts', []),
             'protocol': _anchors_meta(protocol_full),
             'reality_profile': _profile_meta(profile_full),
             'artifacts': {n: str(out / n) for n in ('manifest.json', 'review-pack.md', 'diff.patch',
-                                                 'architecture.md', 'topology.md', 'neighborhood.md')},
+                                                 'architecture.md', 'topology.md', 'neighborhood.md') + (('review_bundle.md',) if bundle.get('bundle_parts') else ())},
         }
         (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         (out / 'review-pack.md').write_text(
