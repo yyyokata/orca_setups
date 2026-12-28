@@ -735,6 +735,13 @@ class BaseProvider:
             "run_id": str(run_id),
         }
 
+    def verify_ready_runs(
+        self, repo: str, mr: str, *, branch: str, watched_sha: str,
+        analysis: dict[str, Any], extra_statuses: dict[str, dict[str, Any]],
+        env: dict[str, str], cmd_runner: CmdRunner = run_cmd_default,
+    ) -> dict[str, Any] | None:
+        return None
+
     def fetch_log(
         self,
         repo: str,
@@ -1373,6 +1380,7 @@ def analyze_status(data: dict[str, Any]) -> dict[str, Any]:
         "failed_names_meta": list(data.get("failed_names_meta") or []),
         "merge_reason_detail": str(data.get("merge_reason_detail") or ""),
         "failed_gates": list(failed_gates),
+        "checks": checks,
         "fingerprint": fingerprint,
     }
 
@@ -1898,6 +1906,7 @@ def format_notification(
     error_detail: str | None = None,
     extra_result: dict[str, dict[str, Any]] | None = None,
     require_results: list[dict[str, Any]] | None = None,
+    verify_result: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     repo = entry["repo"]
     mr = entry["mr"]
@@ -1954,7 +1963,11 @@ def format_notification(
             r for r in (require_results or [])
             if isinstance(r, dict) and r.get("status") == "failed"
         ]
-        cnt = len(details) + len(extra_failed) + len(require_failed) or 1
+        verify_failed = [
+            p for p in ((verify_result or {}).get("runs") or [])
+            if isinstance(p, dict) and p.get("state") == "failed"
+        ]
+        cnt = len(details) + len(extra_failed) + len(require_failed) + len(verify_failed) or 1
         subject = f"[CI终态] Item {item} {repo_ref} CI失败({cnt}项)"
         body_lines = [
             *header_lines,
@@ -1996,6 +2009,14 @@ def format_notification(
                 body_lines.append(
                     f"- pattern=`{r.get('pattern')}` · status={r.get('status')} · matched={matched}"
                 )
+        if verify_failed:
+            body_lines.extend(["", "### 补充 Pipeline Run 失败明细"])
+            for p in verify_failed[:10]:
+                parts = [f"pipeline=`{p.get('pipeline')}`", f"run_id=`{p.get('run_id')}`", f"status={p.get('status')}"]
+                for key in ("detail", "fail_reason", "failed_job", "failed_step", "url"):
+                    if p.get(key):
+                        parts.append(f"{key}={p[key]}")
+                body_lines.append("- " + " · ".join(parts))
         body_lines.extend([
             "",
             "本地 CI 监控已自动摘除（终态禁轮询）。请核查失败根因，区分本 MR 引入还是仓内既有问题后处置。",
@@ -2023,6 +2044,16 @@ def format_notification(
                     for r in require_results
                 )
                 + "）"
+            )
+        if verify_result is not None:
+            v_runs = [
+                f"{p.get('pipeline')}({p.get('run_id')}:{p.get('status')})"
+                for p in ((verify_result.get("runs") or [])[:10])
+                if isinstance(p, dict) and p.get("state") != "nonblocking"
+            ]
+            body_lines.append(
+                f"- **补充 Run 校验**: `{verify_result.get('state')}`"
+                + (f"（{', '.join(v_runs)}）" if v_runs else "")
             )
         body_lines.extend([
             "",
@@ -2072,12 +2103,19 @@ def format_notification(
             for r in (require_results or [])
             if isinstance(r, dict) and not r.get("passed")
         ]
+        pending_verify = [
+            f"pipeline:{p.get('pipeline')}({p.get('run_id')}:{p.get('status')})"
+            for p in ((verify_result or {}).get("runs") or [])
+            if isinstance(p, dict) and p.get("state") in ("active", "unknown")
+        ]
+        if (verify_result or {}).get("state") == "error":
+            pending_verify.append(f"verify_error({str((verify_result or {}).get('error') or '')[:120]})")
         probe_at_key, probe_summary_key = _probe_state_keys(entry.get("probe_state_prefix"))
         subject = f"[CI终态] Item {item} {repo_ref} 等待超时熔断"
         body_lines = [
             *header_lines,
             f"- **已等待时长**: {elapsed_h:.2f}h（上限 {entry.get('max_wait_hours', DEFAULT_MAX_WAIT_HOURS)}h）",
-            f"- **仍未完成项**: {', '.join((running_names + pending_extra + pending_require)[:10]) or '(pending/no_checks)'}",
+            f"- **仍未完成项**: {', '.join((running_names + pending_extra + pending_require + pending_verify)[:10]) or '(pending/no_checks)'}",
             f"- **最近 {PROBE_LABEL} 探针**: {entry.get('last_probe_summary') or entry.get(probe_summary_key) or '(none)'}",
             "",
             "已达最大等待熔断阈值，本地监控已自动摘除，请人工/Bot 介入升级排查。",
@@ -2126,45 +2164,30 @@ def evaluate_entry(
 
     updated = dict(entry)
     updated["last_polled_at"] = now_iso
+    prev_streak = int(updated.get("consecutive_errors") or 0)
+    prev_error_alerted = bool(updated.get("error_alerted"))
 
-    try:
-        mr_data = provider.fetch_status(repo, mr, env=env, cmd_runner=cmd_runner)
-    except Exception as exc:
-        err_text = str(exc)[:300]
-        streak = int(updated.get("consecutive_errors") or 0) + 1
+    def _handle_query_error(err_text: str, summary_prefix: str, *, streak: int, alerted: bool) -> dict[str, Any]:
+        streak += 1
         updated["consecutive_errors"] = streak
         updated["last_error"] = err_text
-        updated["last_status_summary"] = f"provider_error({streak})"
-
+        updated["last_status_summary"] = f"{summary_prefix}({streak})"
+        updated["error_alerted"] = alerted
         alert_sent = False
-        alert_subject = None
-        alert_body = None
+        alert_subject = alert_body = None
         send_err = None
-
-        if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD and not updated.get("error_alerted"):
-            alert_subject, alert_body = format_notification(
-                "observer_cli_error",
-                updated,
-                now=now,
-                error_detail=err_text,
-            )
+        if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD and not alerted:
+            alert_subject, alert_body = format_notification("observer_cli_error", updated, now=now, error_detail=err_text)
             if live:
                 ok, detail = send_handoff(
-                    orca_bin,
-                    updated["bot"],
-                    alert_subject,
-                    alert_body,
-                    chat=updated.get("chat"),
-                    item=updated.get("item"),
-                    env=env,
-                    cmd_runner=cmd_runner,
+                    orca_bin, updated["bot"], alert_subject, alert_body,
+                    chat=updated.get("chat"), item=updated.get("item"), env=env, cmd_runner=cmd_runner,
                 )
                 alert_sent = ok
                 if ok:
                     updated["error_alerted"] = True
                 else:
                     send_err = detail
-
         return {
             "key": key,
             "event": "observer_cli_error" if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD else "transient_cli_error",
@@ -2177,8 +2200,11 @@ def evaluate_entry(
             "error": send_err or err_text,
         }
 
-    prev_streak = int(updated.get("consecutive_errors") or 0)
-    prev_error_alerted = bool(updated.get("error_alerted"))
+    try:
+        mr_data = provider.fetch_status(repo, mr, env=env, cmd_runner=cmd_runner)
+    except Exception as exc:
+        return _handle_query_error(str(exc)[:300], "provider_error", streak=prev_streak, alerted=prev_error_alerted)
+
     updated["consecutive_errors"] = 0
     updated["error_alerted"] = False
     updated["last_error"] = None
@@ -2196,6 +2222,7 @@ def evaluate_entry(
     def _watch_suffix(
         extra_statuses: dict[str, dict[str, Any]],
         require_results: list[dict[str, Any]],
+        verify_result: dict[str, Any] | None = None,
     ) -> str:
         parts: list[str] = []
         if extra_statuses:
@@ -2211,6 +2238,14 @@ def evaluate_entry(
                     f"{r.get('pattern')}:{r.get('status')}" for r in require_results
                 ) + "]"
             )
+        if verify_result and verify_result.get("state") == "active":
+            active_runs = [
+                f"{p.get('pipeline')}:{p.get('run_id')}:{p.get('status')}"
+                + (f"({p.get('detail')})" if p.get("detail") else "")
+                for p in (verify_result.get("runs") or [])
+                if isinstance(p, dict) and p.get("state") in ("active", "unknown")
+            ]
+            parts.append("pipeline[" + (",".join(active_runs[:4]) or "active") + "]")
         if notes_names:
             notes_preview = []
             for n in analysis["non_blocking_notes"][:4]:
@@ -2225,6 +2260,7 @@ def evaluate_entry(
         probe_result: dict[str, Any] | None = None,
         extra_result: dict[str, dict[str, Any]] | None = None,
         require_results: list[dict[str, Any]] | None = None,
+        verify_result: dict[str, Any] | None = None,
         cause: str | None = None,
     ) -> dict[str, Any]:
         subject, body = format_notification(
@@ -2236,6 +2272,7 @@ def evaluate_entry(
             probe_result=probe_result,
             extra_result=extra_result,
             require_results=require_results,
+            verify_result=verify_result,
         )
         woke = False
         send_err = None
@@ -2324,49 +2361,7 @@ def evaluate_entry(
             f"extra run {rid}: {v.get('detail') or v.get('status')}"
             for rid, v in extra_query_errors
         )[:300]
-        streak = prev_streak + 1
-        updated["consecutive_errors"] = streak
-        updated["last_error"] = err_text
-        updated["last_status_summary"] = f"extra_query_error({streak})"
-        updated["error_alerted"] = prev_error_alerted
-        alert_sent = False
-        alert_subject = None
-        alert_body = None
-        send_err = None
-        if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD and not prev_error_alerted:
-            alert_subject, alert_body = format_notification(
-                "observer_cli_error",
-                updated,
-                now=now,
-                error_detail=err_text,
-            )
-            if live:
-                ok, detail = send_handoff(
-                    orca_bin,
-                    updated["bot"],
-                    alert_subject,
-                    alert_body,
-                    chat=updated.get("chat"),
-                    item=updated.get("item"),
-                    env=env,
-                    cmd_runner=cmd_runner,
-                )
-                alert_sent = ok
-                if ok:
-                    updated["error_alerted"] = True
-                else:
-                    send_err = detail
-        return {
-            "key": key,
-            "event": "observer_cli_error" if streak >= CONSECUTIVE_ERROR_ALERT_THRESHOLD else "transient_cli_error",
-            "remove": False,
-            "woke_bot": alert_sent,
-            "would_wake": alert_subject is not None,
-            "subject": alert_subject,
-            "body": alert_body,
-            "updated_entry": updated,
-            "error": send_err or err_text,
-        }
+        return _handle_query_error(err_text, "extra_query_error", streak=prev_streak, alerted=prev_error_alerted)
 
     extra_failed = [
         v for v in extra_statuses.values()
@@ -2417,6 +2412,7 @@ def evaluate_entry(
             cause=failure_cause,
         )
 
+    verify_result: dict[str, Any] | None = None
     if (
         not analysis["running_required"]
         and not analysis["unknown_required"]
@@ -2428,17 +2424,32 @@ def evaluate_entry(
         and ((not extra_run_ids) or extra_all_passed)
         and require_all_passed
     ):
-        return _wake_and_remove(
-            "ci_passed_ready",
-            extra_result=extra_statuses,
-            require_results=require_results,
+        verify_result = provider.verify_ready_runs(
+            repo, mr, branch=analysis["source_branch"], watched_sha=analysis.get("head_sha") or sha,
+            analysis={**analysis, "require_checks": require_patterns, "extra_runs": extra_run_ids},
+            extra_statuses=extra_statuses, env=env, cmd_runner=cmd_runner,
         )
+        vstate = (verify_result or {}).get("state")
+        if vstate == "failed":
+            return _wake_and_remove(
+                "ci_failed", extra_result=extra_statuses, require_results=require_results,
+                verify_result=verify_result, cause="pipeline_runs",
+            )
+        if vstate in (None, "passed", "none"):
+            return _wake_and_remove(
+                "ci_passed_ready", extra_result=extra_statuses,
+                require_results=require_results, verify_result=verify_result,
+            )
+        if vstate != "active":
+            verify_result = {"state": "error", "error": str((verify_result or {}).get("error") or f"invalid verify_ready_runs state={vstate!r}")}
 
+    verify_active = verify_result is not None and verify_result.get("state") == "active"
+    verify_error = verify_result is not None and verify_result.get("state") == "error"
     created_dt = parse_iso(updated.get("created_at")) or now
     last_change_dt = parse_iso(updated.get("last_change_at")) or created_dt
     prev_fp = updated.get("last_fingerprint")
     curr_fp = analysis["fingerprint"]
-    if extra_statuses or require_results:
+    if not verify_error and (extra_statuses or require_results or verify_active):
         extra_fp_payload = {
             "base": curr_fp,
             "extra": {
@@ -2450,29 +2461,44 @@ def evaluate_entry(
                 for r in require_results
             ],
         }
+        if verify_active:
+            extra_fp_payload["verify"] = {
+                "state": "active",
+                "runs": [
+                    [p.get("pipeline"), p.get("run_id"), p.get("run_seq"), p.get("state"), p.get("status"), p.get("detail")]
+                    for p in (verify_result.get("runs") or [])
+                    if isinstance(p, dict) and p.get("state") in ("active", "unknown")
+                ],
+            }
         curr_fp = hashlib.sha256(
             json.dumps(extra_fp_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:24]
 
-    if prev_fp is None:
-        updated["last_fingerprint"] = curr_fp
-    elif prev_fp != curr_fp:
-        updated["last_fingerprint"] = curr_fp
-        updated["last_change_at"] = now_iso
-        last_change_dt = now
+    if not verify_error:
+        if prev_fp is None:
+            updated["last_fingerprint"] = curr_fp
+        elif prev_fp != curr_fp:
+            updated["last_fingerprint"] = curr_fp
+            updated["last_change_at"] = now_iso
+            last_change_dt = now
 
     max_wait_hours = float(updated.get("max_wait_hours") or DEFAULT_MAX_WAIT_HOURS)
     stale_minutes = float(updated.get("stale_minutes") or DEFAULT_STALE_MINUTES)
     total_wait_min = (now - created_dt).total_seconds() / 60.0
     stale_elapsed_min = (now - last_change_dt).total_seconds() / 60.0
-    suffix = _watch_suffix(extra_statuses, require_results)
+    suffix = _watch_suffix(extra_statuses, require_results, verify_result)
 
     if total_wait_min >= max_wait_hours * 60.0:
         return _wake_and_remove(
             "ci_watch_timeout",
             extra_result=extra_statuses,
             require_results=require_results,
+            verify_result=verify_result,
         )
+
+    if verify_error:
+        err_text = str(verify_result.get("error") or "ready run verification failed")[:300]
+        return _handle_query_error(err_text, "ready_runs_error", streak=prev_streak, alerted=prev_error_alerted)
 
     if blocking_wait:
         updated["last_status_summary"] = (
@@ -2493,7 +2519,7 @@ def evaluate_entry(
             "non_blocking": notes_names,
         }
 
-    if stale_elapsed_min < stale_minutes:
+    if verify_active or stale_elapsed_min < stale_minutes:
         updated["last_status_summary"] = (
             f"running(passed={len(analysis['passed_required'])},"
             f"running={len(analysis['running_required'])},"
