@@ -14,7 +14,7 @@
 8. **主线单一对口升级（Lead先问Planner，禁直弹 Owner 待决卡）**：凡由 `Planner` 派发的主线项目与 MR 专项，`Lead` 遇到任何范围疑问、目标分支不符、超界授权、线上画像缺口或阻塞，**一律先发 `question` 回问 `Planner`，严禁直接在 `Lead` 事项上切 `Needs you` 卡片打扰 Owner**；`Planner` 能在既有授权内核实解锁的当场解决，确需 Owner 拍板的由 `Planner` 补齐完整主线背景后统一向 Owner 提问。仅 Owner 本人直接发给 `Lead` 的独立小活，才允许 `Lead` 直接向 Owner 发起 `Needs you`。
 9. **`org-a/shared-skills` 禁设 CI 与禁提交重型单测（仅做正常端到端验证）**：Owner 明确不在 `org-a/shared-skills` 仓库设置 CI；**严禁在该仓任何分支或 MR 中新增、修改或保留 `.ci-platform/pipelines/` 流水线配置，也严禁提交大体积 `tests/` 单元测试套件与 Mock 夹具**；严禁挂 `ci_watch`，也严禁把平台默认检查项（Work Item / 隐私安全 / pipeline Analysis / AI Code Review）笼统报作「原生 CI 通过」。该仓交付须**脚本极简克制**，验证一律只做**源码外 `/tmp` 隔离的正常端到端（E2E）冒烟验证**（用真实目标仓样例核验端到端输入输出与扩展契约零回退，不写 `.pyc`/缓存、不把测试代码塞入仓库）。
 10. **远端跳板会话禁凭 `closed` 臆测 MFA 提前喊人**：凡需通过 `jump-remote-session` 连 relay-host 或其他跳板机的任务，当原会话为 `closed` 时**严禁臆测“重新连接一定会弹 MFA”而提前发 `Needs you` 问 Owner 要不要发 MFA**；必须先实测调用 `jump_session.py open`（复用有效 Kerberos 票据时常直接免 MFA 进入 `ready`），直接 `ready` 则静默继续执行，**唯有 `status` 真实落入 `mfa_wait` 状态时**才发卡片喊 Owner 点手机MFA app批准。
-11. **Top-Down 端到端打点、先替换再下线与轻量工程常识（2026-12-28 Owner 定调）**：① **打点/监控一律自顶向下（Top-Down）建设**——**Top 端到端总量必须绝对准确**；初期向下拆解（breakdown）**允许保留 `unknown` / 未归因桶**（后续按需逐步补齐），**严禁为了消灭 `unknown` 靠脆弱正则事后猜词而牺牲 Top 准确性或把脚本写重**；② **刚需监控禁一刀切关停**——现有监控/统计工具若臃肿或数据不准，必须先做出简洁准确的新方案、实跑上线证明更好后，再下线旧方案；③ **轻量工程常识**——测试与生产代码保持同量级、能测真路径就不做不必要 Mock、简单优先、`orca_setups` 泛化止步于薄封装。
+11. **Top-Down 端到端打点、底座复用与先替换再下线（2026-12-28 Owner 定调）**：① **不重复造轮子，最大限度复用 Orca / Magpie 原生基建**——优先直取 `magpie usage --csv` 真源计费及 Orca SQLite 原生外键（`dispatch_contexts.origin_ref`、`item_links`、`items.chat_id`），严禁靠脆弱正则反向猜会话或重算费用；多 Item 共享对话拉 Worker 必带 `--item <n>`，跨 Bot `--chat new` 接单在本执行子对话内建子 Item，保证外键基座实打实落库；② **打点/监控一律自顶向下（Top-Down）建设**——**Top 端到端总量必须绝对准确**；初期向下拆解（breakdown）**允许保留 `unknown` / 未归因桶**（后续按需逐步补齐），绝不为了消灭 `unknown` 牺牲 Top 准确性或写重；③ **刚需监控禁一刀切关停**——现有工具臃肿或数据不准时，先做出简洁准确的新方案、小时级真实流量 + 专用测试对话盲区实测证明更好后，再下线旧方案；④ **轻量工程常识**——测试与生产代码保持同量级、能测真路径就不做不必要 Mock、简单优先、`orca_setups` 泛化止步于薄封装。
 
 ## 二、外部写操作授权边界表（消除跨文档口径冲突）
 
@@ -28,3 +28,12 @@
 | **公开分享仓 `yyyokata/orca_setups` 同步** | **免逐次请示**（仅 `Utility`） | 仅脱敏同步协作策略/工具配置；保持独立个人身份 `yyyokata <maintainer@example.invalid>`，不含IM/内网/敏感信息，提交推送前必过 `audit-public-safety.py`（`exit=0`），禁 force-push。 |
 | **平台/自动化审查机器人评论线程闭环（如 ci-platform `review-bot` / `ai-reviewer`）** | **免逐次请示** | 适用**全部仓库**（含 `org-a/torch`、`org-a/project-a` 等）：自动逐条源码核查——确属真缺陷归回对应提交修改并复核；已修复、过时、误报或按设计不处理的，直接代 Owner（带 Agent 前缀）简要回复事实并点 Resolve（标 `fixed`/`false_positive`/`wont_fix`），无需请示 Owner。人类 Reviewer 意见仍须严格走人工对齐。 |
 | **其余所有外部写操作**（Approve/Merge、非 project-a 仓对人类公开评论、删分支/关他人 MR 等） | **必须先经 Owner 明确授权** | 无例外。 |
+
+## 三、影响成本改动的标准 A/B 上线流程（2026-12-28 Owner 拍板强制门禁）
+
+**适用范围**：凡改动涉及 **审查定档、模型/双池路由、审查席位数、并发上限、自动触发/cron 频率、压缩/截断阈值**，严禁直接 100% 切流上线，必须依次通过以下 4 步（直接复用 git diff + JSONL 日志 + `magpie usage --csv`，不造重平台）：
+
+1. **Stage 0 离线全量历史回放（0 真钱，上线前硬门禁）**：拉取过去 7～14 天**全部真实历史 case**（≥20～30 个真实 MR/Item diff，禁止仅靠几条合成样例过关）同时跑 **A（线上） vs B（新方案）**，输出 `L0/L1/L2/L3` 分布变化、所有被 B 抬档 case 逐条原因及预估成本 Delta（$/天）；常规小功能不得误拉 L2/L3、L3 占比控制在极少数（`≤10–15%`）、预估总成本不爆涨，不达标直接打回。
+2. **Stage 1 影子对照 Shadow（真实流量只记账不生效）**：生产仍 100% 按 A 花钱执行；B 在旁路将 `A 判结果 / B 判结果 / 差异原因 / 估算差价` 追加至 JSONL，跑满 **1 个工作日或 ≥10 个真实新单**，在 0 额外成本下拦截误拉与逻辑漏洞。
+3. **Stage 2 窄流量灰度 Canary + 三条硬熔断**：Shadow 核验无误后先只切 **1 条窄流量**（如单 Bot 或单仓库）并留回退快照；命中以下任一条**立即一键回退 A**：① 团队池小时消耗超近期同窗口均值 `+30%`（或触发 4h 预算上限）；② 灰度期出现 `≥2` 个非高危单被拉 L3 或 L3 占比 `>20%`；③ Cache 命中率 `<90%` 或报错率骤增。
+4. **Stage 3 实账对照验收 → 全量切换**：用 `magpie usage --csv` 对比灰度期 B 组 vs 同期 A 组真实账单（单单均价、团队池占比、Cache 命中率、返工/逃逸数），真金白银确认成本可控且质量达标后方可全量切 B 并保留 1 份回退基线。
