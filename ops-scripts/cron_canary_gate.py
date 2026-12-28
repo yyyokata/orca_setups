@@ -108,6 +108,14 @@ G_THRESHOLDS = {
     "G4": {"min_total": 6, "min_arms": 2, "min_per_arm": 1},
 }
 
+
+def _parse_graduated_buckets(raw: Any) -> frozenset[str]:
+    items = raw.split(",") if isinstance(raw, str) else (raw if isinstance(raw, list) else ())
+    return frozenset(b.strip().upper() for b in items if isinstance(b, str) and b.strip())
+
+_ENV_GRADUATED = os.environ.get("CANARY_GRADUATED_BUCKETS")
+GRADUATED_BUCKETS = _parse_graduated_buckets(_ENV_GRADUATED if _ENV_GRADUATED is not None else _CFG.get("graduated_buckets"))
+
 SAFE_PATH_DIRS = [
     os.path.join(ORCA_ROOT, "cli", "bin"),
     os.path.join(HOME, ".local", "bin"),
@@ -363,6 +371,8 @@ def evaluate_canary_redlines(
 
     buckets = metrics.get("buckets") or {}
     for bucket, rule in G_THRESHOLDS.items():
+        if bucket in GRADUATED_BUCKETS:
+            continue
         info = buckets.get(bucket)
         if not info:
             continue

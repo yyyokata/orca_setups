@@ -46,7 +46,7 @@
 ## 五、任务分级（T0–T4）与灰度实验矩阵（G1–G4）
 
 - **T0（机械触发/清理）**：`--precheck` 优先 → `fast-model:max`（严禁强模型）。
-- **T1（信息收集/轻核验）**：收集统一 `fast-model:max`；看板/讨论单 Stage 2 轻判断进 **G1**（`reasoning-model:medium` vs `frontier-model:high`）；L1 轻审进 **G2**（`reasoning-model:high` vs `frontier-model:high`）。
+- **T1（信息收集/轻核验）**：收集统一 `fast-model:max`；看板/讨论单 Stage 2 轻判断（原 **G1**，2026-12-28 Owner 拍板晋级固化）统一用 **`reasoning-model:medium`**（漏检真实 P1 ≥ 1 次立即回升）；L1 轻审进 **G2**（`reasoning-model:high` vs `frontier-model:high`）。
 - **T2（标准编码/常规复盘/L2 审阅）**：编码固定 `fast-model:max`；每日复盘 Stage 2 用 `reasoning-model:high`；L2 常规审按 `shared-rules/code-review-protocol.md` 执行（G3 对照 `frontier-model:max` vs `frontier-model:high` vs `reasoning-model:high`）。
 - **T3（复杂规划/诊断/L3 高危审阅）**：规划与多文件诊断进 **G4**（`frontier-model:high/max` vs `reasoning-model:high/xhigh`）；L3 审阅按 `code-review-protocol.md` 执行。
 - **T4（P0 终裁/高危变更）**：`frontier-model:max` 或 `reasoning-model:xhigh`（不参与降档灰度）。
