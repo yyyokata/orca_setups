@@ -67,25 +67,30 @@ function scanQuoteState(line, q) {
   }
   return q;
 }
+const MAX_MAGPIE_RETRIES = 3;
+const _retryBaseEnv = process.env.MAGPIE_RETRY_BASE_MS;
+const MAGPIE_RETRY_BASE_MS = _retryBaseEnv != null && _retryBaseEnv !== '' && Number.isFinite(Number(_retryBaseEnv)) && Number(_retryBaseEnv) >= 0 ? Number(_retryBaseEnv) : 1000;
 function streamCsv(csvArgs, onLine) {
   const label = csvArgs.join(' ');
+  const maxAttempts = 1 + MAX_MAGPIE_RETRIES;
   return new Promise((resolve, reject) => {
     let attempt = 0;
+    const scheduleRetry = () => setTimeout(run, MAGPIE_RETRY_BASE_MS * (2 ** (attempt - 1)));
     const run = () => {
       attempt++;
-      let child; try { child = spawn(MAGPIE, ['usage', '--csv', ...csvArgs], { stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return attempt < 3 ? run() : reject(e); }
+      let child; try { child = spawn(MAGPIE, ['usage', '--csv', ...csvArgs], { stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return attempt < maxAttempts ? scheduleRetry() : reject(e); }
       let stderr = '', linesSeen = 0, finished = false, timedOut = false, streamErr = null;
       const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 90000);
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       const finish = (err) => { if (finished) return; finished = true; clearTimeout(timer); try { rl.close(); } catch (e) { noteErr('csv readline close', e); } err ? reject(err) : resolve(); };
-      const retry = () => { if (attempt < 3 && linesSeen === 0) { finished = true; clearTimeout(timer); try { rl.close(); } catch (e) { noteErr('csv retry close', e); } run(); return true; } return false; };
+      const retry = () => { if (attempt < maxAttempts && linesSeen === 0) { finished = true; clearTimeout(timer); try { rl.close(); } catch (e) { noteErr('csv retry close', e); } scheduleRetry(); return true; } return false; };
       rl.on('line', (line) => { if (finished) return; linesSeen++; try { onLine(line); } catch (e) { streamErr = e; child.kill('SIGKILL'); } });
       child.stderr.on('data', (d) => { if (stderr.length < 4000) stderr += d.toString(); });
-      child.on('error', (e) => { if (!finished && !retry()) finish(new Error(`magpie usage --csv ${label} failed: ${e.message}`)); });
+      child.on('error', (e) => { if (!finished && !retry()) finish(new Error(`magpie usage --csv ${label} failed after ${attempt} attempts: ${e.message}`)); });
       child.on('close', (code, signal) => {
         if (finished) return;
         if (streamErr) return finish(streamErr);
-        if (timedOut || code !== 0) return retry() || finish(new Error(`magpie usage --csv ${label} failed (${timedOut ? 'timeout 90000ms' : `rc=${code ?? signal}`}): ${stderr.trim().slice(0, 500)}`));
+        if (timedOut || code !== 0) return retry() || finish(new Error(`magpie usage --csv ${label} failed after ${attempt} attempts (${timedOut ? 'timeout 90000ms' : `rc=${code ?? signal}`}): ${stderr.trim().slice(0, 500)}`));
         finish(null);
       });
     };

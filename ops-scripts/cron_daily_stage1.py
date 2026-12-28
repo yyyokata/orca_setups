@@ -176,11 +176,27 @@ def reply_path_for(date_str: str, bot: str) -> str:
     return os.path.join(ARCHIVE_DIR, f"stage1-reply-{date_str}-{bot}.md")
 
 
-def build_handoff_body(bot: str, date_str: str, facts_path: str, reply_path: str) -> str:
+def build_handoff_body(
+    bot: str,
+    date_str: str,
+    facts_path: str,
+    reply_path: str,
+    *,
+    report_ok: bool = True,
+    report_error: str = "",
+) -> str:
+    if report_ok:
+        facts_section = f"事实包（已生成，请完整读取关键结论，不要只看开头）：\n{facts_path}\n\n"
+    else:
+        reason = (report_error or "unknown error").strip()[:200]
+        facts_section = (
+            f"事实包（本次自动生成失败，不阻断自省征集；请直接调用工具核查当日真实 Item 与记录）：\n"
+            f"原目标路径：{facts_path}\n失败摘要：{reason}\n\n"
+        )
     return (
         f"{bot}，你好：\n\n"
         f"请参与 {date_str} 每日复盘 Stage 1 事实征集（本地 0-Token cron 于 23:20 触发）。\n\n"
-        f"事实包（已生成，请完整读取关键结论，不要只看开头）：\n{facts_path}\n\n"
+        f"{facts_section}"
         "硬性要求：\n"
         "1. 必须实际调用工具核对当日真实 Item、返工、逃逸、事故与流程失误（至少查阅当日 Item 列表/关键记录/事实包证据），"
         "严禁 0 工具重复事实卡或空泛套话，也不要只报喜不报忧。\n"
@@ -253,28 +269,33 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None = No
             for bot in TARGET_BOTS
         ]
         return summary
-    if not os.path.isfile(report_script):
-        summary.update(ok=False, reportStatus="failed")
-        summary["errors"].append(f"report_failed: script not found: {report_script}")
-        return summary
     os.makedirs(archive_dir, exist_ok=True)
-    rc, out, err = run_cmd([NODE_BIN, report_script, "--date", date_str, "--out", facts_path], timeout=REPORT_TIMEOUT_S, env=env)
-    if rc != 0 or not os.path.isfile(facts_path) or os.path.getsize(facts_path) <= 0:
+    report_ok = False
+    report_error = ""
+    if not os.path.isfile(report_script):
+        report_error = f"script not found: {report_script}"
         summary.update(ok=False, reportStatus="failed")
-        summary["errors"].append(f"report_failed: rc={rc}: {(err or out).strip()[:400] or 'output missing or empty'}")
-        return summary
-    summary["reportStatus"] = "ok"
-    try:
-        append_text(facts_path, format_relay_appendix(relay, timestamp))
-    except Exception as exc:
-        summary.update(ok=False)
-        summary["errors"].append(f"appendix_write_failed: {exc}")
-        return summary
+        summary["errors"].append(f"report_failed: {report_error}")
+    else:
+        rc, out, err = run_cmd([NODE_BIN, report_script, "--date", date_str, "--out", facts_path], timeout=REPORT_TIMEOUT_S, env=env)
+        if rc != 0 or not os.path.isfile(facts_path) or os.path.getsize(facts_path) <= 0:
+            report_error = f"rc={rc}: {(err or out).strip()[:400] or 'output missing or empty'}"
+            summary.update(ok=False, reportStatus="failed")
+            summary["errors"].append(f"report_failed: {report_error}")
+        else:
+            report_ok = True
+            summary["reportStatus"] = "ok"
+            try:
+                append_text(facts_path, format_relay_appendix(relay, timestamp))
+            except Exception as exc:
+                summary.update(ok=False)
+                summary["errors"].append(f"appendix_write_failed: {exc}")
     orca_bin = get_orca_bin(env)
     subject = f"{date_str} 每日复盘事实征集 [Stage1]"
     for bot in TARGET_BOTS:
         rpath = reply_path_for(date_str, bot)
-        ok, detail = send_handoff(orca_bin, f"bot:{bot}", subject, build_handoff_body(bot, date_str, facts_path, rpath), new_chat=True, env=env)
+        body = build_handoff_body(bot, date_str, facts_path, rpath, report_ok=report_ok, report_error=report_error)
+        ok, detail = send_handoff(orca_bin, f"bot:{bot}", subject, body, new_chat=True, env=env)
         summary["sends"].append({"bot": bot, "to": f"bot:{bot}", "ok": ok, "detail": detail, "replyPath": rpath})
         if ok:
             summary["sendCount"] += 1

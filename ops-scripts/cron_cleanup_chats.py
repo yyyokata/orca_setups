@@ -101,6 +101,7 @@ FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron se
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
 AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
 BROADCAST_TITLE_MARKER = "全队事务播报"
+DAILY_REVIEW_TITLE_MARKER = "每日全天效率与质量复盘"
 BROADCAST_MIN_PROTECT_MS = 2 * 60 * 60 * 1000
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> read-only zombie isolation
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
@@ -126,6 +127,7 @@ CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
 
 RUN_SUFFIX_RE = re.compile(r"^(?P<base>.+?)\s+run\s+(?P<num>\d+)\s*$", re.IGNORECASE)
 HOURLY_BROADCAST_RE = re.compile(r"^\d{2}:\d{2}\s+全队事务播报")
+DAILY_REVIEW_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 ONE_SHOT_OR_SHELL_RUN_RE = re.compile(
     r"(?:SLA|\bDEV\b|复检|复查|回查|回读|检查点|触发壳|单次|一次性|播报|\b(?:Item|MR|PR|Issue)\s*[:#!]?\s*\d+\b)",
     re.IGNORECASE,
@@ -608,6 +610,9 @@ def periodic_group_key(title: str) -> tuple[str | None, int]:
     if m:
         base = normalize_auto_base(m.group("base"))
         return f"run:{base}", int(m.group("num"))
+    if DAILY_REVIEW_TITLE_MARKER in t:
+        dm = DAILY_REVIEW_DATE_RE.search(t)
+        return "__daily_review__", int("".join(dm.groups())) if dm else 0
     return None, 0
 
 
@@ -895,6 +900,8 @@ def classify_bot_chats(
     for grp, entries in periodic_groups.items():
         if grp == "__hourly_broadcast__":
             entries.sort(key=lambda e: (e[3], int(bool(broadcast_state_chat_id and e[2] == broadcast_state_chat_id)), e[0], e[2]), reverse=True)
+        elif grp == "__daily_review__":
+            entries.sort(key=lambda e: (e[1], e[0], e[2]), reverse=True)
         else:
             entries.sort(reverse=True)
         latest_cid = entries[0][2]
@@ -990,7 +997,7 @@ def classify_bot_chats(
             elif bot in INTERNAL_COLLAB_BOTS and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
                 close_rule = "rule2_bot_internal_collab_15m"
 
-        if close_rule is None and age_ms > GENERAL_IDLE_MS:
+        if close_rule is None and cid not in active_latest_periodic_ids and age_ms > GENERAL_IDLE_MS:
             close_rule = "rule3_idle_over_24h"
 
         if close_rule:
