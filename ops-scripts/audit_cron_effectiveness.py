@@ -72,7 +72,7 @@ STALLED_THRESHOLD_RULE_DEFAULTS_H = {
     "zombie_in_progress": 2.0,
 }
 STALE_UPSTREAM_DEFAULT_THRESHOLD_H = 4.0
-EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H = 3.0
+EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H = 0.0
 # Workday window in Asia/Shanghai: Mon-Fri [10:00, 22:00).
 WORKDAY_START_HOUR = 10
 WORKDAY_END_HOUR = 22
@@ -2369,11 +2369,12 @@ def _stalled_finding_due_at_last_run(
         ):
             return False
         threshold_match = _OVER_THRESHOLD_RE.search(reason)
-        threshold_h = (
-            float(threshold_match.group(1))
-            if threshold_match
-            else EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H
-        )
+        if threshold_match is not None:
+            threshold_h = float(threshold_match.group(1))
+        elif EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H <= 0:
+            return False
+        else:
+            threshold_h = EXTERNAL_APPROVAL_SLA_DEFAULT_THRESHOLD_H
         delta_wd_h = _workday_hours_between(last_ts, now_ts)
         workday_hours = _nonneg_float(finding.get("workday_hours"))
         workday_since_update = _nonneg_float(finding.get("workday_since_update"))

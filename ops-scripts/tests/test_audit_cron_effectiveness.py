@@ -2963,6 +2963,16 @@ class CanaryWindowAnchorTests(unittest.TestCase):
                 "workday_hours": 12.6, "workday_since_update": 12.6,
                 "reason": external.format("12.6", "12.6"),
             }, True),
+            ("external_approval_no_explicit_threshold_disabled_pass", mon_last, mon_now, {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 5.0,
+                "workday_hours": 5.0, "workday_since_update": 5.0,
+                "reason": "外部审批等待（无显式阈值）",
+            }, False),
+            ("external_approval_rounded_zero_explicit_threshold_due_warn", mon_last, mon_now, {
+                "rule": "external_approval_sla_exceeded", "stagnant_hours": 4.0,
+                "workday_hours": 4.0, "workday_since_update": 4.0,
+                "reason": "外部审批等待超过 0.0h SLA，建议催审或切串栈。",
+            }, True),
             ("ready_upstream_stale_due_warn", mon_last, mon_now, {
                 "rule": "stale_waiting_on_ready_upstream", "stagnant_hours": 6.0,
                 "reason": ready.format("6.0"),
