@@ -6,8 +6,10 @@ import datetime as dt
 import gzip
 import io
 import json
+import math
 import os
 import re
+import shlex
 import sqlite3
 import statistics
 import subprocess
@@ -48,6 +50,12 @@ RELAY_HEALTH_PATH = Path(str(_CFG.get("relay_health_path") or os.environ.get("RE
 ARCHIVE_DIR = Path(str(_CFG.get("archive_dir") or os.environ.get("ORCA_ARCHIVE_DIR", os.path.join(ORCA_ROOT, "bots", "utility", "memory", "archive"))))
 ORCHESTRATION_DB = str(_CFG.get("orchestration_db") or os.environ.get("ORCA_ORCHESTRATION_DB", os.path.join(ORCA_ROOT, "orchestration.db")))
 AGENT_SESSION_DB = str(_CFG.get("agent_session_db") or os.environ.get("ORCA_AGENT_SESSION_DB", os.path.join(ORCA_ROOT, "agent-session-domain.db")))
+BOT_ITEMS_DB = str(
+    _CFG.get("bot_items_db")
+    or os.environ.get(
+        "ORCA_BOT_ITEMS_DB", os.path.join(ORCA_ROOT, "bot-items.sqlite")
+    )
+)
 
 SH_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -325,15 +333,10 @@ def _extract_owner_text(raw_text):
         prev = s
         # 1) Bracket header + optional Added:/Removed:/Changed: + <<< ... >>> blocks
         m = re.match(
-            r"^\[[^\n\]]+\]\s*\n(?:(?:Added|Removed|Changed):\s*\n)?<<<\n.*?\n>>>\s*",
+            r"^(?:\[[^\]]+\]\s*\n)?(?:(?:Added|Removed|Changed):\s*\n)?<<<\n.*?\n>>>\s*",
             s,
             flags=re.S,
         )
-        if m:
-            s = s[m.end():].strip()
-            continue
-        # 1b) Chained Added:/Removed:/Changed: <<< ... >>> left after MEMORY.md / memory/ header
-        m = re.match(r"^(?:Added|Removed|Changed):\s*\n<<<\n.*?\n>>>\s*", s, flags=re.S)
         if m:
             s = s[m.end():].strip()
             continue
@@ -370,7 +373,7 @@ def _extract_owner_text(raw_text):
             continue
         # 4) Single bracketed Orca notices ([Since your last message: ...], [Orca: ...], [Your ...])
         m = re.match(
-            r"^\[(?:Since your last message:|Orca:|Your (?:MEMORY\.md|memory/))[^\]]*\]\s*",
+            r"^(?:\[Since your last message:.*?\]\s*(?=\n\n|$)|\[(?:Orca:|Your (?:MEMORY\.md|memory/))[^\]]*\]\s*)",
             s,
             flags=re.S,
         )
@@ -394,6 +397,7 @@ def _extract_owner_text(raw_text):
         "<local-command",
         "[Orca:",
         "[Orca rules update]",
+        "[Request interrupted by user",
     )
     if s.startswith(reject_prefixes):
         return ""
@@ -994,6 +998,48 @@ def _open_orca_sqlite_ro(path):
     return con
 
 
+def _merge_intervals(intervals, clamp_start=None, clamp_end=None):
+    vals = []
+    out = []
+    for s, e in intervals or []:
+        s = (
+            max(float(s), float(clamp_start))
+            if clamp_start is not None
+            else float(s)
+        )
+        e = (
+            min(float(e), float(clamp_end))
+            if clamp_end is not None
+            else float(e)
+        )
+        if e > s and math.isfinite(s) and math.isfinite(e):
+            vals.append((s, e))
+    for s, e in sorted(vals):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def _subtract_intervals(base, cut):
+    cut = _merge_intervals(cut)
+    out = []
+    for s, e in _merge_intervals(base):
+        cur = s
+        for cs, ce in cut:
+            if ce <= cur:
+                continue
+            if cs >= e:
+                break
+            if cs > cur:
+                out.append((cur, min(cs, e)))
+            cur = max(cur, ce)
+        if cur < e:
+            out.append((cur, e))
+    return out
+
+
 def _interval_union_sec(intervals):
     """Return merged length of [start, end] intervals (seconds)."""
     if not intervals:
@@ -1014,6 +1060,59 @@ def _interval_union_sec(intervals):
     if cur_s is not None:
         total += cur_e - cur_s
     return max(0.0, total)
+
+
+def _weighted_labeled_union(labeled, clamp_start=None, clamp_end=None):
+    ivs = []
+    for s, e, label in labeled or []:
+        s = (
+            max(float(s), float(clamp_start))
+            if clamp_start is not None
+            else float(s)
+        )
+        e = (
+            min(float(e), float(clamp_end))
+            if clamp_end is not None
+            else float(e)
+        )
+        if e > s and math.isfinite(s) and math.isfinite(e):
+            ivs.append((s, e, label))
+    points = sorted({t for s, e, _ in ivs for t in (s, e)})
+    out = defaultdict(float)
+    for a, b in zip(points, points[1:]):
+        hits = [label for s, e, label in ivs if s <= (a + b) / 2.0 < e]
+        if hits:
+            share = (b - a) / len(hits)
+            for label, v in Counter(hits).items():
+                out[label] += share * v
+    return dict(out)
+
+
+def _pct_safe(part, total):
+    try:
+        p, t = float(part), float(total)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isfinite(p) and math.isfinite(t) and t > 0 and p > 0:
+        return round(min(100.0, 100.0 * p / t), 1)
+    return 0.0
+
+
+def _conserved_pcts(parts, total):
+    keys = list(parts)
+    if not keys:
+        return {}
+    try:
+        tot = float(total)
+    except (TypeError, ValueError):
+        tot = 0.0
+    if not math.isfinite(tot) or tot <= 0:
+        return {k: 0.0 for k in keys}
+    out = {k: _pct_safe(parts.get(k, 0.0), tot) for k in keys[:-1]}
+    out[keys[-1]] = round(
+        max(0.0, min(100.0, 100.0 - sum(out.values()))), 1
+    )
+    return out
 
 
 def _p90_seconds(values):
@@ -1268,7 +1367,13 @@ def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
     try:
         dcols = _table_columns(con, "dispatch_contexts")
         tcols = _table_columns(con, "tasks")
-        optional_d = ("last_failure", "progress_note", "progress_updated_at", "brief_fetched_at")
+        optional_d = (
+            "last_failure",
+            "progress_note",
+            "progress_updated_at",
+            "brief_fetched_at",
+            "creator_orca_session_id",
+        )
         optional_t = ("result",)
         select_parts = [
             "d.id", "d.status", "d.dispatched_at", "d.completed_at", "d.created_at", "d.origin_ref",
@@ -1292,8 +1397,10 @@ def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
     rows = []
     for row_vals in fetched:
         (
-            did, status, started_raw, completed_raw, created_raw, origin_ref, follow_id, retry_id,
-            title, spec_head, last_failure, progress_note, progress_updated_at, brief_fetched_at, result,
+            did, status, started_raw, completed_raw, created_raw, origin_ref,
+            follow_id, retry_id, title, spec_head, last_failure, progress_note,
+            progress_updated_at, brief_fetched_at, creator_orca_session_id,
+            result,
         ) = row_vals
         rows.append({
             "id": did,
@@ -1311,6 +1418,7 @@ def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
             "progress_updated_at": progress_updated_at or "",
             "brief_fetched_at": brief_fetched_at or "",
             "result": result or "",
+            "creator_orca_session_id": creator_orca_session_id or "",
         })
     row_by_id = {r["id"]: r for r in rows if r.get("id")}
     records = []
@@ -1331,6 +1439,7 @@ def _load_stage_records_from_db(db_path, items_by_uid, ctx_to_uid):
             "progress_updated_at": row.get("progress_updated_at") or "",
             "brief_fetched_at": row.get("brief_fetched_at") or "",
             "result": row.get("result") or "",
+            "creator_orca_session_id": row.get("creator_orca_session_id") or "",
             "uid": _resolve_dispatch_uid(row, row_by_id, ctx_to_uid),
         })
     return records
@@ -1375,7 +1484,58 @@ def _load_stage_records_from_item_links(all_items_by_bot, items_by_uid):
     return records
 
 
-def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
+def _dispatch_ctx_map(bot_items_db=None, links=None):
+    out = {}
+    pairs = [
+        (uid, lk)
+        for uid, lks in (links or {}).items()
+        for lk in (lks or [])
+        if isinstance(lk, dict)
+    ]
+    db = BOT_ITEMS_DB if bot_items_db is None else bot_items_db
+    if db and os.path.exists(db):
+        try:
+            con = _open_orca_sqlite_ro(db)
+            try:
+                if {"item_uid", "kind", "ref"} <= _table_columns(con, "item_links"):
+                    for item_uid, kind, ref in con.execute(
+                        "SELECT item_uid, kind, ref FROM item_links"
+                    ):
+                        pairs.append(
+                            (
+                                str(item_uid) if item_uid else "",
+                                {"kind": kind, "ref": ref},
+                            )
+                        )
+            finally:
+                con.close()
+        except Exception:
+            pass
+    for uid, lk in pairs:
+        if (
+            uid
+            and lk.get("ref")
+            and (lk.get("kind") or "").strip().lower() in ("", "dispatch")
+        ):
+            out.setdefault(str(lk["ref"]), str(uid))
+    return out
+
+
+def _load_dispatch_records(
+    db_path,
+    items_by_uid,
+    ctx_to_uid,
+    bot_items_db=None,
+    links=None,
+):
+    merged = {
+        **(ctx_to_uid or {}),
+        **_dispatch_ctx_map(bot_items_db=bot_items_db, links=links),
+    }
+    return _load_stage_records_from_db(db_path, items_by_uid, merged)
+
+
+def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None, bot_items_db=None):
     """Collect per-stage dispatch durations and per-item activity efficiency for one Asia/Shanghai date."""
     day_start_s, day_end_s, _, _ = sh_day_bounds(date_str)
     if all_items_by_bot is None:
@@ -1387,7 +1547,12 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
     source = "none"
     if resolved_db and os.path.exists(resolved_db):
         try:
-            records = _load_stage_records_from_db(resolved_db, items_by_uid, ctx_to_uid)
+            records = _load_dispatch_records(
+                resolved_db,
+                items_by_uid,
+                ctx_to_uid,
+                bot_items_db=bot_items_db,
+            )
             source = "sqlite"
         except Exception as exc:
             source_note = f"orchestration.db 读取失败（{type(exc).__name__}），已降级为 item links（仅最新一轮，未展开 follow-up 链）"
@@ -1403,6 +1568,7 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
     terminal_records = []
     filtered_system_wake = []
     filtered_failed_no_exec = []
+    day_records = []
     for rec in records:
         status = (rec.get("status") or "").strip().lower()
         if status == "pending":
@@ -1418,44 +1584,16 @@ def collect_stage_durations(date_str, all_items_by_bot=None, db_path=None):
         )
         if date_sec is None or not (day_start_s <= date_sec < day_end_s):
             continue
-        if _is_orca_system_wake_shell(rec):
-            dur = None
-            if settled_sec is not None and started_sec is not None and settled_sec >= started_sec:
-                dur = settled_sec - started_sec
-            filtered_system_wake.append({
-                "id": rec.get("id"),
-                "title": rec.get("title") or "",
-                "status": status,
-                "duration_sec": dur,
-            })
-            continue
-        if rec.get("settled_present"):
-            if started_sec is None or settled_sec is None or settled_sec < started_sec:
-                invalid_count += 1
-                continue
-            rec = dict(rec)
-            rec["duration_sec"] = settled_sec - started_sec
-            if _is_long_failed_no_execution(rec, rec["duration_sec"]):
-                filtered_failed_no_exec.append({
-                    "id": rec.get("id"),
-                    "title": rec.get("title") or "",
-                    "status": status,
-                    "duration_sec": rec["duration_sec"],
-                })
-                continue
-            rec["stage"] = classify_dispatch_stage(
-                rec.get("title"), bool(rec.get("is_follow_up")), rec.get("spec_head") or ""
-            )
-            terminal_records.append(rec)
-        elif status in ("dispatched", "running", "in_progress", "working", "active"):
-            if started_sec is None:
-                invalid_count += 1
-                continue
-            running_count += 1
-            if rec.get("uid"):
-                running_by_uid[rec["uid"]] += 1
-        else:
-            invalid_count += 1
+        day_records.append(rec)
+    filtered = _filter_valid_dispatches(day_records, float(time.time()))
+    invalid_count = filtered["invalid"]
+    running_count = len(filtered["running"])
+    terminal_records = filtered["terminal"]
+    filtered_system_wake = filtered["system_wake"]
+    filtered_failed_no_exec = filtered["failed_no_exec"]
+    running_by_uid = Counter(
+        r.get("uid") for r in filtered["running"] if r.get("uid")
+    )
 
     stage_secs = defaultdict(list)
     stage_items = defaultdict(set)
@@ -1688,6 +1826,2086 @@ def render_stage_durations(data):
         f"- 汇总：有效终态调度 {data.get('settled_count', 0)} 条、Worker 累计活跃合计 {_fmt_stage_min(data.get('total_active_sec'))} 分；"
         f"Top {len(top)} Item 合计活跃 {_fmt_stage_min(top_sec)} 分；"
         f"`running` {data.get('running_count', 0)} 条、未归因 {data.get('unattributed_count', 0)} 条。"
+    )
+    return lines
+
+
+# Item 216: top-down E2E conservation decomposition (interaction / help probes / task)
+_DEFAULT_BASH_TOOL_CATEGORIES = [("orca", ("orca",))]
+_HELP_SKIP = frozenset("echo printf grep rg awk sed cat".split())
+_SHELL_PREFIX_KEYWORDS = frozenset(
+    "if then elif else do while until ! time command exec builtin {".split()
+)
+_SHELL_SKIP_KEYWORDS = frozenset(
+    (
+        "for in case esac fi done function select return exit break continue "
+        "local declare typeset set unset shopt trap source . : true false [ [[ test"
+    ).split()
+)
+_HELP_H_EXCLUDE = frozenset(
+    (
+        "ls du df grep rg head tail sort chmod cp mv rm ssh scp tar zip unzip "
+        "mkdir ln wc cut tr sed awk cat find xargs free curl git"
+    ).split()
+)
+_WRAP_ARG_OPTS = frozenset(
+    ("-u", "-C", "-S", "-k", "-s", "--signal", "--kill-after", "-n", "-g", "-p")
+)
+_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
+_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC_RE = re.compile(
+    r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n.*?^\s*\2\s*$", re.S | re.M
+)
+_SHELL_SPLIT_RE = re.compile(
+    r"""('(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.|&&|\|\||[;|\n])""", re.S
+)
+_WAIT_OWNER_RE = re.compile(r"(?<![a-z])owner(?![a-z])|拍板|待确认|工作日")
+_WAIT_CI_PATTERN = r"(?<![a-z])ci(?![a-z])|pipeline|coverage|pre_commit|编译|构建|跑测"
+_WAIT_CI_RE = re.compile(_WAIT_CI_PATTERN)
+_WAIT_APPROVAL_RE = re.compile(r"(?<![a-z])(?:review|merge|ready)|审批|评审|合入")
+_SIGNAL_CLI_NOISE = frozenset(
+    (
+        "echo cd head tail sed cat wc grep rg sort tr cut awk xargs printf true "
+        "false test [ ls mkdir rm cp mv sleep export set pwd which tee uniq "
+        "dirname basename date env bash sh python python3"
+    ).split()
+)
+_PY_C_RE = re.compile(
+    r"(?<![A-Za-z0-9_])python3?(?:\s+-[A-Za-z]+)*\s+-[A-Za-z]*c\b"
+)
+
+
+def _get_wait_ci_re():
+    extra = _CFG.get("wait_ci_extra_regex")
+    if isinstance(extra, str) and extra.strip():
+        try:
+            return re.compile(
+                _WAIT_CI_PATTERN + "|(?:" + extra.strip() + ")", re.I
+            )
+        except re.error:
+            return _WAIT_CI_RE
+    return _WAIT_CI_RE
+
+
+def _split_shell_segments(cmd):
+    s, out, buf = str(cmd or ""), [], []
+    while True:
+        nxt = _HEREDOC_RE.sub("\n", s)
+        if nxt == s:
+            break
+        s = nxt
+    for part in _SHELL_SPLIT_RE.split(s):
+        if part in ("&&", "||", ";", "|", "\n"):
+            out.append("".join(buf))
+            buf = []
+        elif part:
+            buf.append(part)
+    return [x for x in out + ["".join(buf)] if x.strip()]
+
+
+def _tokenize_shell_segment(seg):
+    s = str(seg or "").strip()
+    if not s:
+        return []
+    try:
+        return shlex.split(s, posix=True)
+    except Exception:
+        return [
+            tok.strip("\"'")
+            for tok in re.findall(r"\"[^\"]*\"|'[^']*'|\S+", s)
+        ]
+
+
+def _strip_command_wrappers(tokens):
+    toks = list(tokens or [])
+    while toks:
+        t = toks[0]
+        if t.startswith(("#", "$(", "`")) or "$(" in t or "`" in t:
+            return []
+        if t.startswith("("):
+            toks[0] = t.lstrip("(")
+            if not toks[0]:
+                toks.pop(0)
+        elif t in _SHELL_PREFIX_KEYWORDS:
+            toks.pop(0)
+        elif t in _SHELL_SKIP_KEYWORDS or t == "export":
+            return []
+        elif _ASSIGN_TOKEN_RE.match(t):
+            toks.pop(0)
+        elif t in ("env", "timeout", "nice", "nohup", "sudo"):
+            toks.pop(0)
+            while toks and (
+                toks[0].startswith("-") or _ASSIGN_TOKEN_RE.match(toks[0])
+            ):
+                if toks[0] in _WRAP_ARG_OPTS and len(toks) > 1:
+                    toks = toks[2:]
+                else:
+                    toks = toks[1:]
+            if (
+                t == "timeout"
+                and toks
+                and re.match(r"^\d+(?:\.\d+)?[smhd]?$", toks[0])
+            ):
+                toks.pop(0)
+        else:
+            break
+    return toks
+
+
+def _normalize_cli_token(tok):
+    t = str(tok or "").strip().strip("'\"")
+    if not t:
+        return ""
+    if "ORCA_CLI_COMMAND" in t or t in (
+        "$ORCA",
+        "${ORCA}",
+        "$ORCA_CLI_COMMAND",
+    ):
+        return "orca"
+    if "/" in t or t.lower().endswith((".com", ".exe")):
+        base = os.path.basename(t)
+        if base.lower().endswith((".com", ".exe")):
+            base = base.rsplit(".", 1)[0]
+        t = "orca" if base == "orca" else base
+    return t if _CLI_TOKEN_RE.match(t) else ""
+
+
+def _extract_help_probes_from_segments(segments):
+    out = []
+    for seg in segments or []:
+        toks = _strip_command_wrappers(_tokenize_shell_segment(seg))
+        if not toks:
+            continue
+        base = os.path.basename(toks[0].strip("'\"")).lower()
+        if base in _HELP_SKIP:
+            continue
+        if base in ("python", "python3") and any(
+            t == "-c"
+            or (t.startswith("-c") and len(t) > 2 and not t.startswith("--"))
+            for t in toks[1:]
+        ):
+            continue
+        cli = _normalize_cli_token(toks[0])
+        if not cli:
+            continue
+        rest = [t.rstrip(")}") for t in toks[1:]]
+        if any(t == "--help" or t.startswith("--help=") for t in rest):
+            flag = "--help"
+        elif cli.lower() not in _HELP_H_EXCLUDE and "-h" in rest:
+            flag = "-h"
+        else:
+            continue
+        t2 = toks[1].strip("'\"") if len(toks) > 1 else ""
+        if (
+            t2
+            and not t2.startswith("-")
+            and t2 not in ("|", "&&", "||", ";", ">", ">>")
+            and not re.match(r"^\d*[<>]", t2)
+        ):
+            sub_arg = os.path.basename(t2)[:32] if "/" in t2 else t2[:32]
+            sub = f"{cli} {sub_arg}"
+        else:
+            sub = cli
+        out.append({"cli": cli, "subcmd": sub, "flag": flag})
+    return out
+
+
+def _extract_help_probes_from_command(cmd):
+    if not cmd:
+        return []
+    return _extract_help_probes_from_segments(_split_shell_segments(cmd))
+
+
+def _get_bash_tool_categories(explicit=None):
+    raw = explicit if explicit is not None else _CFG.get("bash_tool_categories")
+    out = []
+    for row in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        label = str(row[0]).strip()
+        if isinstance(row[1], (list, tuple)):
+            raw_tokens = row[1]
+        elif row[1]:
+            raw_tokens = [row[1]]
+        else:
+            raw_tokens = []
+        tokens = tuple(
+            str(t).strip().lower()
+            for t in raw_tokens
+            if str(t).strip()
+        )
+        out.append((label, tokens))
+    return [
+        (label, norm) for label, norm in out if label and norm
+    ] or list(_DEFAULT_BASH_TOOL_CATEGORIES)
+
+
+def _command_clis(cmd):
+    out = []
+    for seg in _split_shell_segments(cmd):
+        toks = _strip_command_wrappers(_tokenize_shell_segment(seg))
+        if toks:
+            out.append(_normalize_cli_token(toks[0]).lower())
+    return [c for c in out if c]
+
+
+def _classify_tool_category(tool_name, tool_input, categories):
+    name = str(tool_name or "")
+    if name != "Bash":
+        if name in ("Read", "Grep", "Glob"):
+            return "Read/Grep"
+        return "其他 Bash/Edit/Write"
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else ""
+    cmd = cmd if isinstance(cmd, str) else ""
+    if _extract_help_probes_from_command(cmd):
+        return "--help 盲探"
+    for cli in _command_clis(cmd):
+        for label, tokens in categories:
+            if cli in tokens:
+                return label
+    return "其他 Bash/Edit/Write"
+
+
+def _iter_top_level_jsonl_files(claude_projects_dir, bot_dirs, min_mtime=None):
+    root = (
+        Path(claude_projects_dir)
+        if claude_projects_dir is not None
+        else CLAUDE_PROJECTS_DIR
+    )
+    out = []
+    for row in bot_dirs or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 3:
+            continue
+        proj_dir = root / str(row[2])
+        if not proj_dir.exists():
+            continue
+        for jf in sorted(proj_dir.glob("*.jsonl")):
+            try:
+                st = jf.stat()
+            except OSError:
+                continue
+            if min_mtime is None or st.st_mtime >= min_mtime:
+                out.append((str(row[0]), str(row[2]), jf, st))
+    return out
+
+
+def _finalize_interaction_stats(rec):
+    e2e = rec["e2e"]
+    pcts = _conserved_pcts(
+        {"llm": rec["llm"], "tool": rec["tool"], "unattributed": rec["unattr"]},
+        rec["total"],
+    )
+    return {
+        "turns": len(e2e),
+        "p50_sec": float(statistics.median(e2e)) if e2e else 0.0,
+        "p90_sec": float(_p90_seconds(e2e)) if e2e else 0.0,
+        "max_sec": float(max(e2e)) if e2e else 0.0,
+        "total_e2e_sec": float(rec["total"]),
+        "llm_sec": float(rec["llm"]),
+        "tool_sec": float(rec["tool"]),
+        "unattributed_sec": float(rec["unattr"]),
+        "llm_pct": pcts.get("llm", 0.0),
+        "tool_pct": pcts.get("tool", 0.0),
+        "unattributed_pct": pcts.get("unattributed", 0.0),
+        "tool_calls": int(rec["calls"]),
+        "tool_by_cat_sec": {k: float(v) for k, v in rec["cat_sec"].items()},
+        "tool_by_cat_calls": {k: int(v) for k, v in rec["cat_calls"].items()},
+    }
+
+
+def _help_probe_status(tid, results, is_compound):
+    if tid not in results or results[tid] is None:
+        return "missing", None
+    if is_compound:
+        return "unverified_compound", results[tid]
+    return ("zero_exit" if not results[tid] else "nonzero"), results[tid]
+
+
+def _script_signal(turn):
+    py_n = 0
+    py_ivs = []
+    help_n = 0
+    cli = Counter()
+    for tid, _cat, ts, cmd in turn["tool_uses"]:
+        if _PY_C_RE.search(cmd):
+            py_n += 1
+            end = turn["tool_results"].get(tid)
+            if end is not None and end > ts:
+                py_ivs.append((ts, end))
+        help_n += len(_extract_help_probes_from_command(cmd))
+        cli.update(
+            c for c in _command_clis(cmd) if c not in _SIGNAL_CLI_NOISE
+        )
+    py_sec = _interval_union_sec(
+        _merge_intervals(py_ivs, turn["start"], turn["end"])
+    )
+    parts = []
+    if py_n:
+        parts.append(f"py-c×{py_n}({py_sec:.0f}s)")
+    parts.extend(
+        f"{k}×{v}" for k, v in cli.most_common(2) if v >= 5
+    )
+    if help_n:
+        parts.append(f"--help×{help_n}")
+    return ", ".join(parts) or "—"
+
+
+def _scan_bot_jsonl(
+    date_str,
+    claude_projects_dir=None,
+    bot_dirs=None,
+    bash_tool_categories=None,
+    native_map=None,
+    task_min_scan=None,
+    want_interaction=True,
+    want_help=True,
+):
+    day_start, day_end, _, _ = sh_day_bounds(date_str)
+    dirs = BOT_DIRS if bot_dirs is None else bot_dirs
+    labels = list(
+        dict.fromkeys(
+            str(r[0])
+            for r in dirs or []
+            if isinstance(r, (list, tuple)) and r
+        )
+    )
+    ordered = (
+        [b for b in BOTS if b in labels]
+        + [b for b in labels if b not in BOTS]
+        or list(BOTS)
+    )
+    categories = _get_bash_tool_categories(bash_tool_categories)
+
+    def newagg():
+        return {
+            "e2e": [],
+            "total": 0.0,
+            "llm": 0.0,
+            "tool": 0.0,
+            "unattr": 0.0,
+            "calls": 0,
+            "cat_sec": defaultdict(float),
+            "cat_calls": Counter(),
+        }
+
+    agg = {b: newagg() for b in ordered} if want_interaction else {}
+    auto_rec = newagg()
+    incomplete = {b: 0 for b in ordered} if want_interaction else {}
+    slowest, probe_uses, results = [], [], {}
+    chat_turns = defaultdict(list) if task_min_scan is not None else {}
+    native_map = native_map or {}
+    min_scan = (
+        day_start if task_min_scan is None else min(day_start, task_min_scan)
+    )
+    files = _iter_top_level_jsonl_files(
+        claude_projects_dir, dirs, min_mtime=min_scan
+    )
+    day_files_scanned = sum(
+        1 for _l, _p, _j, st in files if st.st_mtime >= day_start
+    )
+    keep = (
+        '"type":"user"',
+        '"type": "user"',
+        '"type":"assistant"',
+        '"type": "assistant"',
+        '"compact_boundary"',
+        '"type":"api-request"',
+        '"type": "api-request"',
+    )
+
+    def flush_task_turn(turn, chat_id):
+        if (
+            turn is not None
+            and turn["last"] is not None
+            and turn["last"] >= turn["start"]
+            and turn["last"] > 0
+        ):
+            chat_turns[chat_id].append(
+                (turn["start"], turn["last"], "\n".join(turn["texts"])[:20000])
+            )
+
+    def finish_turn(turn, jf):
+        if turn is None:
+            return
+        label, t_start, t_end = turn["label"], turn["start"], turn["end"]
+        if t_end is None:
+            if turn.get("source", "Owner直聊") == "Owner直聊":
+                incomplete[label] = incomplete.get(label, 0) + 1
+            return
+        if t_end < t_start:
+            return
+        cat_calls = Counter(cat for _tid, cat, _ts, _cmd in turn["tool_uses"])
+        labeled = [
+            (ts, turn["tool_results"][tid], cat)
+            for tid, cat, ts, _cmd in turn["tool_uses"]
+            if turn["tool_results"].get(tid) is not None
+            and ts > 0
+            and turn["tool_results"][tid] > ts
+        ]
+        tool_raw = [(s, e) for s, e, _c in labeled]
+        tool_sec = _interval_union_sec(
+            _merge_intervals(tool_raw, t_start, t_end)
+        )
+        cat_sec = _weighted_labeled_union(labeled, t_start, t_end)
+        trigger, pending, prev_kind, prev_ts = t_start, None, "user", None
+        llm_raw = []
+        for kind, ts in turn["events"]:
+            if not (ts > 0 and t_start <= ts <= t_end):
+                continue
+            if kind == "api":
+                if (
+                    ts > trigger
+                    and prev_kind != "assistant"
+                    and (pending is None or ts < pending)
+                ):
+                    pending = ts
+            elif kind == "compact":
+                trigger, pending, prev_kind = ts, None, "system"
+            elif kind == "tool_result":
+                trigger = max(trigger, ts)
+                pending, prev_kind = None, "tool_result"
+            elif kind == "assistant":
+                if pending is not None and trigger <= pending <= ts:
+                    start = pending
+                else:
+                    start = trigger
+                if prev_kind == "assistant" and prev_ts is not None:
+                    llm_raw.append((prev_ts, ts))
+                else:
+                    llm_raw.append((start, ts))
+                prev_ts, prev_kind = ts, "assistant"
+        llm_sec = _interval_union_sec(
+            _subtract_intervals(
+                _merge_intervals(llm_raw, t_start, t_end), tool_raw
+            )
+        )
+        e2e = max(0.0, t_end - t_start)
+        unattr = max(0.0, e2e - tool_sec - llm_sec)
+        if cat_sec:
+            top = max(
+                cat_sec,
+                key=lambda c: (
+                    float(cat_sec.get(c, 0.0)),
+                    int(cat_calls.get(c, 0)),
+                    c,
+                ),
+            )
+        elif cat_calls:
+            top = max(
+                cat_calls,
+                key=lambda c: (int(cat_calls.get(c, 0)), c),
+            )
+        else:
+            top = ""
+        if turn.get("source", "Owner直聊") == "Owner直聊":
+            target = agg.setdefault(label, newagg())
+        else:
+            target = auto_rec
+        target["e2e"].append(e2e)
+        for key, val in (
+            ("total", e2e),
+            ("llm", llm_sec),
+            ("tool", tool_sec),
+            ("unattr", unattr),
+            ("calls", len(turn["tool_uses"])),
+        ):
+            target[key] += val
+        for k, v in cat_sec.items():
+            target["cat_sec"][k] += v
+        for k, v in cat_calls.items():
+            target["cat_calls"][k] += v
+        preview = re.sub(r"\s+", " ", str(turn["owner_text"] or "")).strip()
+        preview = preview[:47] + "…" if len(preview) > 48 else preview
+        slowest.append(
+            {
+                "bot": label,
+                "session_short": jf.stem[:8],
+                "start_sh": dt.datetime.fromtimestamp(
+                    t_start, tz=SH_TZ
+                ).strftime("%H:%M:%S"),
+                "start_epoch": t_start,
+                "e2e_sec": e2e,
+                "llm_sec": llm_sec,
+                "tool_sec": tool_sec,
+                "unattributed_sec": unattr,
+                "tool_calls": len(turn["tool_uses"]),
+                "top_tool_cat": top,
+                "prompt_preview": preview,
+                "source": turn.get("source", "Owner直聊"),
+                "script_signal": _script_signal(turn),
+            }
+        )
+
+    for label, _proj, jf, _st in files:
+        chat_id = native_map.get(jf.stem) or jf.stem
+        inter_turn = None
+        task_turn = None
+        seen_boundary = False
+        is_worker_session = False
+        try:
+            with jf.open("r", encoding="utf-8", errors="ignore") as fp:
+                for line in fp:
+                    if not line.strip() or not any(tok in line for tok in keep):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("isSidechain"):
+                        continue
+                    typ = obj.get("type")
+                    ts = _parse_iso_epoch(obj.get("timestamp"))
+                    msg = obj.get("message")
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if isinstance(content, list):
+                        text = "\n".join(
+                            b["text"]
+                            for b in content
+                            if isinstance(b, dict)
+                            and b.get("type") == "text"
+                            and isinstance(b.get("text"), str)
+                        )
+                        has_tr = any(
+                            isinstance(b, dict)
+                            and b.get("type") == "tool_result"
+                            for b in content
+                        )
+                    else:
+                        text = content if isinstance(content, str) else ""
+                        has_tr = False
+                    if typ == "user":
+                        boundary = not (
+                            obj.get("isMeta")
+                            or obj.get("isCompactSummary")
+                            or has_tr
+                        )
+                        if boundary:
+                            cleaned = re.sub(
+                                r"<system-reminder>.*?</system-reminder>",
+                                "",
+                                str(text),
+                                flags=re.S,
+                            ).lstrip()
+                            if not seen_boundary:
+                                if cleaned.startswith(
+                                    "You are working inside Orca, a multi-agent IDE."
+                                ):
+                                    is_worker_session = True
+                                seen_boundary = True
+                        if task_min_scan is not None and boundary:
+                            flush_task_turn(task_turn, chat_id)
+                            if ts > 0:
+                                task_turn = {
+                                    "start": ts,
+                                    "last": None,
+                                    "texts": [str(text)[:4000]],
+                                }
+                            else:
+                                task_turn = None
+                        if want_interaction and boundary:
+                            finish_turn(inter_turn, jf)
+                            inter_turn = None
+                            if not is_worker_session:
+                                sdk = (
+                                    obj.get("promptSource") in (None, "sdk")
+                                    and obj.get("turnOrigin") in (None, "sdk")
+                                )
+                                owner_text = (
+                                    _extract_owner_text(text) if sdk else ""
+                                )
+                                auto = (
+                                    sdk
+                                    and not owner_text
+                                    and any(
+                                        k in str(text)
+                                        for k in (
+                                            "[Orca sent this automation run.",
+                                            "──── From:",
+                                            "[Agent mail.",
+                                        )
+                                    )
+                                    and not cleaned.startswith(
+                                        "You are working inside Orca, a multi-agent IDE."
+                                    )
+                                    and not cleaned.startswith(
+                                        "This session is being continued"
+                                    )
+                                )
+                                if (
+                                    (owner_text or auto)
+                                    and ts > 0
+                                    and day_start <= ts < day_end
+                                ):
+                                    if owner_text:
+                                        preview = owner_text
+                                    else:
+                                        preview = re.sub(
+                                            r"^(?:──── From:[^\n]*\n?|\[Orca sent this automation run\.[^\n]*\n?)",
+                                            "",
+                                            str(text),
+                                        ).strip()
+                                    source = (
+                                        "Owner直聊" if owner_text else "自动化·交办"
+                                    )
+                                    inter_turn = {
+                                        "label": label,
+                                        "owner_text": preview,
+                                        "start": ts,
+                                        "end": None,
+                                        "tool_uses": [],
+                                        "seen_tools": set(),
+                                        "tool_results": {},
+                                        "events": [],
+                                        "source": source,
+                                    }
+                        if isinstance(content, list):
+                            for block in content:
+                                if (
+                                    not isinstance(block, dict)
+                                    or block.get("type") != "tool_result"
+                                ):
+                                    continue
+                                tid = block.get("tool_use_id") or ""
+                                if tid and want_help and not is_worker_session:
+                                    results[tid] = (
+                                        block.get("is_error")
+                                        if "is_error" in block
+                                        else None
+                                    )
+                                if (
+                                    tid
+                                    and want_interaction
+                                    and inter_turn is not None
+                                    and ts > 0
+                                ):
+                                    inter_turn["tool_results"].setdefault(tid, ts)
+                        if (
+                            want_interaction
+                            and inter_turn is not None
+                            and has_tr
+                        ):
+                            inter_turn["events"].append(("tool_result", ts))
+                    elif typ == "assistant":
+                        if (
+                            task_min_scan is not None
+                            and task_turn is not None
+                            and ts > 0
+                        ):
+                            task_turn["last"] = ts
+                            if isinstance(content, str):
+                                if content.strip():
+                                    task_turn["texts"].append(content[:2000])
+                            else:
+                                blocks = (
+                                    content if isinstance(content, list) else []
+                                )
+                                for b in blocks:
+                                    if (
+                                        isinstance(b, dict)
+                                        and b.get("type") == "text"
+                                        and isinstance(b.get("text"), str)
+                                        and b.get("text").strip()
+                                    ):
+                                        task_turn["texts"].append(
+                                            b["text"][:2000]
+                                        )
+                                    elif (
+                                        isinstance(b, dict)
+                                        and b.get("type") == "tool_use"
+                                        and isinstance(b.get("input"), dict)
+                                    ):
+                                        task_turn["texts"].extend(
+                                            v[:1000]
+                                            for v in b["input"].values()
+                                            if isinstance(v, str) and v
+                                        )
+                        if (
+                            want_interaction
+                            and inter_turn is not None
+                            and text.strip()
+                            and ts > 0
+                        ):
+                            inter_turn["end"] = ts
+                        if isinstance(content, list):
+                            for block in content:
+                                if (
+                                    not isinstance(block, dict)
+                                    or block.get("type") != "tool_use"
+                                ):
+                                    continue
+                                name = block.get("name") or ""
+                                inp = block.get("input") or {}
+                                if name == "Bash" and isinstance(inp, dict):
+                                    cmd = inp.get("command")
+                                else:
+                                    cmd = ""
+                                cmd = cmd if isinstance(cmd, str) else ""
+                                if (
+                                    want_help
+                                    and not is_worker_session
+                                    and cmd
+                                    and ts > 0
+                                    and day_start <= ts < day_end
+                                ):
+                                    probes = _extract_help_probes_from_command(
+                                        cmd
+                                    )
+                                    if probes:
+                                        probe_uses.append(
+                                            (
+                                                label,
+                                                block.get("id") or "",
+                                                probes,
+                                                len(_split_shell_segments(cmd))
+                                                > 1,
+                                            )
+                                        )
+                                if want_interaction and inter_turn is not None:
+                                    tid = block.get("id") or ""
+                                    if tid and tid in inter_turn["seen_tools"]:
+                                        continue
+                                    if tid:
+                                        inter_turn["seen_tools"].add(tid)
+                                    cat = _classify_tool_category(
+                                        name, inp, categories
+                                    )
+                                    inter_turn["tool_uses"].append(
+                                        (tid, cat, ts, cmd)
+                                    )
+                        if want_interaction and inter_turn is not None:
+                            inter_turn["events"].append(("assistant", ts))
+                    elif (
+                        typ == "api-request"
+                        and want_interaction
+                        and inter_turn is not None
+                    ):
+                        inter_turn["events"].append(("api", ts))
+                    elif (
+                        typ == "system"
+                        and obj.get("subtype") == "compact_boundary"
+                        and want_interaction
+                        and inter_turn is not None
+                    ):
+                        inter_turn["events"].append(("compact", ts))
+            flush_task_turn(task_turn, chat_id)
+            finish_turn(inter_turn, jf)
+        except Exception:
+            continue
+    interaction = None
+    if want_interaction:
+        per_bot = {}
+        team_rec = newagg()
+        for b in ordered:
+            rec = agg.get(b) or newagg()
+            st = _finalize_interaction_stats(rec)
+            st["incomplete_turns"] = int(incomplete.get(b, 0))
+            per_bot[b] = st
+            team_rec["e2e"].extend(rec["e2e"])
+            for key in ("total", "llm", "tool", "unattr", "calls"):
+                team_rec[key] += rec[key]
+            for k, v in rec["cat_sec"].items():
+                team_rec["cat_sec"][k] += v
+            for k, v in rec["cat_calls"].items():
+                team_rec["cat_calls"][k] += v
+        team = _finalize_interaction_stats(team_rec)
+        slowest.sort(
+            key=lambda r: (
+                -r["e2e_sec"],
+                r["bot"],
+                r["session_short"],
+                r["start_epoch"],
+            )
+        )
+        interaction = {
+            "date": date_str,
+            "per_bot": per_bot,
+            "team": team,
+            "auto_mail_team": _finalize_interaction_stats(auto_rec),
+            "slowest": slowest[:10],
+            "incomplete_turns": sum(incomplete.values()),
+            "sessions_scanned": day_files_scanned,
+        }
+    help_probes = None
+    if want_help:
+        stat_keys = (
+            "zero_exit",
+            "nonzero",
+            "unverified_compound",
+            "missing",
+            "total",
+        )
+        by_bot = {b: dict.fromkeys(stat_keys, 0) for b in ordered}
+        cli_agg = {}
+        sub_agg = defaultdict(Counter)
+        c_zero = 0
+        c_nonzero = 0
+        for label, tid, probes, is_compound in probe_uses:
+            status, val = _help_probe_status(tid, results, is_compound)
+            if status == "unverified_compound":
+                if val:
+                    c_nonzero += len(probes)
+                else:
+                    c_zero += len(probes)
+            bstat = by_bot.setdefault(label, dict.fromkeys(stat_keys, 0))
+            for p in probes:
+                rec = cli_agg.setdefault(
+                    p["cli"],
+                    dict(cli=p["cli"], **dict.fromkeys(stat_keys, 0)),
+                )
+                for target in (rec, bstat):
+                    target[status] += 1
+                    target["total"] += 1
+                sub_agg[p["cli"]][p["subcmd"]] += 1
+        by_cli = [
+            dict(
+                rec,
+                subcmds=[
+                    {"subcmd": s, "count": c}
+                    for s, c in sub_agg[cli].most_common()
+                ],
+            )
+            for cli, rec in cli_agg.items()
+        ]
+        by_cli.sort(key=lambda r: (-r["zero_exit"], -r["total"], r["cli"]))
+        totals = {k: sum(r[k] for r in by_cli) for k in stat_keys[:4]}
+        help_probes = {
+            "date": date_str,
+            "total_probes": sum(totals.values()),
+            "zero_exit_count": totals["zero_exit"],
+            "nonzero_exit_count": totals["nonzero"],
+            "unverified_compound_count": totals["unverified_compound"],
+            "unverified_compound_overall_zero_count": c_zero,
+            "unverified_compound_overall_nonzero_count": c_nonzero,
+            "missing_result_count": totals["missing"],
+            "by_cli": by_cli,
+            "by_bot": by_bot,
+            "sessions_scanned": day_files_scanned,
+        }
+    return {
+        "interaction": interaction,
+        "help_probes": help_probes,
+        "chat_turns": chat_turns,
+        "sessions_scanned": len(files),
+        "day_files_scanned": day_files_scanned,
+    }
+
+
+def collect_interaction_e2e(
+    date_str,
+    claude_projects_dir=None,
+    bot_dirs=None,
+    bash_tool_categories=None,
+):
+    return _scan_bot_jsonl(
+        date_str,
+        claude_projects_dir=claude_projects_dir,
+        bot_dirs=bot_dirs,
+        bash_tool_categories=bash_tool_categories,
+        want_interaction=True,
+        want_help=False,
+    )["interaction"]
+
+
+def collect_help_probes(date_str, claude_projects_dir=None, bot_dirs=None):
+    return _scan_bot_jsonl(
+        date_str,
+        claude_projects_dir=claude_projects_dir,
+        bot_dirs=bot_dirs,
+        want_interaction=False,
+        want_help=True,
+    )["help_probes"]
+
+
+def _load_task_items(db_path):
+    out = {
+        "items": [],
+        "events": defaultdict(list),
+        "links": defaultdict(list),
+        "ok": False,
+        "err": "",
+    }
+    if not db_path or not os.path.exists(db_path):
+        return dict(out, err="missing bot-items db")
+    try:
+        con = _open_orca_sqlite_ro(db_path)
+        con.row_factory = sqlite3.Row
+        try:
+            if _table_columns(con, "items"):
+                for row in con.execute("SELECT * FROM items"):
+                    d = dict(row)
+                    if not d.get("uid"):
+                        continue
+                    d.update(
+                        uid=str(d["uid"]),
+                        chat_id=str(d["chat_id"]) if d.get("chat_id") else None,
+                        title=d.get("title") or "",
+                        status=(d.get("status") or "").strip(),
+                        created_sec=_ms_epoch_to_sec(d.get("created_at")),
+                        closed_sec=_ms_epoch_to_sec(d.get("closed_at")),
+                    )
+                    out["items"].append(d)
+            if _table_columns(con, "item_events"):
+                for row in con.execute("SELECT * FROM item_events"):
+                    d = dict(row)
+                    if d.get("item_uid"):
+                        d.update(
+                            uid=str(d["item_uid"]),
+                            created_sec=_ms_epoch_to_sec(d.get("created_at")),
+                        )
+                        out["events"][d["uid"]].append(d)
+                for evs in out["events"].values():
+                    evs.sort(
+                        key=lambda e: (
+                            e.get("created_sec") or 0.0,
+                            e.get("id") or 0,
+                        )
+                    )
+            if _table_columns(con, "item_links"):
+                for row in con.execute("SELECT * FROM item_links"):
+                    d = dict(row)
+                    if d.get("item_uid"):
+                        out["links"][str(d["item_uid"])].append(d)
+            out["ok"] = True
+        finally:
+            con.close()
+    except Exception as exc:
+        out["err"] = f"bot-items read failed ({type(exc).__name__})"
+    return out
+
+
+def _classify_wait_kind(state, note):
+    if str(state or "").strip().lower() == "needs_you":
+        return "owner"
+    note_s = str(note or "")
+    match = re.search(r"\[wait:([A-Za-z0-9_-]+)", note_s)
+    if match:
+        tag = match.group(1).lower()
+        if tag.startswith("owner"):
+            return "owner"
+        if tag.startswith("ci"):
+            return "ci"
+        if tag.startswith(("external-approval", "external-alignment")):
+            return "approval"
+        return "other"
+    for kind, rx in (
+        ("owner", _WAIT_OWNER_RE),
+        ("ci", _get_wait_ci_re()),
+        ("approval", _WAIT_APPROVAL_RE),
+    ):
+        if rx.search(note_s.lower()):
+            return kind
+    return "other"
+
+
+def _build_wait_intervals(item, events, now_epoch):
+    created = item.get("created_sec")
+    if created is None:
+        return []
+    end_default = (
+        item.get("closed_sec")
+        if item.get("closed_sec") is not None
+        else now_epoch
+    )
+    evs = []
+    for ev in events or []:
+        if (
+            (ev.get("kind") or "").strip().lower() != "status"
+            or ev.get("created_sec") is None
+        ):
+            continue
+        try:
+            d = (
+                ev["data"]
+                if isinstance(ev.get("data"), dict)
+                else json.loads(ev.get("data") or "{}")
+            )
+        except Exception:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        evs.append(
+            (
+                ev["created_sec"],
+                ev.get("id") or 0,
+                str(d.get("from") or "").lower(),
+                str(d.get("to") or "").lower(),
+                str(d.get("note") or ""),
+            )
+        )
+    evs.sort(key=lambda x: (x[0], x[1]))
+    if not evs:
+        status = str(item.get("status") or "").strip().lower()
+        if status in ("waiting", "needs_you") and end_default > created:
+            return [(created, end_default, _classify_wait_kind(status, ""))]
+        return []
+    out = []
+    state = evs[0][2] or "planned"
+    note = ""
+    start = created
+    for t, _eid, _frm, to, nt in evs:
+        t = max(t, start)
+        if state in ("waiting", "needs_you") and t > start:
+            out.append((start, t, _classify_wait_kind(state, note)))
+        if to:
+            state = to
+        note = nt if state in ("waiting", "needs_you") else ""
+        start = t
+    if state in ("waiting", "needs_you") and end_default > start:
+        out.append((start, end_default, _classify_wait_kind(state, note)))
+    return out
+
+
+def _summarize_task_rows(rows):
+    sum_keys = (
+        "e2e_sec",
+        "worker_wall_sec",
+        "worker_person_sec",
+        "bot_coord_sec",
+        "wait_ci_sec",
+        "wait_approval_sec",
+        "wait_owner_sec",
+        "wait_other_sec",
+    )
+    t = {k: sum(r.get(k, 0.0) for r in rows) for k in sum_keys}
+    e2e = t["e2e_sec"]
+    worker_wall = t["worker_wall_sec"]
+    worker_person = t["worker_person_sec"]
+    bot = t["bot_coord_sec"]
+    ext_wait = (
+        t["wait_ci_sec"]
+        + t["wait_approval_sec"]
+        + t["wait_owner_sec"]
+        + t["wait_other_sec"]
+    )
+    unattr = max(0.0, e2e - worker_wall - bot - ext_wait)
+    pcts = _conserved_pcts(
+        {
+            "worker": worker_wall,
+            "bot": bot,
+            "wait": ext_wait,
+            "unattributed": unattr,
+        },
+        e2e,
+    )
+    stage_secs = {
+        k: sum(r.get("stage_secs", {}).get(k, 0.0) for r in rows)
+        for k in STAGE_ORDER
+    }
+    conservation_error = abs((worker_wall + bot + ext_wait + unattr) - e2e)
+    return {
+        "items": len(rows),
+        "e2e_sec": e2e,
+        "worker_wall_sec": worker_wall,
+        "worker_person_sec": worker_person,
+        "concurrency": (worker_person / worker_wall) if worker_wall > 0 else 0.0,
+        "bot_coord_sec": bot,
+        "ext_wait_sec": ext_wait,
+        "wait_ci_sec": t["wait_ci_sec"],
+        "wait_approval_sec": t["wait_approval_sec"],
+        "wait_owner_sec": t["wait_owner_sec"],
+        "wait_other_sec": t["wait_other_sec"],
+        "unattributed_sec": unattr,
+        "worker_pct": pcts.get("worker", 0.0),
+        "bot_pct": pcts.get("bot", 0.0),
+        "wait_pct": pcts.get("wait", 0.0),
+        "unattributed_pct": pcts.get("unattributed", 0.0),
+        "stage_secs": stage_secs,
+        "worker_dispatch_count": sum(
+            r.get("worker_dispatch_count", 0) for r in rows
+        ),
+        "bot_turns": sum(r.get("bot_turns", 0) for r in rows),
+        "conservation_error_sec": conservation_error,
+    }
+
+
+def _filter_valid_dispatches(records, now_ep, fallback_created=False):
+    out = {
+        "terminal": [],
+        "running": [],
+        "system_wake": [],
+        "failed_no_exec": [],
+        "invalid": 0,
+    }
+    for rec in records or []:
+        status = (rec.get("status") or "").strip().lower()
+        if status == "pending":
+            continue
+        started = rec.get("started_sec")
+        if fallback_created and started is None:
+            started = rec.get("created_sec")
+        settled = rec.get("settled_sec")
+        if _is_orca_system_wake_shell(rec):
+            if (
+                settled is not None
+                and started is not None
+                and settled >= started
+            ):
+                dur = settled - started
+            else:
+                dur = None
+            out["system_wake"].append(
+                {
+                    "id": rec.get("id"),
+                    "title": rec.get("title") or "",
+                    "status": status,
+                    "duration_sec": dur,
+                }
+            )
+            continue
+        if rec.get("settled_present"):
+            if started is None or settled is None or settled < started:
+                out["invalid"] += 1
+                continue
+            r2 = dict(rec)
+            dur = settled - started
+            r2.update(started_sec=started, duration_sec=dur, end_sec=settled)
+            if _is_long_failed_no_execution(r2, dur):
+                out["failed_no_exec"].append(
+                    {
+                        "id": rec.get("id"),
+                        "title": rec.get("title") or "",
+                        "status": status,
+                        "duration_sec": dur,
+                    }
+                )
+            else:
+                r2["stage"] = classify_dispatch_stage(
+                    rec.get("title"),
+                    bool(rec.get("is_follow_up")),
+                    rec.get("spec_head") or "",
+                )
+                out["terminal"].append(r2)
+        elif status in (
+            "dispatched",
+            "running",
+            "in_progress",
+            "working",
+            "active",
+        ):
+            if started is None:
+                out["invalid"] += 1
+                continue
+            r2 = {
+                **rec,
+                "started_sec": started,
+                "end_sec": max(started, now_ep),
+                "duration_sec": max(0.0, now_ep - started),
+            }
+            r2["stage"] = classify_dispatch_stage(
+                rec.get("title"),
+                bool(rec.get("is_follow_up")),
+                rec.get("spec_head") or "",
+            )
+            out["running"].append(r2)
+        else:
+            out["invalid"] += 1
+    return out
+
+
+def _compute_task_e2e(
+    date_str,
+    *,
+    items_data=None,
+    bot_items_db=None,
+    orchestration_db=None,
+    agent_session_db=None,
+    claude_projects_dir=None,
+    bot_dirs=None,
+    now_epoch=None,
+    native_chat_map=None,
+    chat_turns=None,
+    sessions_scanned=None,
+):
+    day_start, day_end, _, _ = sh_day_bounds(date_str)
+    now_ep = float(time.time()) if now_epoch is None else float(now_epoch)
+    eff_end = min(now_ep, day_end)
+    dirs = BOT_DIRS if bot_dirs is None else bot_dirs
+    items_db = BOT_ITEMS_DB if bot_items_db is None else bot_items_db
+    orch_db = ORCHESTRATION_DB if orchestration_db is None else orchestration_db
+    agent_db = (
+        AGENT_SESSION_DB if agent_session_db is None else agent_session_db
+    )
+    data = items_data if items_data is not None else _load_task_items(items_db)
+    notes = (
+        []
+        if data.get("ok")
+        else ["bot-items 数据不可用：" + (data.get("err") or "missing")]
+    )
+    items = data.get("items") or []
+    events = data.get("events") or {}
+    links = data.get("links") or {}
+    if not items:
+        empty = {"items": [], "summary": _summarize_task_rows([])}
+        return {
+            "date": date_str,
+            "notes": notes,
+            "sessions_scanned": sessions_scanned or 0,
+            "lifecycle": dict(empty),
+            "day_window": dict(empty),
+        }
+    records = []
+    if orch_db and os.path.exists(orch_db):
+        try:
+            records = _load_dispatch_records(
+                orch_db,
+                {},
+                {},
+                bot_items_db=items_db,
+                links=links,
+            )
+        except Exception as exc:
+            notes.append(
+                "orchestration 数据降级："
+                + f"orchestration read failed ({type(exc).__name__})"
+            )
+    else:
+        notes.append("orchestration 数据降级：missing orchestration db")
+    filtered = _filter_valid_dispatches(
+        records, now_ep, fallback_created=True
+    )
+    dispatch_rows = [
+        {
+            "id": r.get("id"),
+            "uid": r.get("uid"),
+            "start_sec": r["started_sec"],
+            "end_sec": r["end_sec"],
+            "creator_orca_session_id": r.get("creator_orca_session_id"),
+            "stage": r.get("stage") or "other",
+        }
+        for r in filtered["terminal"] + filtered["running"]
+    ]
+    dispatches_by_uid = defaultdict(list)
+    ctx_ids_by_uid = defaultdict(set)
+    for uid, lks in links.items():
+        for lk in lks or []:
+            if (
+                (lk.get("kind") or "").strip().lower() in ("", "dispatch")
+                and lk.get("ref")
+            ):
+                ctx_ids_by_uid[uid].add(str(lk["ref"]))
+    for dr in dispatch_rows:
+        if dr.get("uid"):
+            dispatches_by_uid[dr["uid"]].append(dr)
+            if dr.get("id"):
+                ctx_ids_by_uid[dr["uid"]].add(str(dr["id"]))
+    bot_name_map = {}
+    for label, bdir, *_rest in dirs or []:
+        try:
+            bd = json.loads(
+                (Path(bdir) / "bot.json").read_text(encoding="utf-8")
+            )
+            if isinstance(bd, dict) and bd.get("id"):
+                bot_name_map[str(bd["id"])] = str(label)
+        except Exception:
+            pass
+    done_items = [
+        it
+        for it in items
+        if (it.get("status") or "").strip().lower() == "done"
+        and it.get("created_sec") is not None
+        and it.get("closed_sec") is not None
+        and it["closed_sec"] >= it["created_sec"]
+        and day_start <= it["closed_sec"] < day_end
+    ]
+    chat_to_items = defaultdict(set)
+    for it in items:
+        if it.get("chat_id"):
+            chat_to_items[str(it["chat_id"])].add(it["uid"])
+    for dr in dispatch_rows:
+        if dr.get("creator_orca_session_id") and dr.get("uid"):
+            chat_to_items[str(dr["creator_orca_session_id"])].add(dr["uid"])
+    if chat_turns is None:
+        min_scan = min([day_start] + [it["created_sec"] for it in done_items])
+        if native_chat_map is None:
+            if agent_db and os.path.exists(agent_db):
+                native_map = _load_native_chat_map(agent_db)
+            else:
+                native_map = {}
+        else:
+            native_map = native_chat_map
+        scan = _scan_bot_jsonl(
+            date_str,
+            claude_projects_dir=claude_projects_dir,
+            bot_dirs=dirs,
+            native_map=native_map,
+            task_min_scan=min_scan,
+            want_interaction=False,
+            want_help=False,
+        )
+        chat_turns = scan["chat_turns"]
+        if sessions_scanned is None:
+            sessions_scanned = scan["sessions_scanned"]
+    if sessions_scanned is None:
+        sessions_scanned = 0
+    turn_cache = {}
+
+    def item_turns(it):
+        uid = it["uid"]
+        if uid in turn_cache:
+            return turn_cache[uid]
+        session_ids = []
+        if it.get("chat_id"):
+            session_ids.append(str(it["chat_id"]))
+        for dr in dispatches_by_uid.get(uid, []):
+            if dr.get("creator_orca_session_id"):
+                session_ids.append(str(dr["creator_orca_session_id"]))
+        sessions = list(dict.fromkeys(session_ids))
+        ev_times = [
+            ev["created_sec"]
+            for ev in events.get(uid, [])
+            if ev.get("created_sec") is not None
+        ]
+        ctx_ids = ctx_ids_by_uid.get(uid) or set()
+        number_re = None
+        if it.get("number") is not None:
+            try:
+                number_re = re.compile(
+                    r"(?i)(?<![A-Za-z0-9])item[\s:#_-]*"
+                    + re.escape(str(int(it["number"])))
+                    + r"(?!\d)"
+                )
+            except Exception:
+                number_re = None
+        selected = []
+        for session_id in sessions:
+            turns = chat_turns.get(session_id) or []
+            if len(chat_to_items.get(session_id, set())) < 2:
+                selected.extend((s, e) for s, e, _b in turns)
+            else:
+                for s, e, blob in turns:
+                    if any(s <= t <= e for t in ev_times):
+                        selected.append((s, e))
+                    elif (
+                        number_re is not None
+                        and blob
+                        and number_re.search(blob)
+                    ):
+                        selected.append((s, e))
+                    elif blob and any(c and c in blob for c in ctx_ids):
+                        selected.append((s, e))
+        turn_cache[uid] = selected
+        return selected
+
+    def metrics(it, w_start, w_end):
+        if w_end <= w_start:
+            return None
+        e2e = w_end - w_start
+        stage_secs = {k: 0.0 for k in STAGE_ORDER}
+        person = 0.0
+        raw = []
+        count = 0
+        for dr in dispatches_by_uid.get(it["uid"], []):
+            s = max(dr["start_sec"], w_start)
+            e = min(dr["end_sec"], w_end)
+            if e <= s:
+                continue
+            dur = e - s
+            stage = dr.get("stage") or "other"
+            person += dur
+            count += 1
+            stage_secs[stage] = stage_secs.get(stage, 0.0) + dur
+            raw.append((s, e))
+        i_worker = _merge_intervals(raw, w_start, w_end)
+        worker_wall = _interval_union_sec(i_worker)
+        bot_raw = item_turns(it)
+        i_bot = _subtract_intervals(
+            _merge_intervals(bot_raw, w_start, w_end), i_worker
+        )
+        bot_sec = _interval_union_sec(i_bot)
+        i_exec = _merge_intervals(list(i_worker) + list(i_bot))
+        wait_parts = defaultdict(list)
+        for s, e, kind in _build_wait_intervals(
+            it, events.get(it["uid"], []), now_ep
+        ):
+            s2 = max(s, w_start)
+            e2 = min(e, w_end)
+            if e2 > s2:
+                bucket = (
+                    kind if kind in ("ci", "approval", "owner") else "other"
+                )
+                wait_parts[bucket].extend(
+                    _subtract_intervals([(s2, e2)], i_exec)
+                )
+        wait_secs = {
+            k: _interval_union_sec(
+                _merge_intervals(wait_parts[k], w_start, w_end)
+            )
+            for k in ("ci", "approval", "owner", "other")
+        }
+        ext_wait = sum(wait_secs.values())
+        unattr = max(0.0, e2e - worker_wall - bot_sec - ext_wait)
+        pcts = _conserved_pcts(
+            {
+                "worker": worker_wall,
+                "bot": bot_sec,
+                "wait": ext_wait,
+                "unattributed": unattr,
+            },
+            e2e,
+        )
+        owner_id = str(it.get("owner_bot_id") or "")
+        bot_name = bot_name_map.get(owner_id) or (
+            owner_id[:8] if owner_id else "Unknown"
+        )
+        bot_turns = sum(
+            1 for s, e in bot_raw if e > w_start and s < w_end
+        )
+        stage_out = {k: stage_secs.get(k, 0.0) for k in STAGE_ORDER}
+        return {
+            "uid": it["uid"],
+            "number": it.get("number"),
+            "bot": bot_name,
+            "title": it.get("title") or "",
+            "status": it.get("status") or "",
+            "created_sec": it.get("created_sec"),
+            "closed_sec": it.get("closed_sec"),
+            "window_start": w_start,
+            "window_end": w_end,
+            "e2e_sec": e2e,
+            "worker_wall_sec": worker_wall,
+            "worker_person_sec": person,
+            "concurrency": (person / worker_wall) if worker_wall > 0 else 0.0,
+            "worker_dispatch_count": count,
+            "stage_secs": stage_out,
+            "bot_coord_sec": bot_sec,
+            "bot_turns": bot_turns,
+            "ext_wait_sec": ext_wait,
+            "wait_ci_sec": wait_secs["ci"],
+            "wait_approval_sec": wait_secs["approval"],
+            "wait_owner_sec": wait_secs["owner"],
+            "wait_other_sec": wait_secs["other"],
+            "unattributed_sec": unattr,
+            "worker_pct": pcts.get("worker", 0.0),
+            "bot_pct": pcts.get("bot", 0.0),
+            "wait_pct": pcts.get("wait", 0.0),
+            "unattributed_pct": pcts.get("unattributed", 0.0),
+        }
+
+    lifecycle_rows = []
+    day_rows = []
+    for it in done_items:
+        row = metrics(it, it["created_sec"], it["closed_sec"])
+        if row:
+            lifecycle_rows.append(row)
+        row = metrics(
+            it,
+            max(it["created_sec"], day_start),
+            min(it["closed_sec"], eff_end),
+        )
+        if row:
+            day_rows.append(row)
+    lifecycle_rows.sort(
+        key=lambda r: (-r["e2e_sec"], str(r.get("number")), r["uid"])
+    )
+    if eff_end > day_start:
+        done_uids = {it["uid"] for it in done_items}
+        for it in items:
+            if it.get("uid") in done_uids or it.get("created_sec") is None:
+                continue
+            w_start = max(it["created_sec"], day_start)
+            closed_sec = it.get("closed_sec")
+            w_end = min(
+                closed_sec if closed_sec is not None else eff_end,
+                eff_end,
+            )
+            if w_end <= w_start:
+                continue
+            active = day_start <= it["created_sec"] < eff_end
+            if not active:
+                for ev in events.get(it["uid"], []):
+                    if (
+                        (ev.get("kind") or "").strip().lower() == "status"
+                        and ev.get("created_sec") is not None
+                        and day_start <= ev["created_sec"] < eff_end
+                    ):
+                        active = True
+                        break
+            if not active:
+                for dr in dispatches_by_uid.get(it["uid"], []):
+                    if (
+                        dr["end_sec"] > day_start
+                        and dr["start_sec"] < eff_end
+                    ):
+                        active = True
+                        break
+            if not active:
+                for s, e in item_turns(it):
+                    if e > day_start and s < eff_end:
+                        active = True
+                        break
+            if active:
+                row = metrics(it, w_start, w_end)
+                if row:
+                    day_rows.append(row)
+    day_rows.sort(
+        key=lambda r: (-r["e2e_sec"], str(r.get("number")), r["uid"])
+    )
+    return {
+        "date": date_str,
+        "notes": notes,
+        "sessions_scanned": sessions_scanned,
+        "lifecycle": {
+            "items": lifecycle_rows,
+            "summary": _summarize_task_rows(lifecycle_rows),
+        },
+        "day_window": {
+            "items": day_rows,
+            "summary": _summarize_task_rows(day_rows),
+        },
+    }
+
+
+def collect_task_e2e(
+    date_str,
+    bot_items_db=None,
+    orchestration_db=None,
+    agent_session_db=None,
+    claude_projects_dir=None,
+    bot_dirs=None,
+    now_epoch=None,
+    native_chat_map=None,
+):
+    return _compute_task_e2e(
+        date_str,
+        bot_items_db=bot_items_db,
+        orchestration_db=orchestration_db,
+        agent_session_db=agent_session_db,
+        claude_projects_dir=claude_projects_dir,
+        bot_dirs=bot_dirs,
+        now_epoch=now_epoch,
+        native_chat_map=native_chat_map,
+    )
+
+
+def collect_e2e_bundle(
+    date_str,
+    *,
+    bot_items_db=None,
+    orchestration_db=None,
+    agent_session_db=None,
+    claude_projects_dir=None,
+    bot_dirs=None,
+    now_epoch=None,
+    native_chat_map=None,
+    bash_tool_categories=None,
+):
+    items_db = BOT_ITEMS_DB if bot_items_db is None else bot_items_db
+    orch_db = ORCHESTRATION_DB if orchestration_db is None else orchestration_db
+    agent_db = (
+        AGENT_SESSION_DB if agent_session_db is None else agent_session_db
+    )
+    dirs = BOT_DIRS if bot_dirs is None else bot_dirs
+    data = _load_task_items(items_db)
+    day_start, day_end, _, _ = sh_day_bounds(date_str)
+    done_items = [
+        it
+        for it in data.get("items") or []
+        if data.get("ok")
+        and (it.get("status") or "").strip().lower() == "done"
+        and it.get("created_sec") is not None
+        and it.get("closed_sec") is not None
+        and it["closed_sec"] >= it["created_sec"]
+        and day_start <= it["closed_sec"] < day_end
+    ]
+    task_min_scan = min(
+        [day_start] + [it["created_sec"] for it in done_items]
+    )
+    if native_chat_map is None:
+        if agent_db and os.path.exists(agent_db):
+            native_chat_map = _load_native_chat_map(agent_db)
+        else:
+            native_chat_map = {}
+    scan = _scan_bot_jsonl(
+        date_str,
+        claude_projects_dir=claude_projects_dir,
+        bot_dirs=dirs,
+        bash_tool_categories=bash_tool_categories,
+        native_map=native_chat_map,
+        task_min_scan=task_min_scan,
+        want_interaction=True,
+        want_help=True,
+    )
+    task = _compute_task_e2e(
+        date_str,
+        items_data=data,
+        bot_items_db=items_db,
+        orchestration_db=orch_db,
+        agent_session_db=agent_db,
+        claude_projects_dir=claude_projects_dir,
+        bot_dirs=dirs,
+        now_epoch=now_epoch,
+        native_chat_map=native_chat_map,
+        chat_turns=scan["chat_turns"],
+        sessions_scanned=scan["sessions_scanned"],
+    )
+    return scan["interaction"], scan["help_probes"], task
+
+
+def _md_row(*cells):
+    return "| " + " | ".join(str(c) for c in cells) + " |"
+
+
+def _render_overview_e2e_lines(interaction_e2e, task_e2e, help_probes):
+    lines = []
+    if interaction_e2e is not None:
+        data = interaction_e2e or {}
+        t = data.get("team") or {}
+        slow = (data.get("slowest") or [])[:1]
+        stxt = ""
+        if slow:
+            s0 = slow[0]
+            stxt = (
+                f"；全含最慢单轮：{s0.get('bot', '-')}/"
+                f"`{s0.get('session_short', '-')}` "
+                f"{s0.get('start_sh', '-')} "
+                f"**{s0.get('e2e_sec', 0.0):.1f}s**"
+                f"（{s0.get('tool_calls', 0)} tools，"
+                f"主类 {s0.get('top_tool_cat') or '-'}，"
+                f"{s0.get('source') or 'Owner直聊'}）"
+            )
+        lines.append(
+            f"- 交互级 E2E（Owner→回复，已闭环轮次）："
+            f"**{t.get('turns', 0)} 轮**（未闭环 {data.get('incomplete_turns', 0)}） · "
+            f"P50 **{t.get('p50_sec', 0.0):.1f}s** / "
+            f"P90 **{t.get('p90_sec', 0.0):.1f}s** / "
+            f"Max **{t.get('max_sec', 0.0):.1f}s** · "
+            f"累计 E2E **{_fmt_stage_min(t.get('total_e2e_sec', 0.0))} 分**；"
+            f"守恒拆解：LLM思考 **{t.get('llm_pct', 0.0):.1f}%** + "
+            f"工具执行 **{t.get('tool_pct', 0.0):.1f}%** + "
+            f"未归因间隙 **{t.get('unattributed_pct', 0.0):.1f}%** = 100%"
+            f"{stxt}"
+        )
+    if task_e2e is not None:
+        for label, key in (
+            ("① 当日 Done 全生命周期墙钟", "lifecycle"),
+            ("② 当日窗口墙钟（当日 Done + 高耗时活跃）", "day_window"),
+        ):
+            s = ((task_e2e or {}).get(key) or {}).get("summary") or {}
+            lines.append(
+                f"- 任务级 E2E（{label}）：**{s.get('items', 0)} 个 Item** · "
+                f"墙钟累计 **{_fmt_stage_min(s.get('e2e_sec', 0.0))} 分**；"
+                f"守恒拆解：Worker去重执行 **{s.get('worker_pct', 0.0):.1f}%** + "
+                f"Bot协调 **{s.get('bot_pct', 0.0):.1f}%** + "
+                f"外部等待 **{s.get('wait_pct', 0.0):.1f}%**"
+                f"（CI {_fmt_stage_min(s.get('wait_ci_sec', 0.0))} / "
+                f"审批 {_fmt_stage_min(s.get('wait_approval_sec', 0.0))} / "
+                f"Owner {_fmt_stage_min(s.get('wait_owner_sec', 0.0))} / "
+                f"其他 {_fmt_stage_min(s.get('wait_other_sec', 0.0))} 分） + "
+                f"未归因空窗 **{s.get('unattributed_pct', 0.0):.1f}%** = 100%；"
+                f"Worker 人时并发 **{s.get('concurrency', 0.0):.2f}×**"
+            )
+    if help_probes is not None:
+        hp = help_probes or {}
+        top = " / ".join(
+            f"`{r.get('cli')}` {r.get('zero_exit', 0)}"
+            for r in (hp.get("by_cli") or [])[:5]
+        ) or "无"
+        lines.append(
+            f"- 0-Exit `--help` 盲探：**{hp.get('zero_exit_count', 0)} 次**"
+            f"（非零退出 {hp.get('nonzero_exit_count', 0)} / "
+            f"复合未验证 {hp.get('unverified_compound_count', 0)}"
+            f"（整体 Bash 回执 is_error=false "
+            f"{hp.get('unverified_compound_overall_zero_count', 0)} / true "
+            f"{hp.get('unverified_compound_overall_nonzero_count', 0)}） / "
+            f"无回执 {hp.get('missing_result_count', 0)}；"
+            f"探测段合计 {hp.get('total_probes', 0)}）· Top CLI：{top}"
+        )
+    return lines
+
+
+def render_interaction_e2e(interaction_e2e, help_probes=None):
+    data = interaction_e2e or {}
+    team = data.get("team") or {}
+    per_bot = data.get("per_bot") or {}
+    lines = [
+        "",
+        "### 3.5 交互级端到端（E2E）响应守恒拆解与 0-Exit --help 盲探",
+        "- 口径：仅统计 3 Bot 顶层会话 JSONL 中真实 Owner 发起且落在目标 "
+        "Asia/Shanghai 自然日的轮次；轮次终点取最后一条含非空 text 的 "
+        "assistant 行，无回复计入未闭环；"
+        "`E2E = LLM思考 + 工具执行 + 未归因间隙`，并行工具按扫描线 1/k 均摊。",
+    ]
+    if team.get("turns"):
+        lines.append(
+            f"- 全队合计：已闭环 **{team.get('turns', 0)} 轮**"
+            f"（未闭环 {data.get('incomplete_turns', 0)}） · "
+            f"P50 **{team.get('p50_sec', 0.0):.1f}s** / "
+            f"P90 **{team.get('p90_sec', 0.0):.1f}s** / "
+            f"Max **{team.get('max_sec', 0.0):.1f}s** · "
+            f"累计 E2E **{_fmt_stage_min(team.get('total_e2e_sec', 0.0))} 分**；"
+            f"LLM思考 **{team.get('llm_pct', 0.0):.1f}%** + "
+            f"工具执行 **{team.get('tool_pct', 0.0):.1f}%** + "
+            f"未归因间隙 **{team.get('unattributed_pct', 0.0):.1f}%** = 100%"
+        )
+    else:
+        lines.append("- 当日无已闭环 Owner 交互轮次（安全降级，不生成明细表）。")
+    lines.extend(
+        [
+            "",
+            "| Bot | 已闭环轮次 | 未闭环 | P50(s) | P90(s) | Max(s) | "
+            "累计E2E(分) | LLM思考(分/%) | 工具执行(分/%) | 未归因(分/%) | 工具调用 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+
+    def row(name, st, n_inc):
+        return _md_row(
+            name,
+            st.get("turns", 0),
+            n_inc,
+            f"{st.get('p50_sec', 0.0):.1f}",
+            f"{st.get('p90_sec', 0.0):.1f}",
+            f"{st.get('max_sec', 0.0):.1f}",
+            _fmt_stage_min(st.get("total_e2e_sec", 0.0)),
+            f"{_fmt_stage_min(st.get('llm_sec', 0.0))}/"
+            f"{st.get('llm_pct', 0.0):.1f}%",
+            f"{_fmt_stage_min(st.get('tool_sec', 0.0))}/"
+            f"{st.get('tool_pct', 0.0):.1f}%",
+            f"{_fmt_stage_min(st.get('unattributed_sec', 0.0))}/"
+            f"{st.get('unattributed_pct', 0.0):.1f}%",
+            st.get("tool_calls", 0),
+        )
+
+    for bot, st in per_bot.items():
+        lines.append(row(bot, st, st.get("incomplete_turns", 0)))
+    if team:
+        lines.append(row("**全队**", team, data.get("incomplete_turns", 0)))
+    am = data.get("auto_mail_team") or {}
+    if am.get("turns"):
+        lines.extend(
+            [
+                "",
+                "#### 3.5.0 自动化·交办轮次汇总（独立口径，不计入 Owner直聊主表）",
+                "| 来源 | 已闭环轮次 | P50(s) | P90(s) | Max(s) | 累计E2E(分) | "
+                "LLM思考% | 工具执行% | 未归因% | 工具调用 |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                _md_row(
+                    "自动化·交办",
+                    am.get("turns", 0),
+                    f"{am.get('p50_sec', 0.0):.1f}",
+                    f"{am.get('p90_sec', 0.0):.1f}",
+                    f"{am.get('max_sec', 0.0):.1f}",
+                    _fmt_stage_min(am.get("total_e2e_sec", 0.0)),
+                    f"{am.get('llm_pct', 0.0):.1f}%",
+                    f"{am.get('tool_pct', 0.0):.1f}%",
+                    f"{am.get('unattributed_pct', 0.0):.1f}%",
+                    am.get("tool_calls", 0),
+                ),
+            ]
+        )
+    hp = help_probes or {}
+    lines.extend(
+        [
+            "",
+            "#### 3.5.1 0-Exit `--help` / `-h` 盲探统计",
+            f"- 主口径 0-Exit（独立命令且 `is_error=false` 且有 `tool_result`）："
+            f"**{hp.get('zero_exit_count', 0)} 次**；"
+            f"非零退出对照 **{hp.get('nonzero_exit_count', 0)} 次**；"
+            f"复合未验证（含 `&&` / `||` / 分号 / 管道等复合链，"
+            f"整体 Bash 回执 `is_error=false` "
+            f"{hp.get('unverified_compound_overall_zero_count', 0)} / `true` "
+            f"{hp.get('unverified_compound_overall_nonzero_count', 0)}，"
+            f"不伪造 0-Exit）**{hp.get('unverified_compound_count', 0)} 次**；"
+            f"无回执 **{hp.get('missing_result_count', 0)} 次**；"
+            f"探测段合计 **{hp.get('total_probes', 0)} 段**"
+            f"（复合命令拆段计，`--help` 与 `-h` 均计；"
+            f"排除 `echo`/`printf`/`grep` 等误报与非帮助 `-h`）。",
+        ]
+    )
+    if hp.get("by_cli"):
+        lines.extend(
+            [
+                "",
+                "| CLI 首词 | 0-Exit | 非零退出 | 复合未验证 | 无回执 | 合计 | "
+                "典型子命令(Top 3) |",
+                "|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for rec in (hp.get("by_cli") or [])[:20]:
+            sub = " / ".join(
+                f"`{s.get('subcmd')}`({s.get('count')})"
+                for s in (rec.get("subcmds") or [])[:3]
+            ) or "-"
+            lines.append(
+                _md_row(
+                    f"`{rec.get('cli')}`",
+                    rec.get("zero_exit", 0),
+                    rec.get("nonzero", 0),
+                    rec.get("unverified_compound", 0),
+                    rec.get("missing", 0),
+                    rec.get("total", 0),
+                    sub,
+                )
+            )
+    else:
+        lines.append("- 当日无 `--help` / `-h` 盲探探测段。")
+    by_bot = hp.get("by_bot") or {}
+    if by_bot:
+        lines.extend(
+            [
+                "",
+                "| Bot | 0-Exit | 非零退出 | 复合未验证 | 无回执 | 合计 |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for bot, st in by_bot.items():
+            lines.append(
+                _md_row(
+                    bot,
+                    st.get("zero_exit", 0),
+                    st.get("nonzero", 0),
+                    st.get("unverified_compound", 0),
+                    st.get("missing", 0),
+                    st.get("total", 0),
+                )
+            )
+    cat_sec = team.get("tool_by_cat_sec") or {}
+    cat_calls = team.get("tool_by_cat_calls") or {}
+    tool_total = team.get("tool_sec", 0.0)
+    lines.extend(["", "#### 3.5.2 工具执行分类明细（全队）"])
+    if cat_sec or cat_calls:
+        lines.extend(
+            [
+                "| 工具分类 | 调用数 | 墙钟分摊(分) | 占工具执行% |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for c in sorted(
+            set(cat_sec) | set(cat_calls),
+            key=lambda c: (
+                -float(cat_sec.get(c, 0.0)),
+                -int(cat_calls.get(c, 0)),
+                c,
+            ),
+        ):
+            sec = float(cat_sec.get(c, 0.0))
+            lines.append(
+                _md_row(
+                    c,
+                    int(cat_calls.get(c, 0)),
+                    _fmt_stage_min(sec),
+                    f"{_pct_safe(sec, tool_total):.1f}%",
+                )
+            )
+    else:
+        lines.append("- 当日无已闭环轮次工具调用记录。")
+    slow = data.get("slowest") or []
+    lines.extend(
+        ["", "#### 3.5.3 单轮最慢 Top 10（按 E2E 墙钟，含 Owner直聊 + 自动化·交办）"]
+    )
+    if slow:
+        lines.extend(
+            [
+                "| # | Bot | Session | 起始(SH) | 来源 | E2E(s) | LLM(s) | "
+                "工具(s) | 未归因(s) | tools | 工具主类 | 脚本化信号 | 消息摘要 |",
+                "|---:|---|---|---|---|---:|---:|---:|---:|---:|---|---|---|",
+            ]
+        )
+        for idx, r in enumerate(slow[:10], 1):
+            pv = str(r.get("prompt_preview") or "").replace("|", "\\|") or "-"
+            signal = str(r.get("script_signal") or "—").replace("|", "\\|")
+            lines.append(
+                _md_row(
+                    idx,
+                    r.get("bot", "-"),
+                    f"`{r.get('session_short', '-')}`",
+                    r.get("start_sh", "-"),
+                    r.get("source") or "Owner直聊",
+                    f"{r.get('e2e_sec', 0.0):.1f}",
+                    f"{r.get('llm_sec', 0.0):.1f}",
+                    f"{r.get('tool_sec', 0.0):.1f}",
+                    f"{r.get('unattributed_sec', 0.0):.1f}",
+                    r.get("tool_calls", 0),
+                    r.get("top_tool_cat") or "-",
+                    signal,
+                    pv,
+                )
+            )
+    else:
+        lines.append("- 无已闭环慢轮次记录。")
+    return lines
+
+
+def render_task_e2e(task_e2e):
+    data = task_e2e or {}
+    lc = data.get("lifecycle") or {
+        "items": [],
+        "summary": _summarize_task_rows([]),
+    }
+    dw = data.get("day_window") or {
+        "items": [],
+        "summary": _summarize_task_rows([]),
+    }
+    ls = lc.get("summary") or {}
+    ds = dw.get("summary") or {}
+    lines = [
+        "",
+        "### 3.6 任务级端到端（E2E）交付守恒拆解（全生命周期 & 当日窗口）",
+        "- 口径：① **当日 Done 全生命周期墙钟** = 状态 `done` 且 `closed_at` "
+        "落在目标 Asia/Shanghai 自然日、窗口 `[created_at, closed_at]`；"
+        "② **当日窗口墙钟** = 当日 Done + 非 Done 但在当日窗口内有有效 Worker "
+        "调度或状态/Bot 活跃的 Item（含次日 Done / 当日 Canceled），窗口 "
+        "`[max(created_at, day_start), min(closed_at or effective_day_end, "
+        "effective_day_end)]`，`effective_day_end = min(now_epoch, day_end)`"
+        "（避免把未来时刻计入未归因空窗）。",
+        "- 4 块严格互斥守恒：`E2E = Worker去重执行 + Bot协调 + 外部等待 + 未归因空窗`；"
+        "Worker 区间取有效 `dispatch_contexts` 并集（复用 §3.4 的 "
+        "`sys_wake`/`long_failed_no_exec` 过滤），Bot 协调为 Bot 会话活跃轮次"
+        "扣除与 Worker 重叠部分，外部等待由 `item_events` 状态机重建并扣除与执行"
+        "重叠部分；共享会话（Home 等）仅纳入命中本 Item 事件时间或文本/命令显式"
+        "提及 Item 编号/关联 dispatch ID 的轮次。",
+    ]
+    if data.get("notes"):
+        lines.append(
+            "- 数据降级提示：" + "；".join(str(x) for x in data.get("notes") or [])
+        )
+    lines.extend(
+        [
+            "",
+            "| 口径 | Item数 | 墙钟E2E(分) | Worker去重执行(分/%) | "
+            "Worker人时(分) | 并发倍数 | Bot协调(分/%) | 外部等待(分/%) | "
+            "未归因空窗(分/%) | 守恒误差(s) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    scopes = (("当日 Done 全生命周期", ls), ("当日窗口", ds))
+    for label, s in scopes:
+        worker_wall = _fmt_stage_min(s.get("worker_wall_sec", 0.0))
+        worker_pct = s.get("worker_pct", 0.0)
+        bot_coord = _fmt_stage_min(s.get("bot_coord_sec", 0.0))
+        bot_pct = s.get("bot_pct", 0.0)
+        ext_wait = _fmt_stage_min(s.get("ext_wait_sec", 0.0))
+        wait_pct = s.get("wait_pct", 0.0)
+        unattr = _fmt_stage_min(s.get("unattributed_sec", 0.0))
+        unattr_pct = s.get("unattributed_pct", 0.0)
+        lines.append(
+            _md_row(
+                label,
+                s.get("items", 0),
+                _fmt_stage_min(s.get("e2e_sec", 0.0)),
+                f"{worker_wall}/{worker_pct:.1f}%",
+                _fmt_stage_min(s.get("worker_person_sec", 0.0)),
+                f"{s.get('concurrency', 0.0):.2f}×",
+                f"{bot_coord}/{bot_pct:.1f}%",
+                f"{ext_wait}/{wait_pct:.1f}%",
+                f"{unattr}/{unattr_pct:.1f}%",
+                f"{s.get('conservation_error_sec', 0.0):.4f}",
+            )
+        )
+    lines.extend(
+        [
+            "",
+            "#### 3.6.1 外部等待子分类（CI / 审批 / Owner / 其他）",
+            "| 口径 | CI | 审批 | Owner | 其他 | 外部等待合计 |",
+            "|---|---|---|---|---|---:|",
+        ]
+    )
+    for label, s in scopes:
+        e2e = s.get("e2e_sec", 0.0)
+        cells = [
+            f"{_fmt_stage_min(s.get(k, 0.0))}分("
+            f"{_pct_safe(s.get(k, 0.0), e2e):.1f}%)"
+            for k in (
+                "wait_ci_sec",
+                "wait_approval_sec",
+                "wait_owner_sec",
+                "wait_other_sec",
+            )
+        ]
+        lines.append(
+            _md_row(
+                label,
+                *cells,
+                f"{_fmt_stage_min(s.get('ext_wait_sec', 0.0))}分",
+            )
+        )
+    lines.append(
+        "- 6 阶段 Worker 人时展开（按本口径窗口裁剪，与 §3.4 互为口径展开）："
+    )
+    for label, s in scopes:
+        stg = s.get("stage_secs") or {}
+        person = s.get("worker_person_sec", 0.0)
+        stage_parts = [
+            f"{STAGE_LABELS[k]} {_fmt_stage_min(stg.get(k, 0.0))}分("
+            f"{_pct_safe(stg.get(k, 0.0), person):.1f}%)"
+            for k in STAGE_ORDER
+        ]
+        lines.append(f"  - {label}：" + " / ".join(stage_parts))
+    warn = [
+        f"{label} {s.get('unattributed_pct', 0.0):.1f}%"
+        for label, s in scopes
+        if s.get("e2e_sec", 0.0) > 0
+        and s.get("unattributed_pct", 0.0) > 40.0
+    ]
+    if warn:
+        lines.append(
+            f"- ⚠️ 未归因空窗占比告警（阈值 >40%）：{'；'.join(warn)}"
+        )
+    else:
+        lines.append("- 未归因空窗占比告警阈值 >40%：未触发")
+
+    def table(rows, heading):
+        lines.extend(["", heading])
+        if not rows:
+            lines.append("- 无符合口径的 Item（安全降级）。")
+            return
+        lines.extend(
+            [
+                "| Item | Bot | 任务标题 | 状态 | 墙钟(分) | Worker去重(分) | "
+                "Worker人时(分) | 并发 | Bot协调(分) | 外部等待(分) | "
+                "等待分类(CI/审批/Owner/其他) | 未归因(分) | 占比(W/B/Wait/U) |",
+                "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|",
+            ]
+        )
+        for r in rows[:20]:
+            num = r.get("number")
+            if num is not None:
+                lbl = f"#{num}"
+            else:
+                lbl = f"`{str(r.get('uid') or '-')[:8]}`"
+            title = (r.get("title") or "").replace("\n", " ").replace("|", "\\|")
+            title = title[:36] + "…" if len(title) > 36 else title
+            wt = (
+                f"{_fmt_stage_min(r.get('wait_ci_sec', 0.0))}/"
+                f"{_fmt_stage_min(r.get('wait_approval_sec', 0.0))}/"
+                f"{_fmt_stage_min(r.get('wait_owner_sec', 0.0))}/"
+                f"{_fmt_stage_min(r.get('wait_other_sec', 0.0))}"
+            )
+            pt = (
+                f"{r.get('worker_pct', 0.0):.1f}/"
+                f"{r.get('bot_pct', 0.0):.1f}/"
+                f"{r.get('wait_pct', 0.0):.1f}/"
+                f"{r.get('unattributed_pct', 0.0):.1f}%"
+            )
+            lines.append(
+                _md_row(
+                    lbl,
+                    r.get("bot", "Unknown"),
+                    title or "-",
+                    f"`{r.get('status', '-')}`",
+                    _fmt_stage_min(r.get("e2e_sec", 0.0)),
+                    _fmt_stage_min(r.get("worker_wall_sec", 0.0)),
+                    _fmt_stage_min(r.get("worker_person_sec", 0.0)),
+                    f"{r.get('concurrency', 0.0):.2f}×",
+                    _fmt_stage_min(r.get("bot_coord_sec", 0.0)),
+                    _fmt_stage_min(r.get("ext_wait_sec", 0.0)),
+                    wt,
+                    _fmt_stage_min(r.get("unattributed_sec", 0.0)),
+                    pt,
+                )
+            )
+        if len(rows) > 20:
+            lines.append(
+                f"- 其余 {len(rows) - 20} 个 Item 已省略"
+                f"（全量 {len(rows)} 个，按 E2E 墙钟降序展示 Top 20）。"
+            )
+
+    table(
+        lc.get("items") or [],
+        "#### 3.6.2 当日 Done 全生命周期 Item 明细（按 E2E 墙钟 Top 20）",
+    )
+    table(
+        dw.get("items") or [],
+        "#### 3.6.3 当日窗口 Item 明细（当日 Done + 高耗时活跃，按 E2E 墙钟 Top 20）",
     )
     return lines
 
@@ -2773,13 +4991,14 @@ def _load_session_bot_map(bot_states=None):
     return out
 
 
-def _load_native_chat_map():
+def _load_native_chat_map(db_path=None):
     """Map Claude native session IDs (.jsonl stems) to Orca chat IDs from agent-session-domain.db."""
+    resolved_db = AGENT_SESSION_DB if db_path is None else db_path
     out = {}
-    if not AGENT_SESSION_DB or not os.path.exists(AGENT_SESSION_DB):
+    if not resolved_db or not os.path.exists(resolved_db):
         return out
     try:
-        con = _open_orca_sqlite_ro(AGENT_SESSION_DB)
+        con = _open_orca_sqlite_ro(resolved_db)
         try:
             rows = con.execute(
                 "SELECT session_id, record_json FROM agent_session_records "
@@ -2831,7 +5050,7 @@ def load_cleanup_refused_state(path=None):
     return refused if isinstance(refused, dict) else {}
 
 
-def collect_context_noise(date_str, bot_states=None, refused_state_path=None):
+def collect_context_noise(date_str, bot_states=None, refused_state_path=None, native_chat_map=None):
     # 1) 3 Bot SOUL.md / MEMORY.md + memory/ Anti-Slop audit
     doc_rows = []
     proj_label_map = {}
@@ -2915,7 +5134,7 @@ def collect_context_noise(date_str, bot_states=None, refused_state_path=None):
                     "lastActivityAt": chat.get("lastActivityAt"),
                 }
     session_bot_map = _load_session_bot_map(bot_states)
-    native_chat_map = _load_native_chat_map()
+    native_chat_map = _load_native_chat_map() if native_chat_map is None else native_chat_map
     refused_state = load_cleanup_refused_state(refused_state_path)
 
     def _row_in_day(ts_val):
@@ -3543,6 +5762,7 @@ def render_cache_rebuild_section(cw_split):
 def render_three_dimension_overview(
     date_str, csv_data, total_usage, by_me, hit_pct_val, north_star, cw_split,
     stage_durations, noise, anomalies, rework_class,
+    interaction_e2e=None, task_e2e=None, help_probes=None,
 ):
     lines = ["", "## 0. 三维度指标总览（成本 / 工作效率 / 效果）"]
     source = csv_data.get("source") or "unavailable"
@@ -3609,6 +5829,7 @@ def render_three_dimension_overview(
         lines.append("- 模型 tier 占比：N/A（无模型用量记录）")
 
     lines.extend(["", "### 0.2 二、工作效率（工作热点时长、阻塞与 SSOT 共性）"])
+    lines.extend(_render_overview_e2e_lines(interaction_e2e, task_e2e, help_probes))
     stg = (stage_durations or {}).get("stages") or {}
     stage_parts = []
     for key in STAGE_ORDER:
@@ -3773,7 +5994,8 @@ def main():
     if not cost_available:
         north_star["usd_per_done"] = None
     bot_states, wt_txt, work_txt, tags_found = collect_orca_state(all_items_by_bot=north_star["all_items_by_bot"])
-    noise = collect_context_noise(args.date, bot_states=bot_states)
+    native_chat_map = _load_native_chat_map()
+    noise = collect_context_noise(args.date, bot_states=bot_states, native_chat_map=native_chat_map)
     total, by_me, by_hour, cw_split = parse_usage(args.date, compact_ts_map=noise["compact_ts_map"])
     cost_total_usd, cost_top10 = build_cost_top10(csv_data, noise["sid_role_map"])
     if not cost_available:
@@ -3797,6 +6019,7 @@ def main():
     item_mr_costs = build_item_mr_costs(csv_data, cost_context)
     stage_durations = collect_stage_durations(args.date, all_items_by_bot=north_star["all_items_by_bot"])
     rework_class = classify_rework_candidates(north_star["candidates"], stage_durations)
+    interaction_e2e, help_probes, task_e2e = collect_e2e_bundle(args.date, native_chat_map=native_chat_map)
 
     if cost_available:
         cost_head_line = (
@@ -3820,6 +6043,7 @@ def main():
     lines.extend(render_three_dimension_overview(
         args.date, csv_data, total, by_me, hit_pct_val, north_star, cw_split,
         stage_durations, noise, anomalies, rework_class,
+        interaction_e2e=interaction_e2e, task_e2e=task_e2e, help_probes=help_probes,
     ))
     lines.extend([
         "",
@@ -3985,6 +6209,7 @@ def main():
 
     lines.extend(render_item_mr_costs(item_mr_costs))
     lines.extend(render_stage_durations(stage_durations))
+    lines.extend(render_interaction_e2e(interaction_e2e, help_probes) + render_task_e2e(task_e2e))
     lines.extend(["", "## 4. 全队 3 Bot 活跃状态与灰度标签统计"])
     if tags_found:
         lines.append("- 已识别灰度标签：")

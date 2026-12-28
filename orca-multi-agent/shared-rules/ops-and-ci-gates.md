@@ -14,6 +14,7 @@
 8. **主线单一对口升级（Lead先问Planner，禁直弹 Owner 待决卡）**：凡由 `Planner` 派发的主线项目与 MR 专项，`Lead` 遇到任何范围疑问、目标分支不符、超界授权、线上画像缺口或阻塞，**一律先发 `question` 回问 `Planner`，严禁直接在 `Lead` 事项上切 `Needs you` 卡片打扰 Owner**；`Planner` 能在既有授权内核实解锁的当场解决，确需 Owner 拍板的由 `Planner` 补齐完整主线背景后统一向 Owner 提问。仅 Owner 本人直接发给 `Lead` 的独立小活，才允许 `Lead` 直接向 Owner 发起 `Needs you`。
 9. **`org-a/shared-skills` 禁设 CI 与禁提交重型单测（仅做正常端到端验证）**：Owner 明确不在 `org-a/shared-skills` 仓库设置 CI；**严禁在该仓任何分支或 MR 中新增、修改或保留 `.ci-platform/pipelines/` 流水线配置，也严禁提交大体积 `tests/` 单元测试套件与 Mock 夹具**；严禁挂 `ci_watch`，也严禁把平台默认检查项（Work Item / 隐私安全 / pipeline Analysis / AI Code Review）笼统报作「原生 CI 通过」。该仓交付须**脚本极简克制**，验证一律只做**源码外 `/tmp` 隔离的正常端到端（E2E）冒烟验证**（用真实目标仓样例核验端到端输入输出与扩展契约零回退，不写 `.pyc`/缓存、不把测试代码塞入仓库）。
 10. **远端跳板会话禁凭 `closed` 臆测 MFA 提前喊人**：凡需通过 `jump-remote-session` 连 relay-host 或其他跳板机的任务，当原会话为 `closed` 时**严禁臆测“重新连接一定会弹 MFA”而提前发 `Needs you` 问 Owner 要不要发 MFA**；必须先实测调用 `jump_session.py open`（复用有效 Kerberos 票据时常直接免 MFA 进入 `ready`），直接 `ready` 则静默继续执行，**唯有 `status` 真实落入 `mfa_wait` 状态时**才发卡片喊 Owner 点手机MFA app批准。
+11. **Top-Down 端到端打点、先替换再下线与轻量工程常识（2026-12-28 Owner 定调）**：① **打点/监控一律自顶向下（Top-Down）建设**——**Top 端到端总量必须绝对准确**；初期向下拆解（breakdown）**允许保留 `unknown` / 未归因桶**（后续按需逐步补齐），**严禁为了消灭 `unknown` 靠脆弱正则事后猜词而牺牲 Top 准确性或把脚本写重**；② **刚需监控禁一刀切关停**——现有监控/统计工具若臃肿或数据不准，必须先做出简洁准确的新方案、实跑上线证明更好后，再下线旧方案；③ **轻量工程常识**——测试与生产代码保持同量级、能测真路径就不做不必要 Mock、简单优先、`orca_setups` 泛化止步于薄封装。
 
 ## 二、外部写操作授权边界表（消除跨文档口径冲突）
 
