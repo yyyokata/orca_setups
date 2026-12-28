@@ -19,6 +19,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import audit_cron_effectiveness as audit  # noqa: E402
+import cron_cleanup_chats as cleanup  # noqa: E402
 import cron_sync_setups  # noqa: E402
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -2981,6 +2982,220 @@ class CanaryWindowAnchorTests(unittest.TestCase):
         profile["effectiveness_audit"]["canary_live_compare_max_age_minutes"] = -5
         rt = audit.resolve_runtime(profile, None)
         self.assertEqual(rt["settings"]["canary_live_compare_max_age_minutes"], 0.0)
+
+class CleanupReminderLogContractTests(unittest.TestCase):
+    def test_new_reminder_and_zombie_log_lines_keep_audit_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = os.path.join(tmp, "cron-cleanup.log")
+            summary = {
+                "timestamp": "2026-12-27 13:55:00",
+                "mode": "live",
+                "ok": True,
+                "stalledFindings": 0,
+                "stalledAlertSent": False,
+                "totalCandidates": 1,
+                "bots": {
+                    "Utility": {
+                        "totalOpen": 2,
+                        "protected": [],
+                        "kept": [],
+                        "candidates": [{"id": "aaaaaaaa-1111", "rule": "rule3_idle_over_24h",
+                                        "ageHours": 30.0, "title": "old chat"}],
+                        "closeResults": [{
+                            "closed": 0,
+                            "refused": 1,
+                            "refusedByReason": {"busy": 1},
+                            "refusedChats": [{"id": "zzzzzzzz-2222", "reason": "busy", "title": "zombie"}],
+                        }],
+                        "refusedZombies": [{"id": "zzzzzzzz-2222", "bot": "Utility",
+                                            "refusedHours": 30.0, "reason": "busy", "title": "zombie"}],
+                    }
+                },
+                "refusedZombieCount": 1,
+                "refusedZombies": [{"id": "zzzzzzzz-2222", "bot": "Utility",
+                                    "refusedHours": 30.0, "reason": "busy", "title": "zombie"}],
+                "reminderDate": "2026-12-27",
+                "reminderWorkHours": True,
+                "reminderCandidates": [{
+                    "bot": "Utility", "chatId": "bbbbbbbb-3333", "title": "long active",
+                    "isHome": False, "sizeBytes": 6 * 1024 * 1024, "sizeMB": 6.0,
+                    "compacts": 2, "lastActivityAt": 1, "lastActivityAgoHours": 0.2,
+                    "hitRule": "jsonl_gt_5mb", "dedupeKey": "Utility|bbbbbbbb-3333",
+                    "alreadyReminded": False,
+                }],
+                "reminderSelected": {
+                    "bot": "Utility", "chatId": "bbbbbbbb-3333", "title": "long active",
+                    "isHome": False, "sizeBytes": 6 * 1024 * 1024, "sizeMB": 6.0,
+                    "compacts": 2, "lastActivityAt": 1, "lastActivityAgoHours": 0.2,
+                    "hitRule": "jsonl_gt_5mb", "dedupeKey": "Utility|bbbbbbbb-3333",
+                    "alreadyReminded": False,
+                },
+                "reminderPreview": "[长会话轻提醒] 本会话 .jsonl 当前体积 6.00MB，压缩次数 2 次。",
+                "reminderSent": True,
+                "reminderSuppressed": "",
+                "warnings": [],
+                "errors": [],
+            }
+            Path(log_file).write_text(cleanup.format_log_entry(summary, verbose=False), encoding="utf-8")
+            runtime, spec = make_cleanup_runtime(tmp, log_file, ["Utility"])
+
+            def runner(cmd, timeout=60, env=None):
+                if cmd[1:3] == ["worktree", "ps"]:
+                    return ok_json({"worktrees": []})
+                if cmd[1:3] == ["automations", "list"]:
+                    return ok_json({"automations": []})
+                if cmd[1:3] == ["bot", "chats"]:
+                    return ok_json({"chats": []})
+                if cmd[1:4] == ["bot", "item", "list"]:
+                    return ok_json({"items": []})
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            entries = audit.parse_log_entries(log_file)
+            self.assertEqual(len(entries), 1)
+            self.assertTrue(entries[0]["head"].startswith("[cron_cleanup_chats]"))
+            self.assertEqual(audit.parse_fields(entries[0]["head"]).get("mode"), "live")
+            self.assertEqual(audit._parse_refused_map(entries[0]["lines"]), {"zzzzzzzz": "busy"})
+
+            res = audit.probe_cleanup(
+                runtime, spec, runtime["settings"], NOW_TS, NOW_TS - 3600, runner, {}
+            )
+            details = res["details"]
+            for key in (
+                "closed", "stale_residual", "refused_stale", "refused_zombie_24h",
+                "refused_zombies", "protected", "protected_stale", "mis_kill",
+                "total_open_chats", "total_open_items", "last_round_ok",
+                "last_round_ts", "refused_count", "cleanup_state_error", "internal_bots",
+            ):
+                self.assertIn(key, details)
+            self.assertTrue(details["last_round_ok"])
+            self.assertEqual(details["refused_count"], 1)
+
+
+class ReminderOwnerEvidenceTests(unittest.TestCase):
+    def test_reminder_prefix_excluded_from_person_evidence_without_hiding_real_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_min_runtime(tmp)["settings"]
+            settings["cleanup_cfg"] = {
+                "owner_bots": ["Utility"],
+                "bot_prefix_names": ["Utility", "Planner"],
+                "notify_prefix_names": ["Utility"],
+            }
+            wt = {"worktrees": [{"agents": [
+                {"orcaSessionId": "sid-rem", "state": "idle",
+                 "botLatestRequest": {"from": "person",
+                                      "text": "[长会话轻提醒] 本会话 .jsonl 体积偏大"}},
+                {"orcaSessionId": "sid-real", "state": "idle",
+                 "botLatestRequest": {"from": "person", "text": "帮我看下这个日志"}},
+                {"orcaSessionId": "sid-auto", "state": "idle",
+                 "botLatestRequest": {"from": "automation", "text": "定时任务"}},
+            ]}]}
+            working, person, auto = audit._extract_worktree_sessions(wt)
+            self.assertEqual(working, set())
+            self.assertEqual(person, {"sid-real"})
+            self.assertEqual(auto, {"sid-auto"})
+            reminder = "[长会话轻提醒] 本会话 .jsonl 当前体积 8.00MB"
+            self.assertFalse(audit._is_owner_participated_chat(
+                "Utility", {"id": "c_rem", "title": "排查环境", "lastAsked": reminder},
+                set(), set(), settings))
+            self.assertTrue(audit._is_owner_participated_chat(
+                "Utility", {"id": "c_title", "title": "刚才讨论的架构", "lastAsked": reminder},
+                set(), set(), settings))
+            self.assertTrue(audit._is_owner_participated_chat(
+                "Utility", {"id": "c_real", "title": "排查环境", "lastAsked": "再帮我看下这个日志"},
+                set(), set(), settings))
+            self.assertTrue(audit._is_owner_participated_chat(
+                "Utility", {
+                    "id": "c_url",
+                    "title": "https://github.com/stablyai/orca/releases/tag/an...",
+                    "lastAsked": "手机里是0.0.82",
+                },
+                set(), set(), settings))
+            self.assertFalse(audit._is_owner_participated_chat(
+                "Utility", {
+                    "id": "c_url",
+                    "title": "https://github.com/stablyai/orca/releases/tag/an...",
+                    "lastAsked": reminder,
+                },
+                set(), set(), settings))
+
+    def test_owner_state_read_from_same_cleanup_state_scoped_by_bot_and_open_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now_ms = int(NOW_TS * 1000)
+            old_ms = now_ms - 30 * 3600 * 1000
+            reminder = "[长会话轻提醒] 本会话 .jsonl 当前体积 6.00MB"
+            log_file = os.path.join(tmp, "cron-cleanup.log")
+            Path(log_file).write_text("\n".join([
+                "[2026-12-27 13:00:00] [cron_cleanup_chats] mode=live ok=True stalled=0 alert_sent=False candidates=0",
+                "- Utility: open=1 protected=1 kept=0 close_candidates=0 closed=0 refused=0",
+                "- Lead: open=1 protected=0 kept=0 close_candidates=1 closed=0 refused=0",
+            ]) + "\n", encoding="utf-8")
+            state_file = os.path.join(tmp, "cleanup-state.json")
+            Path(state_file).write_text(json.dumps({
+                "version": 1,
+                "refused_chats": {},
+                "owner_participated_chats": {
+                    "owner-open": {"bot": "Utility", "recorded_at": now_ms - 24 * 3600 * 1000},
+                    "cross-bot": {"bot": "Utility", "recorded_at": now_ms - 24 * 3600 * 1000},
+                    "closed-chat": {"bot": "Utility", "recorded_at": now_ms - 24 * 3600 * 1000},
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+            runtime, spec = make_cleanup_runtime(tmp, log_file, ["Utility", "Lead"])
+            runtime["settings"]["cleanup_state_file"] = state_file
+            chats = {
+                "Utility": [
+                    {
+                        "id": "owner-open",
+                        "title": "https://github.com/stablyai/orca/releases/tag/an...",
+                        "home": False, "self": False, "closed": False,
+                        "lastAsked": reminder, "lastActivityAt": old_ms,
+                    },
+                    {
+                        "id": "closed-chat",
+                        "title": "closed old", "home": False, "self": False,
+                        "closed": True, "lastActivityAt": old_ms,
+                    },
+                ],
+                "Lead": [
+                    {
+                        "id": "cross-bot",
+                        "title": "https://github.com/stablyai/orca/releases/tag/an...",
+                        "home": False, "self": False, "closed": False,
+                        "lastAsked": reminder, "lastActivityAt": old_ms,
+                    },
+                ],
+            }
+            worktrees = {"worktrees": [{"agents": [{
+                "orcaSessionId": "owner-open", "state": "idle",
+                "botLatestRequest": {"from": "person", "text": reminder},
+            }]}]}
+
+            def runner(cmd, timeout=60, env=None):
+                if cmd[1:3] == ["worktree", "ps"]:
+                    return ok_json(worktrees)
+                if cmd[1:3] == ["automations", "list"]:
+                    return ok_json({"automations": []})
+                if cmd[1:3] == ["bot", "chats"]:
+                    bot = cmd[cmd.index("--bot") + 1]
+                    return ok_json({"bot": bot, "chats": chats[bot]})
+                if cmd[1:4] == ["bot", "item", "list"]:
+                    return ok_json({"items": []})
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            res = audit.probe_cleanup(
+                runtime, spec, runtime["settings"], NOW_TS, NOW_TS - 3600, runner, {}
+            )
+            details = res["details"]
+            self.assertEqual(details["cleanup_state_error"], "")
+            self.assertEqual(details["protected_stale"], 1)
+            self.assertEqual(details["stale_residual"], 1)
+            stale_ids = {
+                s.get("chat_id") for s in res["samples"] if s.get("type") == "stale_residual"
+            }
+            self.assertEqual(stale_ids, {"cross-bot"})
+            refused, error = audit._load_cleanup_refused_state(state_file)
+            self.assertEqual(error, "")
+            self.assertEqual(refused, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

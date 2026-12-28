@@ -109,6 +109,7 @@ BOT_SYNC_KEYWORDS = (
     "轻量同步",
 )
 OWNER_PROSE_HINTS = ("我", "你", "一下", "么", "吗", "？", "?", "吧", "说来", "好奇", "刚才", "咱们")
+LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 CLOSE_LINE_RE = re.compile(r"^\s+CLOSE\s+\[([^\]]+)\]\s+(\S+)\s+\(([^)]*)\)\s*(.*)$")
 REFUSED_SUMMARY_RE = re.compile(r"^\s*REFUSED_SUMMARY:\s*\[x(\d+)\]\s*(.*)$")
 PARENT_SESSION_RE = re.compile(r"structured-agent-session-([0-9a-f-]{36})", re.IGNORECASE)
@@ -864,7 +865,11 @@ def _is_owner_participated_chat(
         return False
     if cid in automation_session_ids:
         return False
-    if last_asked and not last_asked.startswith("──── From:"):
+    if (
+        last_asked
+        and not last_asked.startswith("──── From:")
+        and not last_asked.startswith(LONG_SESSION_REMINDER_PREFIX)
+    ):
         if not re.match(r"^(?:执行|每\s*\d+|初期|单次|跟进|检查|读取执行卡|\[tier:)", last_asked):
             return True
     if any(h in title for h in OWNER_PROSE_HINTS):
@@ -1114,7 +1119,9 @@ def _extract_worktree_sessions(wt_result: dict[str, Any]) -> tuple[set[str], set
             if blr:
                 src = str(blr.get("from") or "").lower()
                 if src == "person":
-                    person_ids.add(sid)
+                    req_text = str(blr.get("text") or "").strip()
+                    if not req_text.startswith(LONG_SESSION_REMINDER_PREFIX):
+                        person_ids.add(sid)
                 elif src == "automation":
                     automation_ids.add(sid)
         if wt_has_working_agent and origin_chat_id:
@@ -1239,26 +1246,40 @@ def _probe_error_result(exc: Exception) -> dict[str, Any]:
     )
 
 
-def _load_cleanup_refused_state(path: str | None) -> tuple[dict[str, dict[str, Any]], str]:
+def _load_cleanup_state_fields(
+    path: str | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], str]:
     if not path:
-        return {}, ""
+        return {}, {}, ""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
-        return {}, ""
+        return {}, {}, ""
     except Exception as exc:  # noqa: BLE001
-        return {}, f"cleanup_state_corrupt: {str(exc)[:160]}"
+        return {}, {}, f"cleanup_state_corrupt: {str(exc)[:160]}"
     if not isinstance(data, dict):
-        return {}, "cleanup_state_corrupt: root is not an object"
+        return {}, {}, "cleanup_state_corrupt: root is not an object"
     refused = data.get("refused_chats")
     if not isinstance(refused, dict):
-        return {}, "cleanup_state_corrupt: refused_chats is not an object"
+        return {}, {}, "cleanup_state_corrupt: refused_chats is not an object"
+    owners_raw = data.get("owner_participated_chats")
+    if owners_raw is not None and not isinstance(owners_raw, dict):
+        return {}, {}, "cleanup_state_corrupt: owner_participated_chats is not an object"
     out: dict[str, dict[str, Any]] = {}
     for cid, entry in refused.items():
         if isinstance(cid, str) and cid and isinstance(entry, dict):
             out[cid] = entry
-    return out, ""
+    owners: dict[str, dict[str, Any]] = {}
+    for cid, entry in (owners_raw or {}).items():
+        if isinstance(cid, str) and cid and isinstance(entry, dict):
+            owners[cid] = entry
+    return out, owners, ""
+
+
+def _load_cleanup_refused_state(path: str | None) -> tuple[dict[str, dict[str, Any]], str]:
+    refused, _owners, error = _load_cleanup_state_fields(path)
+    return refused, error
 
 
 def _cleanup_state_health_precheck(settings: dict[str, Any], now_ts: float) -> tuple[bool, str]:
@@ -1378,7 +1399,9 @@ def probe_cleanup(
     residual_samples: list[dict[str, Any]] = []
     refused_samples: list[dict[str, Any]] = []
     zombie_samples: list[dict[str, Any]] = []
-    refused_state, cleanup_state_error = _load_cleanup_refused_state(settings.get("cleanup_state_file"))
+    refused_state, owner_participated_state, cleanup_state_error = _load_cleanup_state_fields(
+        settings.get("cleanup_state_file")
+    )
     protected_stale_count = 0
     total_open = 0
     total_open_items = 0
@@ -1392,6 +1415,15 @@ def probe_cleanup(
         chats = bot_chats[bot]
         items = bot_items[bot]
         open_chats = [c for c in chats if isinstance(c, dict) and not c.get("closed")]
+        open_chat_ids = {
+            str(c.get("id") or "").strip()
+            for c in open_chats
+            if str(c.get("id") or "").strip()
+        }
+        bot_person_ids = set(person_ids)
+        for cid, entry in owner_participated_state.items():
+            if isinstance(entry, dict) and str(entry.get("bot") or "") == bot and cid in open_chat_ids:
+                bot_person_ids.add(cid)
         open_items = [it for it in items if isinstance(it, dict) and _is_open_item(it)]
         total_open += len(open_chats)
         total_open_items += len(open_items)
@@ -1468,7 +1500,7 @@ def probe_cleanup(
 
             # Check policy redlines / intentional keep rules first (never count as cleanup misses).
             item_reason = _match_open_item_reason(bot, c, item_ctx, age_ms=age_ms, settings=settings)
-            is_owner = _is_owner_participated_chat(bot, c, person_ids, automation_ids, settings)
+            is_owner = _is_owner_participated_chat(bot, c, bot_person_ids, automation_ids, settings)
             is_auto_target = cid in targeted_ids
             is_latest_periodic = cid in active_latest_periodic
             if item_reason or is_owner or is_auto_target or is_latest_periodic:

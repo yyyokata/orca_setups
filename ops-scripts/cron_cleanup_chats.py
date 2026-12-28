@@ -12,6 +12,9 @@ Features:
   - Removes expired disabled --once automations after >=24h grace, protecting enabled/recurring/Stage2
     registry/active-run entries; corrupt registry fails closed
   - Tracks first_refused_at for refused chats in live state and auto-clears on close/recovery
+  - Isolates >24h refused zombies at one admission boundary (read-only diagnostics; never wake/remind refused chats)
+  - Sends at most one light long-session reminder per 30m run for truly active non-refused chats
+    (.jsonl >5MB, or Home Chat with compacts>=1 and >4MB), 09:00-22:30 CST, per-chat/day dedupe
   - Batch closes <=100 chat IDs per call in --live mode only and aggregates refused reasons
   - Writes structured logs to memory/archive/cron-cleanup.log (0 Token when no alert)
 """
@@ -24,6 +27,7 @@ import fcntl
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -46,6 +50,7 @@ def _load_local_profile() -> dict[str, Any]:
 
 _PROFILE = _load_local_profile()
 _CFG = _PROFILE.get("cleanup") if isinstance(_PROFILE.get("cleanup"), dict) else {}
+_COLLECT_CFG = _PROFILE.get("collect") if isinstance(_PROFILE.get("collect"), dict) else {}
 _BOTS_MAP = _PROFILE.get("bots") if isinstance(_PROFILE.get("bots"), dict) else {}
 
 HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
@@ -62,6 +67,20 @@ DEFAULT_STATE_FILE = os.environ.get(
     str(_CFG.get("state_file") or os.path.join(ORCA_ROOT, "state", "cron-cleanup-state.json")),
 )
 DEFAULT_STALLED_DEDUPE_FILE = "/tmp/orca-cron-stalled-dedupe.json"
+CLAUDE_PROJECTS_DIR = os.environ.get("CLAUDE_PROJECTS_DIR") or str(
+    _COLLECT_CFG.get("claude_projects_dir") or os.path.join(HOME, ".claude", "projects")
+)
+AGENT_SESSION_DB = os.environ.get("ORCA_AGENT_SESSION_DB") or str(
+    _COLLECT_CFG.get("agent_session_db") or _CFG.get("agent_session_db") or os.path.join(ORCA_ROOT, "agent-session-domain.db")
+)
+BOT_SESSION_PROJECTS: dict[str, str] = {}
+for _src in (_COLLECT_CFG, _PROFILE.get("stage1") if isinstance(_PROFILE.get("stage1"), dict) else {}):
+    for _row in (_src.get("bot_dirs") or []):
+        if isinstance(_row, (list, tuple)) and len(_row) >= 2:
+            _label = str(_row[0])
+            _proj = str(_row[2]) if len(_row) >= 3 else re.sub(r"[^A-Za-z0-9]", "-", str(_row[1]))
+            if _label and _proj:
+                BOT_SESSION_PROJECTS[_label] = _proj
 STALLED_DEDUPE_WINDOW_S = 20 * 60
 STALL_SCRIPT = os.environ.get(
     "STALL_DETECTOR_SCRIPT",
@@ -86,6 +105,13 @@ ONE_SHOT_RUN_IDLE_MS = 30 * 60 * 1000    # Rule 1b: inactive/disabled/one-shot/s
 FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron self-heal idle >= 30 minutes
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
 AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
+REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> read-only zombie isolation
+LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
+LONG_SESSION_SIZE_BYTES = 5 * 1024 * 1024
+LONG_SESSION_HOME_MIN_BYTES = 4 * 1024 * 1024
+LONG_SESSION_COMPACT_MIN = 1
+REMINDER_WORK_START_MIN = 9 * 60
+REMINDER_WORK_END_MIN = 22 * 60 + 30
 CLOSE_BATCH_SIZE = 100
 TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
     {
@@ -276,7 +302,9 @@ def extract_worktree_sessions(
             if isinstance(blr, dict):
                 src = str(blr.get("from") or "").lower()
                 if src == "person":
-                    person_ids.add(sid)
+                    req_text = str(blr.get("text") or "").strip()
+                    if not req_text.startswith(LONG_SESSION_REMINDER_PREFIX):
+                        person_ids.add(sid)
                 elif src == "automation":
                     automation_ids.add(sid)
         if wt_has_working_agent and origin_chat_id:
@@ -635,8 +663,8 @@ def is_owner_participated_chat(
     if cid in automation_session_ids:
         return False
 
-    # Plain human message in lastAsked (not agent mail and not periodic/automation prompt)
-    if last_asked and not last_asked.startswith("──── From:"):
+    # Plain human message in lastAsked (not agent mail, automatic reminder, or periodic/automation prompt)
+    if last_asked and not last_asked.startswith("──── From:") and not last_asked.startswith(LONG_SESSION_REMINDER_PREFIX):
         if not re.match(r"^(?:执行|每\s*\d+|初期|单次|跟进|检查|读取执行卡|\[tier:)", last_asked):
             return True
 
@@ -1105,7 +1133,7 @@ def filter_new_stalled_findings(
 
 
 def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
-    empty = {"version": 1, "refused_chats": {}}
+    empty = {"version": 1, "refused_chats": {}, "owner_participated_chats": {}}
     if not path or not os.path.exists(path):
         return empty, ""
     try:
@@ -1116,8 +1144,12 @@ def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
         refused = data.get("refused_chats")
         if refused is not None and not isinstance(refused, dict):
             raise ValueError("refused_chats is not an object")
+        owners = data.get("owner_participated_chats")
+        if owners is not None and not isinstance(owners, dict):
+            raise ValueError("owner_participated_chats is not an object")
         data["version"] = 1
         data["refused_chats"] = dict(refused or {})
+        data["owner_participated_chats"] = dict(owners or {})
         return data, ""
     except Exception as exc:
         return empty, f"cleanup_state_corrupt: {path}: {exc}"
@@ -1141,70 +1173,484 @@ def save_cleanup_state(path: str, state: dict[str, Any]) -> None:
         raise
 
 
-def update_refused_tracking(
-    state: dict[str, Any],
-    bot_plans: dict[str, dict[str, Any]],
-    now_ms: int,
-) -> None:
-    refused_state = state.get("refused_chats")
-    if not isinstance(refused_state, dict):
-        refused_state = {}
-        state["refused_chats"] = refused_state
-
-    for bot, plan in bot_plans.items():
+def parse_close_results(bot_plans: dict[str, dict[str, Any]] | None) -> tuple[set[str], dict[str, dict[str, Any]]]:
+    """Single normalized closeResults parser: explicit closed/refused; failed/unclear ignored."""
+    closed_ids: set[str] = set()
+    refused_entries: dict[str, dict[str, Any]] = {}
+    for bot, plan in (bot_plans or {}).items():
         if not isinstance(plan, dict) or "error" in plan:
             continue
-        candidates = {
-            str(c.get("id") or "")
-            for c in plan.get("candidates") or []
-            if isinstance(c, dict) and c.get("id")
-        }
-        closed_ids: set[str] = set()
-        refused_entries: dict[str, dict[str, Any]] = {}
         for cr in plan.get("closeResults") or []:
             if not isinstance(cr, dict) or not cr.get("ok"):
                 continue
-            closed_ids.update(str(cid) for cid in (cr.get("closedChats") or []) if cid)
+            closed = {str(cid) for cid in (cr.get("closedChats") or []) if cid}
             refused_list = [
                 entry
                 for entry in (cr.get("refusedChats") or [])
                 if isinstance(entry, dict) and entry.get("id")
             ]
+            refused_ids = {str(entry["id"]) for entry in refused_list}
             for entry in refused_list:
-                refused_entries[str(entry["id"])] = entry
-            if not cr.get("closedChats") and int(cr.get("closed") or 0) > 0:
+                cid = str(entry["id"]).strip()
+                if cid:
+                    refused_entries[cid] = {
+                        "bot": str(entry.get("bot") or bot),
+                        "reason": str(entry.get("reason") or "unknown"),
+                        "title": str(entry.get("title") or ""),
+                    }
+            if not closed and int(cr.get("closed") or 0) > 0:
                 batch_ids = {str(cid) for cid in (cr.get("ids") or []) if cid}
-                batch_refused_ids = {str(entry["id"]) for entry in refused_list}
-                if len(batch_ids) - len(batch_refused_ids) == int(cr.get("closed") or 0):
-                    closed_ids.update(batch_ids - batch_refused_ids)
+                if len(batch_ids) - len(refused_ids) == int(cr.get("closed") or 0):
+                    closed |= batch_ids - refused_ids
+            closed_ids.update(closed)
+    return closed_ids, refused_entries
 
-        for cid in list(refused_state.keys()):
-            entry = refused_state.get(cid)
-            if not isinstance(entry, dict):
-                refused_state.pop(cid, None)
-                continue
-            if entry.get("bot") != bot:
-                continue
-            if cid in closed_ids:
-                refused_state.pop(cid, None)
-            elif cid in refused_entries:
-                continue
-            elif cid not in candidates:
-                refused_state.pop(cid, None)
 
-        for cid, rc_entry in refused_entries.items():
-            prev = refused_state.get(cid)
-            prev = prev if isinstance(prev, dict) else {}
-            first = prev.get("first_refused_at")
-            if not _is_positive_number(first):
-                first = now_ms
-            refused_state[cid] = {
-                "bot": bot,
-                "first_refused_at": int(first),
-                "last_refused_at": int(now_ms),
-                "reason": str(rc_entry.get("reason") or "unknown"),
-                "title": str(rc_entry.get("title") or ""),
+def _carry_live_state_entries(
+    prev_raw: Any,
+    bot_plans: dict[str, dict[str, Any]] | None,
+    bot_chats_map: dict[str, list[dict[str, Any]]] | None,
+    failed_bots: set[str],
+    closed_ids: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Keep entries for failed/unqueried bots; evict explicit closes or absent open-list chats."""
+    prev = prev_raw if isinstance(prev_raw, dict) else {}
+    kept: dict[str, dict[str, Any]] = {}
+    for cid, raw in prev.items():
+        if not isinstance(raw, dict):
+            continue
+        cid_s = str(cid or "").strip()
+        if not cid_s:
+            continue
+        bot = str(raw.get("bot") or "")
+        if bot in failed_bots or bot not in (bot_plans or {}):
+            kept[cid_s] = dict(raw)
+            continue
+        if cid_s in closed_ids:
+            continue
+        chats = (bot_chats_map or {}).get(bot)
+        if isinstance(chats, list):
+            open_ids = {
+                str(c.get("id") or "") for c in chats
+                if isinstance(c, dict) and not c.get("closed")
             }
+            if cid_s not in open_ids:
+                continue
+        kept[cid_s] = dict(raw)
+    return kept
+
+
+def reconcile_refused_chats(
+    state: dict[str, Any] | None,
+    bot_plans: dict[str, dict[str, Any]] | None,
+    bot_chats_map: dict[str, list[dict[str, Any]]] | None,
+    failed_bots: set[str],
+    now_ms: int,
+    *,
+    parsed_close: tuple[set[str], dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Single refused reconciliation used by reminder admission, diagnostics and persistence."""
+    closed_ids, refused_entries = parsed_close if parsed_close is not None else parse_close_results(bot_plans)
+    prev_raw = (state or {}).get("refused_chats") if isinstance(state, dict) else None
+    next_refused = _carry_live_state_entries(
+        prev_raw, bot_plans, bot_chats_map, failed_bots, closed_ids
+    )
+
+    for cid, info in refused_entries.items():
+        prev_entry = next_refused.get(cid) if isinstance(next_refused.get(cid), dict) else {}
+        first = prev_entry.get("first_refused_at")
+        if not _is_positive_number(first):
+            first = now_ms
+        next_refused[cid] = {
+            "bot": str(prev_entry.get("bot") or info.get("bot") or ""),
+            "first_refused_at": int(first),
+            "last_refused_at": int(now_ms),
+            "reason": str(info.get("reason") or prev_entry.get("reason") or "unknown"),
+            "title": str(info.get("title") or prev_entry.get("title") or ""),
+        }
+    return next_refused
+
+
+def reconcile_owner_participated_chats(
+    state: dict[str, Any] | None,
+    bot_plans: dict[str, dict[str, Any]] | None,
+    bot_chats_map: dict[str, list[dict[str, Any]]] | None,
+    failed_bots: set[str],
+    closed_ids: set[str],
+) -> dict[str, dict[str, Any]]:
+    prev_raw = (state or {}).get("owner_participated_chats") if isinstance(state, dict) else None
+    return _carry_live_state_entries(
+        prev_raw, bot_plans, bot_chats_map, failed_bots, closed_ids
+    )
+
+
+def _merge_open_owner_person_ids(
+    bot: str,
+    chats: list[dict[str, Any]] | None,
+    person_session_ids: set[str],
+    owner_entries: Any,
+) -> set[str]:
+    merged = set(person_session_ids)
+    open_ids = {
+        str(c.get("id") or "").strip()
+        for c in (chats or [])
+        if isinstance(c, dict) and not c.get("closed") and str(c.get("id") or "").strip()
+    }
+    if isinstance(owner_entries, dict):
+        for cid, raw in owner_entries.items():
+            if not isinstance(raw, dict) or str(raw.get("bot") or "") != bot:
+                continue
+            cid_s = str(cid or "").strip()
+            if cid_s in open_ids:
+                merged.add(cid_s)
+    return merged
+
+
+def summarize_refused_view(refused_chats: dict[str, dict[str, Any]], now_ms: int) -> dict[str, Any]:
+    zombies: list[dict[str, Any]] = []
+    by_bot: dict[str, list[dict[str, Any]]] = {}
+    refused_ids: set[str] = set()
+    for cid, raw in (refused_chats or {}).items():
+        if not isinstance(raw, dict):
+            continue
+        cid_s = str(cid or "").strip()
+        if not cid_s:
+            continue
+        refused_ids.add(cid_s)
+        first = raw.get("first_refused_at")
+        age_ms = int(now_ms) - int(first) if _is_positive_number(first) else 0
+        if _is_positive_number(first) and age_ms > REFUSED_ZOMBIE_MS:
+            z = {
+                "id": cid_s,
+                "bot": str(raw.get("bot") or ""),
+                "firstRefusedAt": int(first),
+                "refusedHours": round(age_ms / 3600000.0, 2),
+                "reason": str(raw.get("reason") or "unknown"),
+                "title": str(raw.get("title") or ""),
+            }
+            zombies.append(z)
+            by_bot.setdefault(str(z["bot"]), []).append(z)
+    zombies.sort(key=lambda z: (-z["refusedHours"], z["bot"], z["id"]))
+    for vals in by_bot.values():
+        vals.sort(key=lambda z: (-z["refusedHours"], z["id"]))
+    return {
+        "refusedIds": refused_ids,
+        "zombieIds": {z["id"] for z in zombies},
+        "zombies": zombies,
+        "byBot": by_bot,
+    }
+
+
+def _open_orca_sqlite_ro(path: str):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+    try:
+        con.execute("PRAGMA query_only=ON")
+    except sqlite3.Error:
+        pass
+    return con
+
+
+def load_chat_native_session_map(db_path: str | None = None) -> dict[str, list[str]]:
+    """Map Orca chat/session IDs to Claude native .jsonl session IDs (read-only)."""
+    path = db_path if db_path is not None else AGENT_SESSION_DB
+    out: dict[str, list[str]] = {}
+    if not path or not os.path.exists(path):
+        return out
+    try:
+        con = _open_orca_sqlite_ro(path)
+        try:
+            rows = con.execute(
+                "SELECT session_id, record_json FROM agent_session_records "
+                "WHERE session_id IS NOT NULL AND record_json IS NOT NULL"
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return out
+    for chat_id, raw in rows:
+        if not chat_id or not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        cid = str(chat_id)
+        ids = out.setdefault(cid, [])
+        for link in rec.get("providerHandleChain") or []:
+            if not isinstance(link, dict):
+                continue
+            handle = link.get("handle") or {}
+            if not isinstance(handle, dict):
+                continue
+            native = handle.get("sessionId")
+            if native and str(native) not in ids:
+                ids.append(str(native))
+    return out
+
+
+def _count_jsonl_compacts(path: str) -> int:
+    count = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if "compact_boundary" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("subtype") == "compact_boundary":
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _resolve_chat_session_meta(
+    bot: str,
+    chat_id: str,
+    *,
+    session_map: dict[str, list[str]],
+    projects_dir: str | None = None,
+    bot_project_map: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    base = projects_dir if projects_dir is not None else CLAUDE_PROJECTS_DIR
+    native_ids = session_map.get(str(chat_id)) or []
+    if not native_ids:
+        return None
+    project_map = bot_project_map if bot_project_map is not None else BOT_SESSION_PROJECTS
+    proj = project_map.get(bot)
+    found: list[tuple[str, str]] = []
+    if proj:
+        pdir = proj if os.path.isabs(proj) else os.path.join(base, proj)
+        for nid in native_ids:
+            fp = os.path.join(pdir, f"{nid}.jsonl")
+            if os.path.isfile(fp):
+                found.append((fp, nid))
+    if not found and base and os.path.isdir(base):
+        for nid in native_ids:
+            try:
+                with os.scandir(base) as it:
+                    for entry in it:
+                        if not entry.is_dir():
+                            continue
+                        fp = os.path.join(entry.path, f"{nid}.jsonl")
+                        if os.path.isfile(fp):
+                            found.append((fp, nid))
+                            break
+            except OSError:
+                continue
+    for fp, nid in found:
+        try:
+            size = os.path.getsize(fp)
+        except OSError:
+            continue
+        return {
+            "path": fp,
+            "nativeSessionId": nid,
+            "sizeBytes": int(size),
+            "compacts": _count_jsonl_compacts(fp) if size > LONG_SESSION_HOME_MIN_BYTES else 0,
+        }
+    return None
+
+
+def _default_session_meta_resolver() -> Callable[[str, str], dict[str, Any] | None]:
+    cache: dict[str, Any] = {"map": None}
+
+    def resolve(bot: str, chat_id: str) -> dict[str, Any] | None:
+        if cache["map"] is None:
+            cache["map"] = load_chat_native_session_map()
+        return _resolve_chat_session_meta(bot, chat_id, session_map=cache["map"])
+
+    return resolve
+
+
+def _cst_date(now_ms: int) -> str:
+    return dt.datetime.fromtimestamp(now_ms / 1000.0, tz=CST).strftime("%Y-%m-%d")
+
+
+def _is_reminder_work_time(now_ms: int) -> bool:
+    local = dt.datetime.fromtimestamp(now_ms / 1000.0, tz=CST)
+    minutes = local.hour * 60 + local.minute
+    return REMINDER_WORK_START_MIN <= minutes <= REMINDER_WORK_END_MIN
+
+
+def load_long_session_reminder_keys(state: dict[str, Any] | None, today: str) -> set[str]:
+    if not isinstance(state, dict):
+        return set()
+    raw = state.get("long_session_reminders")
+    if not isinstance(raw, dict):
+        return set()
+    entries = raw.get(today)
+    if not isinstance(entries, dict):
+        return set()
+    return {str(k) for k in entries.keys()}
+
+
+def update_long_session_reminder_state(
+    state: dict[str, Any],
+    today: str,
+    dedupe_key: str | None = None,
+    record: dict[str, Any] | None = None,
+) -> None:
+    raw = state.get("long_session_reminders")
+    entries: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        cur = raw.get(today)
+        if isinstance(cur, dict):
+            entries = dict(cur)
+    if dedupe_key and record is not None:
+        entries[dedupe_key] = record
+    state["long_session_reminders"] = {today: entries}
+
+
+def build_long_session_reminder_message(candidate: dict[str, Any]) -> str:
+    size_mb = float(candidate.get("sizeBytes") or 0) / (1024.0 * 1024.0)
+    compacts = int(candidate.get("compacts") or 0)
+    return (
+        f"{LONG_SESSION_REMINDER_PREFIX} 本会话 .jsonl 当前体积 {size_mb:.2f}MB，压缩次数 {compacts} 次。"
+        "建议手头任务交割后用 extract_handoff_card.py 生成交接卡并换新 chat"
+        "（Home 用 `orca bot new-chat`，子对话用 `--chat new`），避免继续在长上下文上追加。"
+    )
+
+
+def plan_long_session_reminders(
+    bots: list[str],
+    bot_chats_map: dict[str, list[dict[str, Any]]],
+    *,
+    now_ms: int,
+    refused_admission: dict[str, Any] | None = None,
+    close_candidate_ids: set[str] | None = None,
+    automation_session_ids: set[str] | None = None,
+    self_session_id: str = "",
+    already_reminded_keys: set[str] | None = None,
+    session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    today = _cst_date(now_ms)
+    work_time = _is_reminder_work_time(now_ms)
+    refused_ids = set((refused_admission or {}).get("refusedIds") or [])
+    closed_ids = set(close_candidate_ids or [])
+    auto_ids = set(automation_session_ids or [])
+    already = set(already_reminded_keys or [])
+    resolver = session_meta_resolver or _default_session_meta_resolver()
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for bot in bots:
+        chats = bot_chats_map.get(bot) or []
+        for chat in chats:
+            if not isinstance(chat, dict) or chat.get("closed"):
+                continue
+            cid = str(chat.get("id") or "").strip()
+            if not cid or cid in refused_ids or cid in closed_ids:
+                continue
+            if chat.get("self") is True or (self_session_id and cid == self_session_id):
+                continue
+            if cid in auto_ids:
+                continue
+            title = str(chat.get("title") or "")
+            if is_excluded_from_text_item_protection(title):
+                continue
+            key = f"{bot}|{cid}"
+            if key in seen:
+                continue
+            raw_act = chat.get("lastActivityAt")
+            if not isinstance(raw_act, (int, float)) or isinstance(raw_act, bool) or raw_act <= 0:
+                continue
+            age_ms = int(now_ms) - int(raw_act)
+            if age_ms > ACTIVE_WINDOW_MS:
+                continue
+            try:
+                meta = resolver(bot, cid)
+            except Exception:
+                meta = None
+            if not isinstance(meta, dict):
+                continue
+            size_bytes = meta.get("sizeBytes")
+            path = meta.get("path")
+            if size_bytes is None and path:
+                try:
+                    size_bytes = os.path.getsize(str(path))
+                except OSError:
+                    size_bytes = None
+            if not isinstance(size_bytes, (int, float)) or isinstance(size_bytes, bool):
+                continue
+            size_bytes = int(size_bytes)
+            if size_bytes <= LONG_SESSION_HOME_MIN_BYTES:
+                continue
+            compacts = meta.get("compacts")
+            if compacts is None and path:
+                compacts = _count_jsonl_compacts(str(path))
+            compacts = int(compacts or 0)
+            is_home = chat.get("home") is True
+            if size_bytes > LONG_SESSION_SIZE_BYTES:
+                rule = "jsonl_gt_5mb"
+            elif is_home and compacts >= LONG_SESSION_COMPACT_MIN:
+                rule = "home_compacts_gt_4mb"
+            else:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "bot": bot,
+                    "chatId": cid,
+                    "title": str(chat.get("title") or ""),
+                    "isHome": is_home,
+                    "sizeBytes": size_bytes,
+                    "sizeMB": round(size_bytes / (1024.0 * 1024.0), 2),
+                    "compacts": compacts,
+                    "lastActivityAt": int(raw_act),
+                    "lastActivityAgoHours": round(max(0, age_ms) / 3600000.0, 2),
+                    "hitRule": rule,
+                    "dedupeKey": key,
+                    "alreadyReminded": key in already,
+                }
+            )
+
+    candidates.sort(key=lambda c: (-c["sizeBytes"], -c["lastActivityAt"], c["bot"], c["chatId"]))
+    eligible = [c for c in candidates if not c["alreadyReminded"]]
+    selected = eligible[0] if (work_time and eligible) else None
+    if not work_time:
+        suppressed = "outside_work_hours"
+    elif not candidates:
+        suppressed = "no_candidates"
+    elif not eligible:
+        suppressed = "already_reminded"
+    else:
+        suppressed = ""
+    return {
+        "date": today,
+        "workHours": work_time,
+        "candidates": candidates,
+        "selected": selected,
+        "selectedKey": selected["dedupeKey"] if selected else "",
+        "message": build_long_session_reminder_message(selected) if selected else None,
+        "suppressed": suppressed,
+    }
+
+
+def send_long_session_reminder(
+    orca_bin: str,
+    chat_id: str,
+    text: str,
+    *,
+    env: dict[str, str],
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> tuple[bool, str]:
+    cmd = [orca_bin, "agent", "send", f"orca_session_id:{chat_id}", text, "--json"]
+    rc, out, err = cmd_runner(cmd, timeout=30, env=env)
+    if rc != 0:
+        return False, f"rc={rc}: {(err or out).strip()[:300]}"
+    if out and out.strip():
+        try:
+            payload = json.loads(out)
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                return False, f"non-ok: {out.strip()[:300]}"
+        except Exception:
+            pass
+    return True, out.strip()[:300]
 
 
 def execute_cleanup(
@@ -1217,6 +1663,7 @@ def execute_cleanup(
     state_file: str | None = None,
     stage2_registry_file: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+    session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     run_env = env if env is not None else build_cron_env(strip_session_id=False)
     send_env = dict(run_env)
@@ -1248,6 +1695,15 @@ def execute_cleanup(
         "automationsSkipped": [],
         "automationsRegistryFile": "",
         "automationsRegistryProtected": 0,
+        "refusedZombies": [],
+        "refusedZombieCount": 0,
+        "reminderDate": "",
+        "reminderWorkHours": False,
+        "reminderCandidates": [],
+        "reminderSelected": None,
+        "reminderPreview": None,
+        "reminderSent": False,
+        "reminderSuppressed": "",
     }
 
     # 1. Run detect_stalled_loops.py (fail-safe: abort cleanup if scan fails)
@@ -1373,17 +1829,31 @@ def execute_cleanup(
 
     self_sid = str(run_env.get("ORCA_AGENT_SESSION_ID") or "")
 
+    # Load cleanup state before Step 4 so persisted Owner facts protect chats from closing.
+    state_obj: dict[str, Any] = {
+        "version": 1, "refused_chats": {}, "owner_participated_chats": {}
+    }
+    state_warn = ""
+    if state_file:
+        state_obj, state_warn = load_cleanup_state(state_file)
+        if state_warn:
+            summary["warnings"].append(state_warn)
+    prev_owner_entries = state_obj.get("owner_participated_chats")
+
     # 4. Classify and optionally close in batches of <=100
     for b in bots:
         if b in failed_bots:
             continue
+        bot_person_ids = _merge_open_owner_person_ids(
+            b, bot_chats_map[b], person_ids, prev_owner_entries
+        )
         plan = classify_bot_chats(
             b,
             bot_chats_map[b],
             bot_items_map[b],
             now_ms=now_ts_ms,
             working_session_ids=working_ids,
-            person_session_ids=person_ids,
+            person_session_ids=bot_person_ids,
             automation_session_ids=automation_ids,
             targeted_auto_chat_ids=targeted_auto_chat_ids,
             stalled_chat_ids=stalled_chat_ids,
@@ -1407,6 +1877,136 @@ def execute_cleanup(
 
         plan["closeResults"] = close_results
         summary["bots"][b] = plan
+
+    # 4b. Refused admission (read-only zombie diagnostic) + long-session light reminders
+    parsed_close = parse_close_results(summary["bots"])
+    next_refused = reconcile_refused_chats(
+        state_obj,
+        summary["bots"],
+        bot_chats_map,
+        failed_bots,
+        now_ts_ms,
+        parsed_close=parsed_close,
+    )
+    next_owner = reconcile_owner_participated_chats(
+        state_obj, summary["bots"], bot_chats_map, failed_bots, parsed_close[0]
+    )
+    state_obj["owner_participated_chats"] = next_owner
+    refused_admission = summarize_refused_view(next_refused, now_ts_ms)
+    summary["refusedZombies"] = refused_admission["zombies"]
+    summary["refusedZombieCount"] = len(refused_admission["zombies"])
+    for b, info in summary["bots"].items():
+        if isinstance(info, dict) and "error" not in info:
+            info["refusedZombies"] = refused_admission["byBot"].get(b, [])
+
+    reminder_date = _cst_date(now_ts_ms)
+    already_reminded = load_long_session_reminder_keys(state_obj, reminder_date)
+    close_candidate_ids = {
+        str(c.get("id") or "").strip()
+        for info in summary["bots"].values()
+        if isinstance(info, dict) and "error" not in info
+        for c in (info.get("candidates") or [])
+        if isinstance(c, dict) and str(c.get("id") or "").strip()
+    }
+    reminder_plan = plan_long_session_reminders(
+        bots,
+        bot_chats_map,
+        now_ms=now_ts_ms,
+        refused_admission=refused_admission,
+        close_candidate_ids=close_candidate_ids,
+        automation_session_ids=automation_ids,
+        self_session_id=self_sid,
+        already_reminded_keys=already_reminded,
+        session_meta_resolver=session_meta_resolver,
+    )
+    if state_warn:
+        reminder_plan.update(selected=None, selectedKey="", message=None, suppressed="state_warn")
+    summary["reminderDate"] = reminder_plan["date"]
+    summary["reminderWorkHours"] = reminder_plan["workHours"]
+    summary["reminderCandidates"] = reminder_plan["candidates"]
+    summary["reminderSelected"] = reminder_plan["selected"]
+    summary["reminderSuppressed"] = reminder_plan["suppressed"]
+    reminder_sent_record: dict[str, Any] | None = None
+    reminder_selected_key = reminder_plan["selectedKey"]
+    if reminder_plan["selected"] is not None:
+        selected = reminder_plan["selected"]
+        message = reminder_plan["message"]
+        summary["reminderPreview"] = message
+        if live:
+            selected_bot = str(selected["bot"])
+            selected_cid = str(selected["chatId"])
+            selected_chat = next(
+                (
+                    c for c in bot_chats_map.get(selected_bot, [])
+                    if isinstance(c, dict) and str(c.get("id") or "").strip() == selected_cid
+                ),
+                None,
+            )
+            selected_person_ids = _merge_open_owner_person_ids(
+                selected_bot,
+                bot_chats_map.get(selected_bot, []),
+                person_ids,
+                state_obj.get("owner_participated_chats"),
+            )
+            selected_is_owner = isinstance(selected_chat, dict) and is_owner_participated_chat(
+                selected_bot, selected_chat, selected_person_ids, automation_ids
+            )
+            if not selected_is_owner:
+                info = summary["bots"].get(selected_bot)
+                if isinstance(info, dict):
+                    for prot in info.get("protected") or []:
+                        if not isinstance(prot, dict) or str(prot.get("id") or "").strip() != selected_cid:
+                            continue
+                        if "owner_participated" in str(prot.get("reason") or "").split(","):
+                            selected_is_owner = True
+                            break
+
+            can_send = True
+            if selected_is_owner:
+                if state_file is None:
+                    can_send = False
+                    summary["reminderSuppressed"] = "owner_state_unavailable"
+                else:
+                    merged_owners = dict(next_owner)
+                    merged_owners[selected_cid] = {
+                        "bot": selected_bot,
+                        "recorded_at": now_ts_ms,
+                    }
+                    pre_state = dict(state_obj)
+                    pre_state["version"] = 1
+                    pre_state["refused_chats"] = next_refused
+                    pre_state["owner_participated_chats"] = merged_owners
+                    try:
+                        save_cleanup_state(state_file, pre_state)
+                    except Exception as exc:
+                        can_send = False
+                        summary["ok"] = False
+                        summary["reminderSuppressed"] = "owner_state_write_failed"
+                        summary["errors"].append(f"owner_state_write: {exc}")
+                    else:
+                        state_obj = pre_state
+                        next_owner = merged_owners
+            if can_send:
+                sent, detail = send_long_session_reminder(
+                    orca_bin,
+                    selected_cid,
+                    message,
+                    env=send_env,
+                    cmd_runner=cmd_runner,
+                )
+                summary["reminderSent"] = sent
+                if sent:
+                    reminder_sent_record = {
+                        "bot": selected_bot,
+                        "chatId": selected_cid,
+                        "sentAtMs": now_ts_ms,
+                        "sizeMB": selected["sizeMB"],
+                        "compacts": selected["compacts"],
+                    }
+                else:
+                    summary["ok"] = False
+                    summary["reminderSuppressed"] = "send_failed"
+                    summary["errors"].append(f"reminder_send: {detail}")
 
     # 5. Clean up expired disabled --once automations (hard whitelist + grace + active-run gates)
     registry_path = (
@@ -1446,12 +2046,10 @@ def execute_cleanup(
         summary["ok"] = False
         summary["errors"].append(f"automations_cleanup: {err_msg}")
 
-    # 6. Persist refused-chat first_refused_at tracking and last automation audit (live only)
+    # 6. Persist refused-chat first_refused_at tracking, Owner facts, reminders and last automation audit (live only)
     if live and state_file:
-        state_obj, state_warn = load_cleanup_state(state_file)
-        if state_warn:
-            summary["warnings"].append(state_warn)
-        update_refused_tracking(state_obj, summary["bots"], now_ts_ms)
+        state_obj["refused_chats"] = next_refused
+        state_obj["owner_participated_chats"] = next_owner
         state_obj["version"] = 1
         state_obj["updated_at"] = now_str
         state_obj["automation_cleanup"] = {
@@ -1464,6 +2062,12 @@ def execute_cleanup(
             "warnings": auto_cleanup["warnings"],
             "errors": auto_cleanup["errors"],
         }
+        update_long_session_reminder_state(
+            state_obj,
+            reminder_date,
+            reminder_selected_key if reminder_sent_record is not None else None,
+            reminder_sent_record,
+        )
         try:
             save_cleanup_state(state_file, state_obj)
         except Exception as exc:
@@ -1519,6 +2123,44 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                 parts.append(
                     f"      KEEP(PROT:{p['reason']}) {p['id'][:8]} ({p.get('ageHours', '?')}h) {p['title']}"
                 )
+    zombies = summary.get("refusedZombies") or []
+    if "refusedZombieCount" in summary or "refusedZombies" in summary:
+        if zombies:
+            z_items = ", ".join(
+                f"{z.get('bot', '')}:{z.get('id', '')}" for z in zombies if isinstance(z, dict)
+            )
+            parts.append(
+                f"  - refused_zombies: count={len(zombies)} ids: {z_items} "
+                "(read-only diagnostic; isolated from wake/reminder)"
+            )
+        else:
+            parts.append("  - refused_zombies: count=0 ids: none")
+    if "reminderCandidates" in summary:
+        rem_cands = summary.get("reminderCandidates") or []
+        selected = summary.get("reminderSelected")
+        selected = selected if isinstance(selected, dict) else None
+        sel_short = str(selected.get("chatId") or "")[:8] if selected else "none"
+        parts.append(
+            f"  - reminders: date={summary.get('reminderDate', '')} "
+            f"work_hours={summary.get('reminderWorkHours', False)} candidates={len(rem_cands)} "
+            f"selected={sel_short} sent={summary.get('reminderSent', False)} "
+            f"suppressed={summary.get('reminderSuppressed') or 'none'}"
+        )
+        for c in rem_cands:
+            tags: list[str] = []
+            if selected is not None and c.get("bot") == selected.get("bot") and c.get("chatId") == selected.get("chatId"):
+                tags.append("selected")
+            if c.get("alreadyReminded"):
+                tags.append("deduped")
+            tag = " ".join(tags) if tags else "candidate"
+            parts.append(
+                f"      REMINDER_CANDIDATE [{tag}] bot={c.get('bot')} chat={c.get('chatId')} "
+                f"size={float(c.get('sizeMB') or 0):.2f}MB compacts={c.get('compacts')} "
+                f"home={c.get('isHome')} rule={c.get('hitRule')} age={c.get('lastActivityAgoHours')}h "
+                f"title={c.get('title')}"
+            )
+        if summary.get("reminderPreview"):
+            parts.append(f"      REMINDER_PREVIEW: {summary['reminderPreview']}")
     if "automationsScanned" in summary:
         removed_ids = {
             str(c.get("id") or "") for c in (summary.get("automationsRemovedList") or [])

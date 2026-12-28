@@ -1745,6 +1745,49 @@ CACHE_DROP_CAUSE_PRIORITY = (
     "PREFIX_MUTATED", "SAME_PREFIX_OTHER",
 )
 
+SMALL_FAST_SHORT_PROMPT_TOKENS = 5000
+
+
+def _usage_has_tools(d):
+    up = d.get("up_parts")
+    return bool(isinstance(up, dict) and up.get("tools"))
+
+
+def _usage_byte_counts(d):
+    """Extract numeric up_parts system/tools byte sizes without coercing string schemas."""
+    up = d.get("up_parts")
+    if not isinstance(up, dict):
+        return None, None
+    sys_raw = up.get("system")
+    sys_bytes = (
+        sys_raw
+        if isinstance(sys_raw, int) and not isinstance(sys_raw, bool) and sys_raw > 0
+        else None
+    )
+    if "tools" not in up or up.get("tools") is None:
+        tools_bytes = 0
+    else:
+        tools_raw = up.get("tools")
+        tools_bytes = (
+            tools_raw
+            if isinstance(tools_raw, int) and not isinstance(tools_raw, bool) and tools_raw >= 0
+            else None
+        )
+    return sys_bytes, tools_bytes
+
+
+def _is_auxiliary_probe(
+    sys_bytes, tools_bytes, max_sys, has_tools, cw, cr, vin, session_has_main
+):
+    """Single structural helper probe criterion with legacy fallback for non-numeric up_parts."""
+    if sys_bytes is not None and tools_bytes is not None:
+        if max_sys < 10000:
+            return False
+        return 0 < sys_bytes < 5000 and tools_bytes < 1000
+    if not session_has_main or has_tools:
+        return False
+    return (cw + cr + vin) < SMALL_FAST_SHORT_PROMPT_TOKENS
+
 
 def _usage_model_key(d):
     return str(d.get("model") or d.get("served") or "unknown").strip().lower() or "unknown"
@@ -1819,9 +1862,11 @@ def parse_usage(date_str, compact_ts_map=None):
             raw_reas = rh if (isinstance(rh, int) and not isinstance(rh, bool)) else 0
         v_reas = int(raw_reas or 0)
         sid = d.get("session") or d.get("native_session") or "none"
+        sys_bytes, tools_bytes = _usage_byte_counts(d)
         sess_events[sid].append((
             ts, v_cw, v_cr, v_in, served,
             _usage_model_key(d), _usage_pool_key(d), _usage_up_parts_sig(d),
+            _usage_has_tools(d), sys_bytes, tools_bytes,
         ))
         if sid != "none":
             fam = _model_family(served)
@@ -1885,28 +1930,42 @@ def parse_usage(date_str, compact_ts_map=None):
     for sid, evs in sess_events.items():
         evs.sort(key=lambda x: x[0])
         c_epochs = compact_ts_map.get(sid) or []
-        # Also track per-family sequence within the session so cross-model hops don't pollute prev_cr
-        prev_by_fam = {}
-        for i, (ts, cw, cr, vin, mod, model_key, pool_key, up_sig) in enumerate(evs):
-            fam = _model_family(mod)
-            curr_ep = _parse_iso_epoch(ts)
+        session_has_main = any(
+            has_tools or (cw + cr + vin) >= SMALL_FAST_SHORT_PROMPT_TOKENS
+            for _, cw, cr, vin, _, _, _, _, has_tools, _, _ in evs
+        )
+        max_sys = max((sys_bytes for _, _, _, _, _, _, _, _, _, sys_bytes, _ in evs if sys_bytes is not None), default=0)
+        is_aux = [
+            _is_auxiliary_probe(sys_bytes, tools_bytes, max_sys, has_tools, cw, cr, vin, session_has_main)
+            for _, cw, cr, vin, _, _, _, _, has_tools, sys_bytes, tools_bytes in evs
+        ]
 
-            # 1) Legacy explicit cache_write split (100% comparable with prior daily-facts)
-            if i == 0:
+        # 1) Pure explicit cache_write split: only real main events update the main predecessor;
+        #    auxiliary probe cache_write is still accounted (append), never as rebuild.
+        prev_main = None
+        for i, (ts, cw, cr, vin, mod, model_key, pool_key, up_sig, has_tools, sys_bytes, tools_bytes) in enumerate(evs):
+            curr_ep = _parse_iso_epoch(ts)
+            if is_aux[i]:
+                cw_split["append"] += cw
+                continue
+            if prev_main is None:
                 cw_split["turn1"] += cw
             elif cw >= 15000:
                 cw_split["rebuild"] += cw
                 cw_split["rebuild_cnt"] += 1
                 cw_split["rebuild_by_model"][mod] += cw
-                p_ts, _, p_cr, _, _, p_model, p_pool, p_up = evs[i - 1]
+                p_ts, _, p_cr, _, _, p_model, p_pool, p_up, _, _, _ = prev_main
                 prev_ep = _parse_iso_epoch(p_ts)
                 gap_s = max(0, int(curr_ep - prev_ep))
                 if cr == 0 or (p_cr > 0 and cr < p_cr * 0.8):
                     cw_split["rebuild_cr_drop"] += 1
-                    compact_hit = any((prev_ep - 30.0) <= ct <= (curr_ep + 120.0) for ct in c_epochs)
-                    cause = _classify_cache_drop_cause(
-                        p_model, p_pool, p_up, model_key, pool_key, up_sig, compact_hit, gap_s
-                    )
+                    if model_key != p_model:
+                        cause = "MODEL_SWITCH"
+                    else:
+                        compact_hit = any((prev_ep - 30.0) <= ct <= (curr_ep + 120.0) for ct in c_epochs)
+                        cause = _classify_cache_drop_cause(
+                            p_model, p_pool, p_up, model_key, pool_key, up_sig, compact_hit, gap_s
+                        )
                     cw_split["drop_causes"][cause] += 1
                     cw_split["drop_cause_tokens"][cause] += cw
                     cw_split["drop_cause_models"][(cause, mod)] += 1
@@ -1917,35 +1976,52 @@ def parse_usage(date_str, compact_ts_map=None):
                     cw_split["max_rebuild"] = (cw, mod, gap_s)
             else:
                 cw_split["append"] += cw
+            prev_main = (ts, cw, cr, vin, mod, model_key, pool_key, up_sig, has_tools, sys_bytes, tools_bytes)
 
-            # 2) Unified per-family uncached prompt split:
-            #    gpt/claude bill cache creation in `cache_write`; other families bill uncached prompt in `in`.
-            if fam in fam_split:
-                fb = fam_split[fam]
-                uncached = cw if cw > 0 else vin
-                prev_info = prev_by_fam.get(fam)
-                if prev_info is None:
-                    fb["turn1"] += uncached
-                elif uncached >= 15000:
-                    p_ep, p_cr, p_model, p_pool, p_up = prev_info
-                    gap_s = max(0, int(curr_ep - p_ep))
-                    fb["rebuild"] += uncached
-                    fb["rebuild_cnt"] += 1
-                    if cr == 0 or (p_cr > 0 and cr < p_cr * 0.8):
-                        fb["rebuild_cr_drop"] += 1
+        # 2) Unified per-family uncached prompt split:
+        #    gpt/claude bill cache creation in `cache_write`; other families bill uncached prompt in `in`.
+        #    Auxiliary probes are accounted but never update the main/family predecessor.
+        seen_fams = set()
+        prev_main = None
+        for i, (ts, cw, cr, vin, mod, model_key, pool_key, up_sig, has_tools, sys_bytes, tools_bytes) in enumerate(evs):
+            fam = _model_family(mod)
+            if fam not in fam_split:
+                continue
+            fb = fam_split[fam]
+            uncached = cw if cw > 0 else vin
+            curr_ep = _parse_iso_epoch(ts)
+            if is_aux[i]:
+                fb["append"] += uncached
+                continue
+            if prev_main is None:
+                fb["turn1"] += uncached
+            elif uncached >= 15000:
+                p_ts, _, p_cr, _, _, p_model, p_pool, p_up, _, _, _ = prev_main
+                p_ep = _parse_iso_epoch(p_ts)
+                gap_s = max(0, int(curr_ep - p_ep))
+                fb["rebuild"] += uncached
+                fb["rebuild_cnt"] += 1
+                if cr == 0 or (p_cr > 0 and cr < p_cr * 0.8):
+                    fb["rebuild_cr_drop"] += 1
+                    if model_key != p_model:
+                        cause = "MODEL_SWITCH"
+                    else:
                         compact_hit = any((p_ep - 30.0) <= ct <= (curr_ep + 120.0) for ct in c_epochs)
                         cause = _classify_cache_drop_cause(
                             p_model, p_pool, p_up, model_key, pool_key, up_sig, compact_hit, gap_s
                         )
-                        fb["drop_causes"][cause] += 1
-                        fb["drop_cause_tokens"][cause] += uncached
-                    else:
-                        fb["rebuild_huge_new"] += 1
-                    if uncached > fb["max_rebuild"][0]:
-                        fb["max_rebuild"] = (uncached, mod, gap_s)
+                    fb["drop_causes"][cause] += 1
+                    fb["drop_cause_tokens"][cause] += uncached
                 else:
-                    fb["append"] += uncached
-                prev_by_fam[fam] = (curr_ep, cr, model_key, pool_key, up_sig)
+                    fb["rebuild_huge_new"] += 1
+                if uncached > fb["max_rebuild"][0]:
+                    fb["max_rebuild"] = (uncached, mod, gap_s)
+            elif fam not in seen_fams:
+                fb["turn1"] += uncached
+            else:
+                fb["append"] += uncached
+            seen_fams.add(fam)
+            prev_main = (ts, cw, cr, vin, mod, model_key, pool_key, up_sig, has_tools, sys_bytes, tools_bytes)
 
     cw_split["fam_split"] = fam_split
 
@@ -3387,6 +3463,83 @@ def _model_tier_share(csv_data, by_me):
     return cost_by_fam, calls_by_fam, available
 
 
+def _aggregate_family_drop_causes(fam_split):
+    dc = Counter()
+    dct = Counter()
+    for fb in (fam_split or {}).values():
+        if isinstance(fb, dict):
+            dc.update(fb.get("drop_causes") or {})
+            dct.update(fb.get("drop_cause_tokens") or {})
+    return dc, dct
+
+
+def render_cache_rebuild_section(cw_split):
+    cw_split = cw_split or {}
+    cw_tot = cw_split.get("turn1", 0) + cw_split.get("append", 0) + cw_split.get("rebuild", 0)
+    fam_split = cw_split.get("fam_split") or {}
+    all_dc, all_dct = _aggregate_family_drop_causes(fam_split)
+    all_drop_tot = sum(all_dc.values())
+    lines = ["", f"### 6.5 当日缓存重建与骤降拆解（`gpt` `cache_write` + `{MODEL_FAMILY_GEMINI}` 未命中 `in` 同步统计）"]
+    if cw_tot > 0:
+        t1, ap, rb = cw_split["turn1"], cw_split["append"], cw_split["rebuild"]
+        top_rb_mod = ", ".join(
+            f"`{m}` {v/1e6:.2f}M" for m, v in cw_split["rebuild_by_model"].most_common(3)
+        ) or "(none)"
+        mx_cw, mx_mod, mx_gap = cw_split["max_rebuild"]
+        drop_tot = cw_split["rebuild_cr_drop"]
+        lines.extend([
+            f"- 总 `cache_write`：**{cw_tot/1e6:.2f}M tok**（Turn-1 冷启 `{t1/1e6:.2f}M` / {t1*100/cw_tot:.1f}% · 正常增量 `{ap/1e6:.2f}M` / {ap*100/cw_tot:.1f}% · **中途重建 `{rb/1e6:.2f}M` / {rb*100/cw_tot:.1f}%**）",
+            f"- 中途重建（单次 `≥15k`）：共 **{cw_split['rebuild_cnt']} 次**（缓存骤降 `{drop_tot}` 次 · 单轮巨型新增 `{cw_split['rebuild_huge_new']}` 次）；模型分布：{top_rb_mod}",
+            f"- 单次最大重建：**{mx_cw:,} tok**（`{mx_mod}`，距上轮间隔 `{mx_gap}s`）" if mx_cw else "- 单次最大重建：0",
+        ])
+    else:
+        lines.append("- 当日无显式 `cache_write` 记录")
+    if all_drop_tot > 0:
+        lines.append(
+            "- 全模型缓存骤降归因（从 `gpt`/`" + MODEL_FAMILY_GEMINI + "`/`" + MODEL_FAMILY_DEEPSEEK +
+            "` 模型族聚合；互斥，按序命中）：`MODEL_SWITCH` > `POOL_FLIP` > `COMPACT_REBUILD` > "
+            "`TTL_EXPIRED` > `PREFIX_MUTATED` > `SAME_PREFIX_OTHER`；"
+            "`MODEL_SWITCH` 比较请求 `model`（避免同模型跨池 served 名不同误判），"
+            "`POOL_FLIP` 比较 `provider`/`providerAccount`，`PREFIX_MUTATED` 比较 `up_parts.system/tools`。"
+        )
+        for cause, desc in (
+            ("MODEL_SWITCH", "相邻轮次请求模型变化（`model` 优先）"),
+            ("POOL_FLIP", f"相邻轮次池/账号变化（`provider`/`providerAccount`，如 {TEAM_POOL_PROVIDER} ↔ {PRIMARY_PROVIDER}）"),
+            ("COMPACT_REBUILD", "命中同会话 .jsonl compact_boundary"),
+            ("TTL_EXPIRED", "同模型同池相邻轮次间隔 >300s"),
+            ("PREFIX_MUTATED", "同模型同池间隔 ≤300s 且 `up_parts.system/tools` 变化"),
+            ("SAME_PREFIX_OTHER", "同模型同池间隔 ≤300s 且 `up_parts` 未见变化"),
+        ):
+            cnt = all_dc.get(cause, 0)
+            tok = all_dct.get(cause, 0)
+            pct = cnt * 100.0 / all_drop_tot
+            lines.append(f"  - `{cause}`（{desc}）：**{cnt} 次**（{pct:.1f}%），重写 `{tok/1e6:.2f}M tok`")
+    else:
+        lines.append("- 全模型缓存骤降归因：0 次")
+    lines.extend([
+        "",
+        f"- **`gpt` vs `{MODEL_FAMILY_GEMINI}`（及 `{MODEL_FAMILY_DEEPSEEK}`）中途缓存重建/骤降对照**（`gpt` 计 `cache_write`，`{MODEL_FAMILY_GEMINI}`/`{MODEL_FAMILY_DEEPSEEK}` 因 `cache_write=0` 计未命中 `in ≥15k`）：",
+        "| 模型族 | 计费口径 | Turn-1 冷启 | 中途重建 `≥15k` | 缓存骤降 `cr_drop` | `MODEL_SWITCH` | `POOL_FLIP` | `TTL_EXPIRED` | `COMPACT_REBUILD` | `PREFIX_MUTATED` | `SAME_PREFIX_OTHER` | 单轮巨型新增 | 单次最大重建 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for fam_key, metric_lbl in (("gpt", "`cache_write`"), (MODEL_FAMILY_GEMINI, "uncached `in`"), (MODEL_FAMILY_DEEPSEEK, "uncached `in`")):
+        fb = fam_split.get(fam_key)
+        if not fb:
+            continue
+        if fam_key == MODEL_FAMILY_DEEPSEEK and fb["rebuild_cnt"] == 0 and fb["turn1"] == 0:
+            continue
+        f_dc = fb["drop_causes"]
+        f_mx = f"{fb['max_rebuild'][0]:,} ({fb['max_rebuild'][2]}s)" if fb["max_rebuild"][0] else "0"
+        lines.append(
+            f"| `{fam_key}` | {metric_lbl} | {fb['turn1']/1e6:.2f}M | {fb['rebuild_cnt']}次 / {fb['rebuild']/1e6:.2f}M | "
+            f"**{fb['rebuild_cr_drop']}次** | {f_dc.get('MODEL_SWITCH', 0)} | {f_dc.get('POOL_FLIP', 0)} | "
+            f"{f_dc.get('TTL_EXPIRED', 0)} | {f_dc.get('COMPACT_REBUILD', 0)} | "
+            f"{f_dc.get('PREFIX_MUTATED', 0)} | {f_dc.get('SAME_PREFIX_OTHER', 0)} | "
+            f"{fb['rebuild_huge_new']} | {f_mx} |"
+        )
+    return lines
+
+
 def render_three_dimension_overview(
     date_str, csv_data, total_usage, by_me, hit_pct_val, north_star, cw_split,
     stage_durations, noise, anomalies, rework_class,
@@ -3417,8 +3570,7 @@ def render_three_dimension_overview(
         )
     lines.extend(["", "### 0.1 一、成本（Token 账单与北极星）", cost_line])
     hit_str = f"{hit_pct_val:.2f}%" if (total_usage.get("in", 0) + total_usage.get("cw", 0) + total_usage.get("cr", 0)) else "N/A"
-    dc = (cw_split or {}).get("drop_causes") or Counter()
-    dct = (cw_split or {}).get("drop_cause_tokens") or Counter()
+    dc, dct = _aggregate_family_drop_causes((cw_split or {}).get("fam_split") or {})
     drop_tot = sum(dc.values())
     if drop_tot:
         cause_parts = [
@@ -3926,75 +4078,7 @@ def main():
         )
 
     # 6.5 Three-way cache_write + unified gpt & configured family mid-session rebuild / drop decomposition
-    cw_tot = (cw_split.get("turn1", 0) + cw_split.get("append", 0) + cw_split.get("rebuild", 0)) if cw_split else 0
-    lines.extend(["", f"### 6.5 当日缓存重建与骤降拆解（`gpt` `cache_write` + `{MODEL_FAMILY_GEMINI}` 未命中 `in` 同步统计）"])
-    if cw_tot > 0:
-        t1, ap, rb = cw_split["turn1"], cw_split["append"], cw_split["rebuild"]
-        top_rb_mod = ", ".join(
-            f"`{m}` {v/1e6:.2f}M" for m, v in cw_split["rebuild_by_model"].most_common(3)
-        ) or "(none)"
-        mx_cw, mx_mod, mx_gap = cw_split["max_rebuild"]
-        drop_tot = cw_split["rebuild_cr_drop"]
-        dc = cw_split["drop_causes"]
-        dct = cw_split["drop_cause_tokens"]
-        dcm = cw_split["drop_cause_models"]
-        dcmt = cw_split["drop_cause_model_tokens"]
-        lines.extend([
-            f"- 总 `cache_write`：**{cw_tot/1e6:.2f}M tok**（Turn-1 冷启 `{t1/1e6:.2f}M` / {t1*100/cw_tot:.1f}% · 正常增量 `{ap/1e6:.2f}M` / {ap*100/cw_tot:.1f}% · **中途重建 `{rb/1e6:.2f}M` / {rb*100/cw_tot:.1f}%**）",
-            f"- 中途重建（单次 `≥15k`）：共 **{cw_split['rebuild_cnt']} 次**（缓存骤降 `{drop_tot}` 次 · 单轮巨型新增 `{cw_split['rebuild_huge_new']}` 次）；模型分布：{top_rb_mod}",
-            f"- 单次最大重建：**{mx_cw:,} tok**（`{mx_mod}`，距上轮间隔 `{mx_gap}s`）" if mx_cw else "- 单次最大重建：0",
-        ])
-        if drop_tot > 0:
-            lines.append(
-                "- 归因优先级（互斥，按序命中）：`MODEL_SWITCH` > `POOL_FLIP` > `COMPACT_REBUILD` > "
-                "`TTL_EXPIRED` > `PREFIX_MUTATED` > `SAME_PREFIX_OTHER`；"
-                "`MODEL_SWITCH` 比较请求 `model`（避免同模型跨池 served 名不同误判），"
-                "`POOL_FLIP` 比较 `provider`/`providerAccount`，`PREFIX_MUTATED` 比较 `up_parts.system/tools`。"
-            )
-            for cause, desc in (
-                ("MODEL_SWITCH", "相邻轮次请求模型变化（`model` 优先）"),
-                ("POOL_FLIP", f"相邻轮次池/账号变化（`provider`/`providerAccount`，如 {TEAM_POOL_PROVIDER} ↔ {PRIMARY_PROVIDER}）"),
-                ("COMPACT_REBUILD", "命中同会话 .jsonl compact_boundary"),
-                ("TTL_EXPIRED", "同模型同池相邻轮次间隔 >300s"),
-                ("PREFIX_MUTATED", "同模型同池间隔 ≤300s 且 `up_parts.system/tools` 变化"),
-                ("SAME_PREFIX_OTHER", "同模型同池间隔 ≤300s 且 `up_parts` 未见变化"),
-            ):
-                cnt = dc.get(cause, 0)
-                tok = dct.get(cause, 0)
-                pct = cnt * 100.0 / drop_tot
-                mod_parts = [
-                    f"`{m}`×{c}({dcmt[(k, m)]/1e3:.0f}k)"
-                    for (k, m), c in dcm.most_common()
-                    if k == cause
-                ][:3]
-                mod_str = "，".join(mod_parts) if mod_parts else "无"
-                lines.append(f"  - `{cause}`（{desc}）：**{cnt} 次**（{pct:.1f}%），重写 `{tok/1e6:.2f}M tok`；模型：{mod_str}")
-    else:
-        lines.append("- 当日无显式 `cache_write` 记录")
-
-    # Unified gpt vs configured family aliases mid-session rebuild / cr_drop table
-    fam_split = cw_split.get("fam_split") or {}
-    lines.extend([
-        "",
-        f"- **`gpt` vs `{MODEL_FAMILY_GEMINI}`（及 `{MODEL_FAMILY_DEEPSEEK}`）中途缓存重建/骤降对照**（`gpt` 计 `cache_write`，`{MODEL_FAMILY_GEMINI}`/`{MODEL_FAMILY_DEEPSEEK}` 因 `cache_write=0` 计未命中 `in ≥15k`）：",
-        "| 模型族 | 计费口径 | Turn-1 冷启 | 中途重建 `≥15k` | 缓存骤降 `cr_drop` | `MODEL_SWITCH` | `POOL_FLIP` | `TTL_EXPIRED` | `COMPACT_REBUILD` | `PREFIX_MUTATED` | `SAME_PREFIX_OTHER` | 单轮巨型新增 | 单次最大重建 |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ])
-    for fam_key, metric_lbl in (("gpt", "`cache_write`"), (MODEL_FAMILY_GEMINI, "uncached `in`"), (MODEL_FAMILY_DEEPSEEK, "uncached `in`")):
-        fb = fam_split.get(fam_key)
-        if not fb:
-            continue
-        if fam_key == MODEL_FAMILY_DEEPSEEK and fb["rebuild_cnt"] == 0 and fb["turn1"] == 0:
-            continue
-        f_dc = fb["drop_causes"]
-        f_mx = f"{fb['max_rebuild'][0]:,} ({fb['max_rebuild'][2]}s)" if fb["max_rebuild"][0] else "0"
-        lines.append(
-            f"| `{fam_key}` | {metric_lbl} | {fb['turn1']/1e6:.2f}M | {fb['rebuild_cnt']}次 / {fb['rebuild']/1e6:.2f}M | "
-            f"**{fb['rebuild_cr_drop']}次** | {f_dc.get('MODEL_SWITCH', 0)} | {f_dc.get('POOL_FLIP', 0)} | "
-            f"{f_dc.get('TTL_EXPIRED', 0)} | {f_dc.get('COMPACT_REBUILD', 0)} | "
-            f"{f_dc.get('PREFIX_MUTATED', 0)} | {f_dc.get('SAME_PREFIX_OTHER', 0)} | "
-            f"{fb['rebuild_huge_new']} | {f_mx} |"
-        )
+    lines.extend(render_cache_rebuild_section(cw_split))
 
     # 6.6 Dynamic tool & context noise telemetry (deduplicated by tool_use_id)
     dup_tot = sum(noise["dup_read_reasons"].values())
