@@ -424,41 +424,72 @@ def format_canary_alert_body(
     return "\n".join(lines).strip() + "\n"
 
 
+def _resolve_bot_home_handle(
+    orca_bin: str,
+    bot_name: str,
+    *,
+    env: dict[str, str],
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> str:
+    rc, out, _ = cmd_runner([orca_bin, "bot", "chats", "--bot", bot_name, "--json"], timeout=20, env=env)
+    if rc != 0 or not (out or "").strip():
+        return ""
+    try:
+        parsed = json.loads(out)
+        chats = (parsed.get("result") or {}).get("chats") if isinstance(parsed, dict) else None
+        if not isinstance(chats, list):
+            chats = parsed.get("chats") if isinstance(parsed, dict) else []
+        for ch in chats or []:
+            if isinstance(ch, dict) and ch.get("home") is True and not ch.get("closed"):
+                cid = str(ch.get("id") or "").strip()
+                if cid:
+                    return f"orca_session_id:{cid}"
+    except Exception:
+        pass
+    return ""
+
+
+ALERT_SENDER_BOT = str(_BOTS_MAP.get("planner") or "planner")
+
+
 def send_handoff(
     orca_bin: str,
     to_addr: str,
     subject: str,
     body: str,
     *,
-    new_chat: bool,
+    new_chat: bool = False,
     env: dict[str, str],
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> tuple[bool, str]:
+    """Send a wake-capable red-line handoff using a real live sender Home handle (no virtual --from)."""
+    del new_chat
+    from_handle = _resolve_bot_home_handle(orca_bin, ALERT_SENDER_BOT, env=env, cmd_runner=cmd_runner)
+    if not from_handle:
+        return False, f"cannot resolve real sender home handle for {ALERT_SENDER_BOT}; refusing virtual --from handoff"
+    tagged_subject = subject if subject.startswith(f"[{ORCA_FROM_HANDLE}]") else f"[{ORCA_FROM_HANDLE}] {subject}"
     fd, tmp_path = tempfile.mkstemp(prefix="orca_canary_alert_", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(body)
         cmd = [
-            orca_bin,
-            "orchestration",
-            "send",
-            "--from",
-            ORCA_FROM_HANDLE,
-            "--to",
-            to_addr,
-            "--type",
-            "handoff",
-            "--subject",
-            subject,
-            "--body-file",
-            tmp_path,
+            orca_bin, "orchestration", "send",
+            "--from", from_handle,
+            "--to", to_addr,
+            "--type", "handoff",
+            "--subject", tagged_subject,
+            "--body-file", tmp_path,
             "--json",
         ]
-        if new_chat:
-            cmd.extend(["--chat", "new"])
         rc, out, err = cmd_runner(cmd, timeout=30, env=env)
         if rc != 0:
             return False, f"rc={rc}: {(err or out).strip()[:300]}"
+        try:
+            parsed = json.loads(out) if out and out.strip() else None
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("ok") is False:
+            return False, f"ok=false: {json.dumps(parsed, ensure_ascii=False)[:300]}"
         return True, out.strip()[:300]
     finally:
         try:

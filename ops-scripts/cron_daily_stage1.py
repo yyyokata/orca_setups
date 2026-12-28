@@ -209,12 +209,35 @@ def build_handoff_body(
     )
 
 
+def _resolve_bot_home_handle(orca_bin: str, bot_name: str, env: dict[str, str]) -> str:
+    rc, out, _ = run_cmd([orca_bin, "bot", "chats", "--bot", bot_name, "--json"], timeout=20, env=env)
+    if rc != 0 or not (out or "").strip():
+        return ""
+    try:
+        parsed = json.loads(out)
+        chats = (parsed.get("result") or {}).get("chats") if isinstance(parsed, dict) else None
+        if not isinstance(chats, list):
+            chats = parsed.get("chats") if isinstance(parsed, dict) else []
+        for ch in chats or []:
+            if isinstance(ch, dict) and ch.get("home") is True and not ch.get("closed"):
+                cid = str(ch.get("id") or "").strip()
+                if cid:
+                    return f"orca_session_id:{cid}"
+    except Exception:
+        pass
+    return ""
+
+
 def send_handoff(orca_bin: str, to_addr: str, subject: str, body: str, *, new_chat: bool, env: dict[str, str]) -> tuple[bool, str]:
+    tagged_subject = subject if subject.startswith(f"[{ORCA_FROM_HANDLE}]") else f"[{ORCA_FROM_HANDLE}] {subject}"
+    from_handle = _resolve_bot_home_handle(orca_bin, UTILITY_BOT, env)
+    if not from_handle:
+        return False, f"cannot resolve real sender home session for {UTILITY_BOT}; refusing virtual --from handoff"
     fd, tmp_path = tempfile.mkstemp(prefix="orca_cron_stage1_", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
-        cmd = [orca_bin, "orchestration", "send", "--from", ORCA_FROM_HANDLE, "--to", to_addr, "--type", "handoff", "--subject", subject, "--body-file", tmp_path, "--json"]
+        cmd = [orca_bin, "orchestration", "send", "--from", from_handle, "--to", to_addr, "--type", "handoff", "--subject", tagged_subject, "--body-file", tmp_path, "--json"]
         if new_chat:
             cmd.extend(["--chat", "new"])
         rc, out, err = run_cmd(cmd, timeout=SEND_TIMEOUT_S, env=env)

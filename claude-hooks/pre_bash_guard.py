@@ -1,35 +1,14 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) hook: universally bound Bash output to <=16KB via /tmp/claude-out.
-
-Design constraints:
-- Pure Python stdlib, target in-process latency < 5ms, fail-open (`{}` exit 0).
-- Wraps non-background Bash commands in a subshell `( ... ) >"$__pbg_log" 2>&1`
-  so pipelines, compound chains, heredocs, `set -e`, and `exit N` all preserve
-  exact exit codes and semantics without a brittle shell parser.
-- Small outputs (<=16KB) are returned verbatim via `cat` and the temp log is
-  removed immediately. Large outputs (>16KB) keep the full log on disk and print
-  a bounded tail preview (<=80 lines / <=12KB) plus metadata.
-- Commands mentioning `cd` sync the final `$PWD` back to the outer shell on
-  exit 0 via an EXIT trap so Claude Code's persistent working directory still
-  works across consecutive Bash calls.
-- Bare single-line `cd`, trailing line continuations (`\\`), trailing background
-  jobs (`&`), NUL bytes, and already-wrapped commands pass through untouched.
-"""
-
+"""PreToolUse(Bash) hook: bound Bash output (<=16KB via /tmp/claude-out) + hard & Shadow->Enforce gates."""
 from __future__ import annotations
+import json, os, re, secrets, shlex, shutil, sqlite3, subprocess, sys, time
 
-import json
-import os
-import re
-import secrets
-import shlex
-import sys
-import time
-
-def _tel(action, saved=0, code=0):
+def _tel(action, saved=0, code=0, extra=None):
     try:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_bash_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}, ensure_ascii=False) + "\n")
+        rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_bash_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}
+        if extra: rec.update(extra)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
 
 SMALL_OUTPUT_BYTES = 16320  # 16KB budget minus 64B headroom for `Exit code N\n`
@@ -168,7 +147,130 @@ _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
 _OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
 
-def _deny(reason: str) -> int: print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False)); return 0
+def _deny(reason: str, extra: dict | None = None) -> int:
+    _tel("enforce_block" if (extra and extra.get("mode") == "ENFORCE") else "deny", 0, 2, extra)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False))
+    return 0
+
+_SHADOW_REASONS = {
+    "home_reset_gate": "Home 对话已超限（>=8MB 或 >=2 次压缩）且无在途 Worker，请先落盘交接卡并立刻执行 `orca bot new-chat`！",
+    "worker_model_gate": "A2 开发 Worker 禁止直接指定 reasoning-model/frontier-model（默认走 fast-model:max）；仅 A3/A4 经 review_launch.py 或显式 [action:A1] 放行！",
+    "bash_pure_read_gate": "纯文件读取（sed -n 区间 / 单文件 cat）请改用原生 Read(file_path, offset, limit)，避免走 Bash 包装开销！",
+}
+_HOME_ALLOW_RE = re.compile(r"extract_handoff_card\.py|\bbot\s+(?:new-chat|memory|work\s+list|item\b)|\borchestration\s+reply\b|handoff-cards/|/memory/", re.I)
+_MODEL_HIGH_RE = re.compile(r"(?:reasoning-model|frontier-model)", re.I); _A1_RE = re.compile(r"\[?action:a1\]?\b", re.I)
+_PURE_META_RE = re.compile(r"[|><;&\n`$]"); _SED_RANGE_RE = re.compile(r"^\d+(?:,(?:\d+|\$))?p$")
+_HOME_BYTES = 8 * 1024 * 1024
+_ACTIVE_DC_JS = (
+    "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});"
+    "try{db.exec('PRAGMA busy_timeout=1000');"
+    "const r=db.prepare(\"SELECT count(*) c FROM dispatch_contexts d JOIN runs u ON u.id=d.run_id "
+    "WHERE lower(u.coordinator_orca_session_id)=lower(?) AND d.status IN ('pending','dispatched')\").get(process.argv[2]);"
+    "console.log(r?r.c:0);}finally{db.close();}"
+)
+
+def _gate_mode(rule: str) -> str:
+    try:
+        with open(os.environ.get("ORCA_GUARD_ENFORCE_CONFIG") or os.path.expanduser("~/.orca/state/guard_enforce.json"), encoding="utf-8") as f:
+            v = json.load(f).get(rule)
+        if v is True or (isinstance(v, str) and v.strip().upper() == "ENFORCE"): return "ENFORCE"
+    except Exception: pass
+    return "SHADOW"
+
+def _save_cache(cp: str, cache: dict) -> None:
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(cp, "w", encoding="utf-8") as f: json.dump(cache, f)
+    except Exception: pass
+
+def _home_over_limit_idle(payload: dict) -> str | None:
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
+    if not sid: return None
+    root = os.path.realpath(os.path.expanduser(os.environ.get("ORCA_ROOT") or "~/.orca"))
+    bots_dir, adb = os.path.join(root, "bots") + os.sep, os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(root, "agent-session-domain.db")
+    tp = str(payload.get("transcript_path") or "").strip()
+    if not (os.path.isfile(adb) and tp and os.path.isfile(tp)): return None
+    try:
+        con = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=0.5)
+        try: row = con.execute("SELECT json_extract(record_json,'$.conversationName'),json_extract(record_json,'$.launchDirectory') FROM agent_session_records WHERE session_id IN (?,?) LIMIT 1", (sid, sid.lower())).fetchone()
+        finally: con.close()
+        if not row or str(row[0] or "") != "Home" or not os.path.realpath(str(row[1] or "")).startswith(bots_dir): return None
+        st = os.stat(tp); sz = st.st_size
+    except Exception: return None
+    cp = os.path.join(OUT_DIR, f".pbg_home_{re.sub(r'[^a-zA-Z0-9_-]', '', sid)[:40] or 'x'}.json")
+    try: cache = json.load(open(cp, encoding="utf-8"))
+    except Exception: cache = {}
+    dirty, compacts = False, 0
+    if sz < _HOME_BYTES:
+        if cache.get("p") == tp and cache.get("sz") == sz and cache.get("mt") == st.st_mtime_ns: compacts = int(cache.get("c") or 0)
+        else:
+            try:
+                with open(tp, "rb") as f:
+                    for ln in f:
+                        if b'"compact_boundary"' in ln and b'"subtype"' in ln:
+                            try:
+                                if (o := json.loads(ln)) and isinstance(o, dict) and o.get("subtype") == "compact_boundary": compacts += 1
+                            except Exception: pass
+            except OSError: return None
+            cache.update({"p": tp, "sz": sz, "mt": st.st_mtime_ns, "c": compacts}); dirty = True
+        if compacts < 2:
+            if dirty: _save_cache(cp, cache)
+            return None
+    odb = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.join(root, "orchestration.db")
+    if os.path.isfile(odb):
+        try: omt, now = os.stat(odb).st_mtime_ns, time.time()
+        except OSError: return None
+        if cache.get("omt") == omt and now - float(cache.get("ots") or 0) < 15.0: dc = int(cache.get("dc") or 0)
+        else:
+            nb = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/lib/node/bin/node")
+            try:
+                p = subprocess.run([nb, "-e", _ACTIVE_DC_JS, odb, sid], capture_output=True, text=True, timeout=1.5)
+                if p.returncode != 0: return None
+                dc = int((p.stdout or "1").strip() or "1"); cache.update({"omt": omt, "ots": now, "dc": dc}); dirty = True
+            except Exception: return None
+        if dc > 0:
+            if dirty: _save_cache(cp, cache)
+            return None
+    if dirty: _save_cache(cp, cache)
+    return f"home_size={sz/(1024*1024):.1f}MB" if sz >= _HOME_BYTES else f"home_size={sz/(1024*1024):.1f}MB,compacts={compacts}"
+
+def _check_pure_read(cmd: str) -> str | None:
+    s = cmd.strip()
+    if not s or _PURE_META_RE.search(s): return None
+    try: toks = shlex.split(s)
+    except ValueError: return None
+    while toks and "=" in toks[0] and not toks[0].startswith("-"): toks.pop(0)
+    if len(toks) < 2: return None
+    prog = os.path.basename(toks[0])
+    is_plain = lambda p: bool(p) and p != "-" and not p.startswith(("-", "/dev/")) and not any(ch in p for ch in "*?[")
+    if prog == "cat":
+        files, flags = [t for t in toks[1:] if not t.startswith("-")], [t for t in toks[1:] if t.startswith("-")]
+        if len(files) == 1 and is_plain(files[0]) and all(f in ("-n", "-b") for f in flags): return f"cat {files[0]}"
+    elif prog == "sed" and "-n" in toks[1:] and not any(a.startswith("-i") for a in toks[1:]):
+        rest = [a for a in toks[1:] if a not in ("-n", "-e")]
+        if len(rest) == 2 and _SED_RANGE_RE.match(rest[0]) and is_plain(rest[1]): return f"sed -n {rest[0]} {rest[1]}"
+    return None
+
+def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
+    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd): return None
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
+    hits: list[tuple[str, str]] = []
+    if not _HOME_ALLOW_RE.search(cmd) and (d := _home_over_limit_idle(payload)): hits.append(("home_reset_gate", d))
+    if "orchestration" in cmd and "worker-start" in cmd and os.environ.get("ORCA_REVIEW_LAUNCHER") != "1":
+        try:
+            lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
+            for seg in _invocations(list(lex), "worker-start"):
+                if models := [m for m in _flags(seg, "--model") if _MODEL_HIGH_RE.search(m)]:
+                    head = _flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")] + [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")]
+                    if not _A1_RE.search("\n".join(head)): hits.append(("worker_model_gate", f"model={','.join(models)}")); break
+        except Exception: pass
+    if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
+    for rule, detail in hits:
+        mode = _gate_mode(rule)
+        extra = {"rule": rule, "mode": mode, "would_block": True, "session_id": sid, "detail": detail[:160]}
+        if mode == "ENFORCE": return _SHADOW_REASONS[rule], extra
+        _tel("shadow_hit", 0, 0, extra)
+    return None
 
 def _flags(seg: list[str], name: str) -> list[str]: return [seg[i + 1] for i, t in enumerate(seg) if t == name and i + 1 < len(seg)] + [t.split("=", 1)[1] for t in seg if t.startswith(name + "=")]
 
@@ -205,13 +307,13 @@ def _hard_gate(cmd: str) -> str | None:
         if _G2_REVIEW.search(text): return _DENY_C
     for seg in _invocations(toks, "send"):
         tos = [v.strip().lower() for v in _flags(seg, "--to")]
-        if any(v in ("bot:Lead", "bot:Utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
+        if any(v in ("bot:lead", "bot:utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
             subs = _flags(seg, "--subject")
             text = "\n".join(subs + _flags(seg, "--body") + [_read_head(p, 4096) for p in _flags(seg, "--body-file")])
             if any(_REVIEW_HAND.search(s) for s in subs): return _DENY_A
             if not _SCOPE_EXEMPT.search(text): return _DENY_B
         if did := next((v.strip().split(":", 1)[1] for v in _flags(seg, "--to") if v.strip().startswith("dispatch:")), None):
-            with open(os.environ.get("ORCA_REVIEW_DISPATCHES", "~/.orca/state/review_dispatches.json"), encoding="utf-8") as f: reg = json.load(f)
+            with open(os.path.expanduser(os.environ.get("ORCA_REVIEW_DISPATCHES", "~/.orca/state/review_dispatches.json")), encoding="utf-8") as f: reg = json.load(f)
             ent = reg.get(did) if isinstance(reg, dict) else None
             if isinstance(ent, dict) and ent.get("role") == "a4":
                 if int(ent.get("round") or 0) >= 3: return _DENY_D
@@ -219,48 +321,25 @@ def _hard_gate(cmd: str) -> str | None:
                 if isinstance(vd, dict) and vd.get("p0") == 0 and vd.get("p1") == 0 and not vd.get("blocking"): return _DENY_D
     return None
 
-
 def main() -> int:
     wrapped = False
     try:
         raw = sys.stdin.read()
-        if not raw.strip():
-            print("{}")
-            return 0
-        payload = json.loads(raw)
-        if not isinstance(payload, dict):
-            print("{}")
-            return 0
-        if payload.get("tool_name") not in (None, "Bash"):
-            print("{}")
-            return 0
-        tool_input = payload.get("tool_input")
-        if not isinstance(tool_input, dict):
-            print("{}")
-            return 0
-        cmd = tool_input.get("command")
-        if isinstance(cmd, str) and (reason := _hard_gate(cmd)): return _deny(reason)
+        payload = json.loads(raw) if raw.strip() else None
+        if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash") or not isinstance(payload.get("tool_input"), dict):
+            print("{}"); return 0
+        tool_input = payload["tool_input"]; cmd = tool_input.get("command")
+        if isinstance(cmd, str):
+            if reason := _hard_gate(cmd): wrapped = True; return _deny(reason)
+            if hit := _shadow_gates(cmd, payload): wrapped = True; return _deny(hit[0], hit[1])
         if tool_input.get("run_in_background") or not isinstance(cmd, str) or not should_wrap(cmd):
-            print("{}")
-            return 0
-        updated = dict(tool_input)
-        updated["command"] = build_wrapped_command(cmd)
-        out = {
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "updatedInput": updated,
-            }
-        }
-        print(json.dumps(out, ensure_ascii=False))
-        wrapped = True
-        return 0
+            print("{}"); return 0
+        updated = dict(tool_input); updated["command"] = build_wrapped_command(cmd)
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}, ensure_ascii=False))
+        wrapped = True; return 0
     except Exception:
-        print("{}")
-        return 0
+        print("{}"); return 0
     finally:
-        if not wrapped:
-            _tel("pass")
+        if not wrapped: _tel("pass")
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == "__main__": sys.exit(main())
