@@ -10,9 +10,17 @@ Design constraints:
 - Single high-noise commands are rewritten only after a quote-aware safety
   scan; a trailing unquoted `2>&1` is stripped because the wrapper already
   merges stderr into the log.
-- Compound commands are allowed when the chain containing a high-risk command
-  is bounded by a downstream filter or a stdout redirect to a file. A bare
-  unbounded `orca worktree ps` in a compound command is denied with a static
+- Command heads are normalized in `parse_stage`: `orca`, quoted/unquoted
+  `$ORCA_CLI_COMMAND`, `${ORCA_CLI_COMMAND}`, and `${ORCA_CLI_COMMAND:-orca}`
+  all classify as logical `orca`; env assignments and shell prefix keywords
+  (`do`, `then`, ...) are skipped.
+- Safe single commands also wrap `cat <file...>`, read-only `sed -n` slices
+  with an explicit file, and `rg` searches (help/version/quiet flags exempt;
+  `sed -i` and stdin reads never wrap).
+- Compound commands are split on `;`, `&&`, `||`, `&`, `|`, and newlines.
+  A chain is allowed when a high-risk command in it is bounded by a downstream
+  filter or a stdout redirect to a file; any bare unbounded high-noise orca
+  command (including in `for ...; do ...; done` loops) is denied with a static
   rewrite hint.
 - Shell metacharacters are never interpolated into wrapper or deny strings.
 """
@@ -53,7 +61,22 @@ GIT_DIFF_COMPACT = {
     "--quiet",
 }
 GIT_SHOW_COMPACT = GIT_DIFF_COMPACT | {"--no-patch", "-s"}
-ORCA_EXES = {"orca", "${ORCA_CLI_COMMAND:-orca}"}
+ORCA_ENV_HEAD_RE = re.compile(
+    r"^(?:\$\{ORCA_CLI_COMMAND(?::-orca)?\}|\$ORCA_CLI_COMMAND)$"
+)
+SHELL_PREFIX_WORDS = {
+    "do",
+    "then",
+    "else",
+    "elif",
+    "if",
+    "while",
+    "until",
+    "time",
+    "!",
+    "{",
+}
+RG_QUIET_FLAGS = {"-q", "--quiet"}
 MAKE_COMPACT_FLAGS = {"-n", "--dry-run", "-q", "--question", "-t", "--touch"}
 # Downstream pipeline stages that filter or truncate an upstream stream.
 DOWNSTREAM_FILTERS = {
@@ -79,7 +102,8 @@ DOWNSTREAM_FILTERS = {
     "column",
 }
 DENY_COMPOUND_REASON = (
-    "[pre_bash_guard] 拦截未受限的大输出复合命令：`orca worktree ps` 输出通常 >100KB。"
+    "[pre_bash_guard] 拦截未受限的大输出复合命令：`orca worktree ps`、"
+    "`orca bot item show`、`orca skills get` 等命令输出可能 >100KB。"
     "请用管道截断/过滤（如 `| head -n 80`、`| tail -n 80`、`| wc -l`、`| grep -c ...`），"
     "或重定向落盘（如 `> /tmp/out.txt 2>&1`，保留 stderr 合并与退出码），"
     "或拆分为单条命令。"
@@ -199,8 +223,17 @@ def split_chains(cmd: str):
     n = len(s)
     while i < n:
         ch = s[i]
-        if ch in "\n\r\x00":
+        if ch in "\r\x00":
             return None
+        if ch == "\n":
+            st = "".join(cur).strip()
+            cur = []
+            if st:
+                chain.append(st)
+                chains.append(chain)
+                chain = []
+            i += 1
+            continue
         if ch in "'\"":
             end = _quoted_end(s, i)
             if end < 0:
@@ -221,7 +254,7 @@ def split_chains(cmd: str):
             return None
         if ch == "<" and i + 1 < n and s[i + 1] == "<":
             return None
-        if ch == "#" and (i == 0 or s[i - 1] in " \t"):
+        if ch == "#" and (i == 0 or s[i - 1] in " \t\n"):
             return None
         if ch in ";|&":
             # `&>` / `&>>`, `>&`, `2>&1` and `>|` are redirections, not
@@ -511,17 +544,106 @@ def parse_stage(stage: str):
     except ValueError:
         return None
     idx = 0
-    while idx < len(argv) and ENV_ASSIGN_RE.match(argv[idx]):
+    while idx < len(argv) and (
+        ENV_ASSIGN_RE.match(argv[idx]) or argv[idx] in SHELL_PREFIX_WORDS
+    ):
         idx += 1
     args = argv[idx:]
+    raw_exe = os.path.basename(args[0]) if args else None
+    exe = "orca" if raw_exe and ORCA_ENV_HEAD_RE.match(raw_exe) else raw_exe
     return {
         "clean": clean,
         "stdout_file": stdout_file,
-        "argv": argv,
-        "args": args,
-        "exe": os.path.basename(args[0]) if args else None,
+        "tokens": argv,
+        "exe": exe,
         "rest": args[1:] if args else [],
     }
+
+
+def classify_cat(rest: list[str]) -> str | None:
+    if not rest:
+        return None
+    has_file = False
+    end_opts = False
+    for tok in rest:
+        if not end_opts:
+            if tok == "--":
+                end_opts = True
+                continue
+            if tok.startswith("-"):
+                if tok == "-":
+                    return None  # explicit stdin
+                continue
+        elif tok == "-":
+            return None
+        has_file = True
+    return "cat-file" if has_file else None
+
+
+SED_SHORT_VALUE_OPTS = {"e", "f", "l"}
+SED_LONG_VALUE_OPTS = {"--expression", "--file", "--line-length"}
+
+
+def classify_sed(rest: list[str]) -> str | None:
+    quiet = False
+    script_opt = False
+    in_place = False
+    positionals: list[str] = []
+    end_opts = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        i += 1
+        if not end_opts:
+            if tok == "--":
+                end_opts = True
+                continue
+            if tok == "-" or not tok.startswith("-"):
+                positionals.append(tok)
+                continue
+            if tok.startswith("--"):
+                name = tok.split("=", 1)[0]
+                if name in {"--quiet", "--silent"}:
+                    quiet = True
+                elif name == "--in-place":
+                    in_place = True
+                else:
+                    if name in {"--expression", "--file"}:
+                        script_opt = True
+                    if name in SED_LONG_VALUE_OPTS and "=" not in tok:
+                        i += 1
+                continue
+            j = 1
+            while j < len(tok):
+                ch = tok[j]
+                if ch == "n":
+                    quiet = True
+                elif ch == "i":
+                    in_place = True
+                    break  # trailing chars are the in-place suffix
+                elif ch in SED_SHORT_VALUE_OPTS:
+                    if ch in {"e", "f"}:
+                        script_opt = True
+                    if j + 1 >= len(tok):
+                        i += 1  # value is the next token
+                    break
+                j += 1
+            continue
+        positionals.append(tok)
+    if in_place or not quiet:
+        return None
+    files = positionals if script_opt else positionals[1:]
+    if not files or any(f == "-" for f in files):
+        return None
+    return "sed-slice"
+
+
+def classify_rg(rest: list[str]) -> str | None:
+    # `--stats` is intentionally wrapped: it also prints matches and can
+    # exceed 16KB on broad queries; <=16KB outputs still pass through intact.
+    if not rest or any(tok in RG_QUIET_FLAGS for tok in rest):
+        return None
+    return "rg-search"
 
 
 def classify_high_noise(stage: str, parsed=None) -> str | None:
@@ -532,7 +654,6 @@ def classify_high_noise(stage: str, parsed=None) -> str | None:
     clean = parsed["clean"]
     if OUT_DIR in clean or "[pre_bash_guard]" in clean:
         return None
-    args = parsed["args"]
     exe = parsed["exe"]
     if exe is None:
         return None
@@ -541,8 +662,17 @@ def classify_high_noise(stage: str, parsed=None) -> str | None:
     if any(tok in HELP_FLAGS for tok in rest):
         return None
 
-    if args[0] in ORCA_EXES:
+    if exe == "orca":
         return classify_orca(rest)
+
+    if exe == "cat":
+        return classify_cat(rest)
+
+    if exe == "sed":
+        return classify_sed(rest)
+
+    if exe == "rg":
+        return classify_rg(rest)
 
     if exe == "cli-tool":
         if any(tok == "--jq" or tok.startswith("--jq=") for tok in rest):
@@ -616,6 +746,68 @@ def _chain_bounded(chain: list[str], parsed_last=None) -> bool:
     if parsed["stdout_file"]:
         return True
     return parsed["exe"] in DOWNSTREAM_FILTERS
+
+
+def _block_events(tokens: list[str]):
+    """Return leading shell block open/close events for one stage."""
+    events = []
+    i = 0
+    n = len(tokens)
+    while i < n and ENV_ASSIGN_RE.match(tokens[i]):
+        i += 1
+    while i < n:
+        tok = tokens[i]
+        if tok in {"then", "do", "else", "elif", "!", "time"}:
+            i += 1
+            while i < n and ENV_ASSIGN_RE.match(tokens[i]):
+                i += 1
+            continue
+        if tok == "{":
+            events.append(("open", "}"))
+            i += 1
+            while i < n and ENV_ASSIGN_RE.match(tokens[i]):
+                i += 1
+            continue
+        if tok in {"if", "for", "while", "until"}:
+            events.append(("open", "fi" if tok == "if" else "done"))
+            break
+        if tok in {"done", "fi", "}"}:
+            events.append(("close", tok))
+            break
+        break
+    return events
+
+
+def _protected_block_chains(chains, parsed_chains):
+    """Chain indices protected by a bounded closing block boundary.
+
+    Only supported outermost blocks (for/while/until/if/{...}) are tracked;
+    opaque or mismatched block syntax returns None for fail-open handling.
+    """
+    protected = set()
+    stack = []
+    for idx, (chain, parsed_stages) in enumerate(zip(chains, parsed_chains)):
+        if not parsed_stages:
+            return None
+        pipe_carry_start: int | None = None
+        for parsed in parsed_stages:
+            if parsed is None:
+                return None
+            for action, closer in _block_events(parsed["tokens"]):
+                if action == "open":
+                    stack.append((closer, pipe_carry_start if pipe_carry_start is not None else idx))
+                    pipe_carry_start = None
+                    continue
+                if not stack or stack[-1][0] != closer:
+                    return None
+                _, open_idx = stack.pop()
+                if _chain_bounded(chain, parsed_stages[-1]):
+                    protected.update(range(open_idx, idx + 1))
+                else:
+                    pipe_carry_start = open_idx if pipe_carry_start is None else min(pipe_carry_start, open_idx)
+    if stack:
+        return None
+    return protected
 
 
 def build_wrapped_command(original_cmd: str) -> str:
@@ -694,16 +886,19 @@ def main() -> int:
         if not chains:
             print("{}")
             return 0
-        for chain in chains:
-            parsed_stages = [parse_stage(stage) for stage in chain]
-            if _chain_bounded(chain, parsed_stages[-1]):
+        parsed_chains = [[parse_stage(stage) for stage in chain] for chain in chains]
+        protected = _protected_block_chains(chains, parsed_chains)
+        if protected is None:
+            print("{}")
+            return 0
+        for idx, (chain, parsed_stages) in enumerate(zip(chains, parsed_chains)):
+            if idx in protected or _chain_bounded(chain, parsed_stages[-1]):
                 continue
             for stage, parsed in zip(chain, parsed_stages):
-                if parsed is None:
+                if parsed is None or parsed["stdout_file"]:
                     continue
-                if classify_high_noise(stage, parsed) != "orca-worktree-ps":
-                    continue
-                if parsed["stdout_file"]:
+                cls = classify_high_noise(stage, parsed)
+                if cls is None or not cls.startswith("orca-"):
                     continue
                 out = {
                     "hookSpecificOutput": {

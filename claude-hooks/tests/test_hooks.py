@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Table-driven contract tests for Item 192 candidate Claude Code hooks.
+"""Table-driven contract tests for Item 197 candidate Claude Code hooks.
 
-Covers Read slice/anti-deadlock/duplicate/whitelist boundaries and Bash
-git/orca/JSON-CLI/trailing-2>&1/compound/injection boundaries through the real
-subprocess PreToolUse JSON contract. Also executes wrapped commands in a temp
-directory to verify bash syntax, stderr merge, exit code, byte-budget preview,
-full small output, and absence of shell injection side effects.
+Covers Read rendered-`cat -n` slice/unsliced accounting, suggestion
+self-consistency, anti-deadlock/duplicate/whitelist boundaries, and Bash
+env-shell orca/for-loop/compound, cat/sed/rg, git/orca/JSON-CLI/trailing-2>&1/
+injection boundaries through the real subprocess PreToolUse JSON contract.
+Also executes wrapped commands in a temp directory to verify bash syntax,
+stderr merge, exit codes (including rg 0/1/2), byte-budget preview, full small
+output, and absence of shell injection side effects.
 """
 
 from __future__ import annotations
@@ -183,17 +185,101 @@ class TestPreReadGuard(unittest.TestCase):
         return val
 
     def test_unsliced_size_boundary_and_chinese(self):
-        exact = self.write("exact.txt", b"a" * 99 + b"\n" + b"b" * 16283 + b"\n")
-        self.assertEqual(exact.stat().st_size, 16384)
+        # Rendered bytes = raw bytes + `lineno\t` prefix per line. Two lines:
+        # line 1 raw 100 (prefix 2) + line 2 raw k+1 (prefix 2) = k + 105.
+        exact = self.write("exact.txt", b"a" * 99 + b"\n" + b"b" * 16279 + b"\n")
+        self.assertEqual(exact.stat().st_size, 16380)
         self.assert_allow(exact)
 
-        over = self.write("over.txt", b"a" * 99 + b"\n" + b"b" * 16284 + b"\n")
-        self.assertEqual(over.stat().st_size, 16385)
-        self.assert_deny(over, contains="16,384")
+        over = self.write("over.txt", b"a" * 99 + b"\n" + b"b" * 16280 + b"\n")
+        self.assertEqual(over.stat().st_size, 16381)
+        reason = self.assert_deny(over, contains="行号前缀")
+        self.assertIn("16,384", reason)
+        self.assertIn("16,385", reason)
+
+        # Raw 16384 B now overflows once the cat -n prefix is accounted for.
+        raw_16k = self.write("raw16k.txt", b"a" * 99 + b"\n" + b"b" * 16283 + b"\n")
+        self.assertEqual(raw_16k.stat().st_size, 16384)
+        self.assert_deny(raw_16k, contains="16,388")
 
         zh = self.write("中文文档.md", ("中文内容测试" * 1000 + "\n").encode("utf-8"))
         reason = self.assert_deny(zh, contains="拦截无切片整读")
         self.assertIn("中文文档.md", reason)
+
+    def test_rendered_prefix_short_lines_and_self_consistency(self):
+        # 1200 short lines * 13 B = 15600 B raw (<=16KB), but rendered with
+        # `lineno\t` prefixes = 20493 B (>20KB) -> unsliced deny.
+        short_many = self.write("short_many.txt", (b"x" * 12 + b"\n") * 1200)
+        self.assertEqual(short_many.stat().st_size, 15600)
+        reason = self.assert_deny(short_many, contains="拦截无切片整读")
+        self.assertIn("行号前缀", reason)
+        self.assertIn("20,493", reason)
+
+        # Ordinary short files remain allowed.
+        normal = self.write("normal_small.txt", (b"y" * 19 + b"\n") * 50)
+        self.assert_allow(normal)
+        under = self.write("under_limit.txt", (b"x" * 4 + b"\n") * 1400)
+        self.assert_allow(under, offset=1)
+
+        # Slice suggestions must account for the prefix and pass on retry,
+        # including across line-number digit boundaries and skewed line sizes.
+        # 2200 * 13 B lines: slices crossing line 1000 use 4/5-byte prefixes.
+        cross = self.write("cross_digits.txt", (b"x" * 12 + b"\n") * 2200)
+        skewed = self.write(
+            "skewed.txt",
+            (b"a" * 9 + b"\n") * 10 + (b"b" * 199 + b"\n") * 200,
+        )
+        cases = [
+            (short_many, 1, 1200),
+            (cross, 950, 1000),
+            (cross, 995, 1000),
+            (skewed, 1, 200),
+        ]
+        for path, offset, limit in cases:
+            with self.subTest(path=path.name, offset=offset, limit=limit):
+                reason = self.assert_deny(
+                    path,
+                    contains="拦截大切片读取",
+                    offset=offset,
+                    limit=limit,
+                )
+                self.assertIn("含 cat -n 行号前缀", reason)
+                m = re.search(
+                    r"Read\(file_path=\.\.\., offset=(\d+), limit=(\d+)\)", reason
+                )
+                self.assertIsNotNone(m, reason)
+                self.assertEqual(int(m.group(1)), offset)
+                suggested = int(m.group(2))
+                self.assertGreaterEqual(suggested, 1)
+                self.assertLess(suggested, limit)
+                self.assertEqual(re.findall(r"limit=(\d+)", reason), [str(suggested)])
+                self.assert_allow(path, offset=offset, limit=suggested)
+
+        # Unsliced denial suggests a limit that also passes on retry.
+        reason = self.assert_deny(short_many, contains="拦截无切片整读")
+        m = re.search(r"offset=1, limit=(\d+)", reason)
+        self.assertIsNotNone(m, reason)
+        self.assert_allow(short_many, offset=1, limit=int(m.group(1)))
+
+    def test_rendered_deny_does_not_pollute_duplicate_state(self):
+        p = self.write("deny_state.txt", (b"x" * 12 + b"\n") * 1200)
+        sid = _next_sid("deny")
+        state_path = f"/tmp/claude-read-guard-{sid}.json"
+        self.assert_deny(p, session_id=sid, contains="拦截无切片整读")
+        self.assertFalse(os.path.exists(state_path))
+        self.assert_deny(
+            p,
+            session_id=sid,
+            offset=1,
+            limit=1200,
+            contains="拦截大切片读取",
+        )
+        self.assertFalse(os.path.exists(state_path))
+        self.assert_allow(p, session_id=sid, offset=1, limit=10)
+        self.assertTrue(os.path.exists(state_path))
+        self.assert_deny(
+            p, session_id=sid, offset=1, limit=10, contains="重复读取"
+        )
 
     def test_slice_accounting_and_suggestion(self):
         line = ("中文字符测试行" * 20 + "\n").encode("utf-8")  # 421 B/line
@@ -220,14 +306,14 @@ class TestPreReadGuard(unittest.TestCase):
         reason = self.assert_deny(zh, contains="offset=1 起 100 行", limit=100)
         self.assert_allow(zh, limit=5)
 
-        # Exact slice boundary: 16384 allowed, 16385 denied.
-        exact = self.write("exact.txt", b"a" * 99 + b"\n" + b"b" * 16283 + b"\n")
+        # Exact rendered slice boundary: 16384 allowed, 16385 denied.
+        exact = self.write("exact.txt", b"a" * 99 + b"\n" + b"b" * 16279 + b"\n")
         self.assert_allow(exact, offset=1, limit=200)
-        over = self.write("over.txt", b"a" * 99 + b"\n" + b"b" * 16284 + b"\n")
+        over = self.write("over.txt", b"a" * 99 + b"\n" + b"b" * 16280 + b"\n")
         reason = self.assert_deny(over, offset=1, limit=200)
         m = re.search(r"Read\(file_path=\.\.\., offset=(\d+), limit=(\d+)\)", reason)
         self.assertIsNotNone(m, reason)
-        self.assertLess(int(m.group(2)), 200)
+        self.assertEqual(int(m.group(2)), 1)
         self.assert_allow(over, offset=1, limit=int(m.group(2)))
 
     def test_offset_only_default_limit(self):
@@ -245,9 +331,21 @@ class TestPreReadGuard(unittest.TestCase):
         self.assert_allow(big, offset=1, limit=suggested)
         self.assert_allow(big, offset=1, limit=10)
 
-        # 2500 lines * 5 B: first 2000 lines = 10000 B <= 16KB -> allow.
+        # 2500 short lines * 5 B = 12500 B raw but rendered = 18893 B -> deny
+        # under the default 2000-line slice; the suggested limit retries clean.
         small = self.write("many_small.txt", (b"x" * 4 + b"\n") * 2500)
-        self.assert_allow(small, offset=1)
+        reason = self.assert_deny(
+            small, contains="offset=1 起默认 2000 行", offset=1
+        )
+        m = re.search(r"Read\(file_path=\.\.\., offset=(\d+), limit=(\d+)\)", reason)
+        self.assertIsNotNone(m, reason)
+        suggested = int(m.group(2))
+        self.assertGreaterEqual(suggested, 1)
+        self.assertLess(suggested, 2000)
+        self.assert_allow(small, offset=1, limit=suggested)
+        # 1400 short lines rendered = 12893 B <= 16KB -> default slice allowed.
+        under = self.write("many_under.txt", (b"x" * 4 + b"\n") * 1400)
+        self.assert_allow(under, offset=1)
 
     def test_offset_beyond_eof_and_offset_compatibility(self):
         p = self.write("five.txt", (b"a" * 99 + b"\n") * 5)
@@ -307,6 +405,15 @@ class TestPreReadGuard(unittest.TestCase):
         ):
             self.assert_allow(self.write("asset" + ext, big_text))
         self.assert_deny(self.write("normal.md", big_text), contains="拦截无切片整读")
+
+        # Whitelist wins even for raw<=16KB files whose rendered output >20KB.
+        short_skill = self.write("short_doc/SKILL.md", (b"x" * 12 + b"\n") * 1200)
+        self.assertEqual(short_skill.stat().st_size, 15600)
+        self.assert_allow(short_skill)
+        self.assert_deny(
+            self.write("short_many.md", (b"x" * 12 + b"\n") * 1200),
+            contains="行号前缀",
+        )
 
         binary = self.write("data.dat", b"\x00\n" + (b"a" * 100 + b"\n") * 200)
         self.assert_allow(binary)
@@ -417,6 +524,7 @@ class TestPreBashGuard(unittest.TestCase):
         self.fakebin.mkdir()
         self._write_fake_pytest()
         self._write_fake_cli()
+        self._write_fake_rg()
         self.marker = self.dir / "injection_marker"
         self.created_logs: list[str] = []
         self.addCleanup(self._cleanup_logs)
@@ -466,6 +574,42 @@ class TestPreBashGuard(unittest.TestCase):
             "  done\n"
             "fi\n"
             "exit \"${FAKE_EXIT:-0}\"\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+
+    def _write_fake_rg(self):
+        script = self.fakebin / "rg"
+        real = shutil.which("rg")
+        if real:
+            script.symlink_to(real)
+            return
+        script.write_text(
+            "#!/bin/sh\n"
+            "pattern=''\n"
+            "file=''\n"
+            "number=''\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            "    -n) number=1 ;;\n"
+            "    -*) ;;\n"
+            "    *) if [ -z \"$pattern\" ]; then pattern=\"$arg\"; else file=\"$arg\"; fi ;;\n"
+            "  esac\n"
+            "done\n"
+            "if [ -z \"$file\" ] || [ ! -e \"$file\" ]; then\n"
+            "  echo \"rg: ${file}: No such file or directory (os error 2)\" >&2\n"
+            "  exit 2\n"
+            "fi\n"
+            "if [ -n \"$number\" ]; then\n"
+            "  grep -n -- \"$pattern\" \"$file\"\n"
+            "else\n"
+            "  grep -- \"$pattern\" \"$file\"\n"
+            "fi\n"
+            "rc=$?\n"
+            "if [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 1 ]; then\n"
+            "  exit \"$rc\"\n"
+            "fi\n"
+            "exit 2\n",
             encoding="utf-8",
         )
         script.chmod(0o755)
@@ -544,7 +688,13 @@ class TestPreBashGuard(unittest.TestCase):
             "git -C /tmp/r show HEAD:file.txt",
             "${ORCA_CLI_COMMAND:-orca} bot item show 123",
             "${ORCA_CLI_COMMAND:-orca} worktree ps",
+            "$ORCA_CLI_COMMAND bot item show 123",
+            "${ORCA_CLI_COMMAND} skills get x",
+            '"$ORCA_CLI_COMMAND" bot item show 123',
             "orca skills get orchestration --reference references/x.md",
+            "cat file.txt",
+            "sed -n '1,20p' file.txt",
+            "rg pattern .",
             "pytest -q 2>&1",
             "git diff 2>&1",
             "orca worktree ps 2>&1",
@@ -583,9 +733,7 @@ class TestPreBashGuard(unittest.TestCase):
     def test_small_and_compact_commands_not_rewritten(self):
         cases = [
             "ls -la",
-            "cat file.txt",
             "grep -n foo file",
-            "rg foo .",
             "git status",
             "git status 2>&1",
             "git log -n 5",
@@ -711,10 +859,15 @@ class TestPreBashGuard(unittest.TestCase):
             "orca worktree ps",
             "orca worktree ps --json",
             '"${ORCA_CLI_COMMAND:-orca}" worktree ps',
+            "$ORCA_CLI_COMMAND worktree ps",
+            "${ORCA_CLI_COMMAND} worktree ps",
+            '"$ORCA_CLI_COMMAND" worktree ps',
             "orca --json worktree ps",
             "orca skills get orchestration",
             "orca skills get orchestration --reference references/recovery.md",
             '"${ORCA_CLI_COMMAND:-orca}" skills get orchestration',
+            "${ORCA_CLI_COMMAND} skills get orchestration",
+            '"$ORCA_CLI_COMMAND" skills get orchestration',
             "orca bot work list",
             "orca bot work list --json",
             "orca repo list --json",
@@ -742,9 +895,82 @@ class TestPreBashGuard(unittest.TestCase):
             "orca automations list --bot x",
             "orca automations list --json-file x",
             "orca",
-            "$ORCA_CLI_COMMAND worktree ps",
             "${ORCA_CLI_COMMAND:-other} worktree ps",
             "env orca worktree ps",
+        ]
+        for cmd in allow_cases:
+            with self.subTest(allow=cmd):
+                kind, val = bash_outcome(cmd)
+                self.assertEqual(kind, "allow", f"{cmd!r} -> {kind}: {val!r}")
+
+    def test_cat_sed_rg_patterns(self):
+        wrap_cases = [
+            "cat file.txt",
+            "cat -n file.txt",
+            "cat -A file1 file2",
+            "cat -- file.txt",
+            "cat --number file.txt",
+            "cat file.txt 2>&1",
+            "sed -n '1,20p' file.txt",
+            "sed -n '1,240p' scripts/run.py",
+            "sed -En '1,20p' file.txt",
+            "sed -rn '1,20p' file.txt",
+            "sed --quiet '1,20p' file.txt",
+            "sed --silent '1,20p' file.txt",
+            "sed -n -e '1,20p' file.txt",
+            "sed -n -f script.sed file.txt",
+            "sed -n --expression='1,20p' file.txt",
+            "sed -n --line-length 10 '1,20p' file.txt",
+            "sed -n '1,20p' -- file.txt",
+            "sed -n '1,20p' file1 file2",
+            "rg pattern .",
+            "rg -n pattern file.txt",
+            "rg -i --glob '*.py' pattern dir",
+            "rg -c pattern .",
+            "rg -l pattern .",
+            "rg --files",
+            "rg --stats pattern .",
+            "rg pattern file.txt 2>&1",
+        ]
+        for cmd in wrap_cases:
+            with self.subTest(wrap=cmd):
+                kind, val = bash_outcome(cmd)
+                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
+        allow_cases = [
+            "cat",
+            "cat -n",
+            "cat -",
+            "cat -- -",
+            "cat -n -",
+            "cat --help",
+            "cat --version",
+            "cat file.txt | head",
+            "cat file.txt > /tmp/out.txt",
+            "cat <<EOF\nhello\nEOF",
+            "sed -n '1,20p'",
+            "sed -n '1,20p' -",
+            "sed '1,20p' file.txt",
+            "sed -i 's/a/b/' file.txt",
+            "sed -i.bak -n '1p' file.txt",
+            "sed -n -i '1p' file.txt",
+            "sed --in-place -n '1p' file.txt",
+            "sed --in-place=.bak -n '1p' file.txt",
+            "sed -Eni '1p' file.txt",
+            "sed -n -e '1p'",
+            "sed -n -f s.sed",
+            "sed -n '1p' file.txt | head",
+            "sed -n '1p' file.txt > /tmp/out.txt",
+            "sed -n '1p' file.txt 2>/dev/null",
+            "rg",
+            "rg -q pattern .",
+            "rg --quiet pattern .",
+            "rg --help",
+            "rg -h",
+            "rg --version",
+            "rg -V",
+            "rg pattern . | head",
+            "rg pattern . > /tmp/out.txt",
+            "rg pattern . 2>/dev/null",
         ]
         for cmd in allow_cases:
             with self.subTest(allow=cmd):
@@ -844,6 +1070,92 @@ class TestPreBashGuard(unittest.TestCase):
         self.assertLess(len(out.encode("utf-8")), len(log_text.encode("utf-8")))
         self.assertIsNotNone(log_path)
 
+    def test_cat_sed_rg_wrapped_execution(self):
+        small = self.dir / "small.txt"
+        small.write_text("".join(f"row {i}\n" for i in range(1, 61)), encoding="utf-8")
+        small_q = shlex.quote(str(small))
+
+        # <=16KB: exact lossless passthrough for cat/sed/rg.
+        env = self._env_with_fakebin()
+        for cmd in (f"cat {small_q}", f"sed -n '1,20p' {small_q}"):
+            with self.subTest(small=cmd):
+                raw = subprocess.run(
+                    ["bash", "-c", cmd],
+                    capture_output=True,
+                    timeout=20,
+                    env=env,
+                )
+                rc, out, err, log_path, log_text, updated = self._run_wrapped(cmd)
+                self.assertEqual(rc, 0)
+                self.assertEqual(rc, raw.returncode)
+                self.assertEqual(out, raw.stdout.decode("utf-8", "replace"))
+                self.assertEqual(out, log_text)
+                self.assertIn("[pre_bash_guard]", updated)
+                self.assertIsNotNone(log_path)
+
+        rg_small = f"rg -n row {small_q}"
+        raw = subprocess.run(
+            ["bash", "-c", rg_small], capture_output=True, timeout=20, env=env
+        )
+        rc, out, err, log_path, log_text, _ = self._run_wrapped(rg_small)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, raw.stdout.decode("utf-8", "replace"))
+        self.assertEqual(out, log_text)
+        self.assertIn("1:row 1\n", out)
+
+        # rg no-match exit code 1 passes through faithfully.
+        no_match = f"rg -n absent_token {small_q}"
+        raw = subprocess.run(
+            ["bash", "-c", no_match], capture_output=True, timeout=20, env=env
+        )
+        rc, out, err, log_path, log_text, _ = self._run_wrapped(no_match)
+        self.assertEqual(raw.returncode, 1)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(out, log_text)
+
+        # rg error exit code 2 passes through faithfully with merged stderr.
+        missing = self.dir / "missing_dir_xyz"
+        rg_err = f"rg -n row {shlex.quote(str(missing))}"
+        raw = subprocess.run(
+            ["bash", "-c", rg_err], capture_output=True, timeout=20, env=env
+        )
+        rc, out, err, log_path, log_text, _ = self._run_wrapped(rg_err)
+        self.assertEqual(raw.returncode, 2)
+        self.assertEqual(rc, 2)
+        self.assertIn(raw.stderr.decode("utf-8", "replace").strip().splitlines()[0], out)
+        self.assertEqual(out, log_text)
+
+        # >16KB (300 * 100 B): bounded preview + full log preserves raw output.
+        large = self.dir / "large.txt"
+        large.write_text(
+            "".join(f"needle {i:03d} " + "x" * 88 + "\n" for i in range(1, 301)),
+            encoding="utf-8",
+        )
+        large_q = shlex.quote(str(large))
+        for cmd in (
+            f"cat {large_q}",
+            f"sed -n '1,300p' {large_q}",
+            f"rg -n needle {large_q}",
+        ):
+            with self.subTest(large=cmd):
+                raw = subprocess.run(
+                    ["bash", "-c", cmd], capture_output=True, timeout=20, env=env
+                )
+                self.assertEqual(raw.returncode, 0)
+                rc, out, err, log_path, log_text, _ = self._run_wrapped(cmd)
+                self.assertEqual(rc, 0)
+                self.assertGreaterEqual(len(log_text.encode("utf-8")), 30000)
+                self.assertEqual(log_text, raw.stdout.decode("utf-8", "replace"))
+                self.assertIn("[pre_bash_guard] exit=0 bytes=", out)
+                self.assertIn("bounded preview", out)
+                self.assertIn("preview truncated", out)
+                self.assertIn(f"log={log_path}", out)
+                self.assertLessEqual(len(out.encode("utf-8")), 13 * 1024)
+                self.assertLess(
+                    len(out.encode("utf-8")), len(log_text.encode("utf-8"))
+                )
+
     def test_git_wrapped_execution_real_temp_repo(self):
         repo = self.dir / "repo"
         home = self.dir / "home"
@@ -911,7 +1223,7 @@ class TestPreBashGuard(unittest.TestCase):
     def test_compound_bounded_allow(self):
         cases = [
             "pytest -q | head -n 20",
-            "pytest -q | tail -n 20",
+            "printf '%s\\n' 1 | while read -r id; do orca bot item show \"$id\"; done | while read -r line; do printf '%s\\n' \"$line\"; done | head -n 80",
             "pytest -q | wc -l",
             "pytest -q | grep -c FAIL",
             "pytest -q > /tmp/out.txt",
@@ -936,6 +1248,11 @@ class TestPreBashGuard(unittest.TestCase):
             "orca worktree ps | head && echo done",
             "cd /tmp && orca worktree ps | head",
             '"${ORCA_CLI_COMMAND:-orca}" worktree ps | head',
+            'for id in 1 2; do "${ORCA_CLI_COMMAND:-orca}" bot item show "$id"; done | head -n 80',
+            'while read id; do orca bot item show "$id"; done < /tmp/ids > /tmp/out.txt',
+            'if true; then orca worktree ps; fi | head -n 20',
+            '{ orca worktree ps; echo done; } > /tmp/out.txt',
+            'for id in 1 2; do if true; then orca bot item show "$id"; fi; done > /tmp/out.txt',
             "git diff | head -n 20",
             "cli-tool --json x | jq .",
         ]
@@ -949,7 +1266,7 @@ class TestPreBashGuard(unittest.TestCase):
             "orca worktree ps; echo done",
             "orca worktree ps && echo done",
             "echo hi && orca worktree ps",
-            "echo hi; orca worktree ps",
+            'for id in 1 2; do orca bot item show "$id"; done | head -n 80; orca worktree ps',
             "orca worktree ps || echo failed",
             "orca worktree ps | cat",
             "orca worktree ps | tee /tmp/x",
@@ -960,8 +1277,20 @@ class TestPreBashGuard(unittest.TestCase):
             "PATH=/usr/bin orca worktree ps; echo done",
             "FOO=1 orca worktree ps && echo done",
             "orca worktree ps 2>&1; echo done",
-            "orca worktree ps 2>&1 && echo done",
+            "printf '%s\\n' 1 | while read -r id; do orca bot item show \"$id\"; done | head -n 80; orca worktree ps",
             "orca worktree ps >&2",
+            "orca bot item show 1; echo done",
+            "orca skills get orchestration; echo done",
+            "orca bot work list; echo done",
+            "orca repo list --json; echo done",
+            "orca automations list --json && echo done",
+            "printf x | { cat; } > /tmp/out.txt; orca worktree ps",
+            '"$ORCA_CLI_COMMAND" bot item show 1; echo done',
+            "${ORCA_CLI_COMMAND} worktree ps && echo done",
+            'for id in 1 2; do "${ORCA_CLI_COMMAND:-orca}" bot item show "$id"; done',
+            'for id in 1 2; do\n  "$ORCA_CLI_COMMAND" bot item show "$id"\ndone',
+            'for id in 1 2; do "${ORCA_CLI_COMMAND:-orca}" bot item show "$id" | tee /tmp/x; done',
+            "for id in 1 2; do orca worktree ps; done",
         ]
         reasons = set()
         for cmd in cases:
@@ -980,6 +1309,7 @@ class TestPreBashGuard(unittest.TestCase):
         for cmd in (
             f"orca worktree ps; touch {marker}",
             f"orca worktree ps && echo {marker}",
+            f"orca skills get orchestration; touch {marker}",
         ):
             with self.subTest(injection=cmd):
                 kind, reason = bash_outcome(cmd)
@@ -994,12 +1324,17 @@ class TestPreBashGuard(unittest.TestCase):
             "git diff && echo done",
             "git log; echo done",
             "cli-tool --json x; echo done",
-            "orca bot item show 1; echo done",
-            "orca bot item show 1 | cat",
-            "orca skills get orchestration; echo done",
-            "orca bot work list; echo done",
             "git show HEAD; echo done",
             "make; echo done",
+            "orca bot item show 1 --after 5; echo done",
+            "orca bot item show 1 --after=5 | cat",
+            "orca skills get --list; echo done",
+            "orca repo list; echo done",
+            "orca automations list; echo done",
+            "for id in 1 2; do orca bot item show \"$id\" --after 5; done",
+            "for id in 1 2; do\n  \"${ORCA_CLI_COMMAND:-orca}\" bot item show \"$id\" --after 5\ndone",
+            "for id in 1 2; do orca worktree ps --help; done",
+            "for id in 1 2; do orca skills get --list; done",
         ]
         for cmd in cases:
             with self.subTest(cmd=cmd):
@@ -1034,7 +1369,6 @@ class TestPreBashGuard(unittest.TestCase):
             f"FOO=$(touch {marker}) pytest -q",
             f"orca worktree ps $(touch {marker})",
             f"orca worktree ps `touch {marker}`",
-            f"orca skills get orchestration; touch {marker}",
             f"pytest -q 2>&1; touch {marker}",
             f"pytest -q 2>&1 && touch {marker}",
             f"pytest -q 2>&1\n touch {marker}",
@@ -1134,6 +1468,9 @@ class TestPreBashGuard(unittest.TestCase):
             "pytest /tmp/claude-out/foo.log",
             "pytest '[pre_bash_guard]'",
             "git diff /tmp/claude-out/x",
+            "cat /tmp/claude-out/foo.log",
+            "sed -n '1,5p' /tmp/claude-out/foo.log",
+            "rg foo /tmp/claude-out/foo.log",
         ):
             with self.subTest(cmd=cmd):
                 kind, val = bash_outcome(cmd)
