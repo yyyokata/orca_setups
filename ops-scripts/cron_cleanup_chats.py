@@ -73,6 +73,7 @@ CLAUDE_PROJECTS_DIR = os.environ.get("CLAUDE_PROJECTS_DIR") or str(
 AGENT_SESSION_DB = os.environ.get("ORCA_AGENT_SESSION_DB") or str(
     _COLLECT_CFG.get("agent_session_db") or _CFG.get("agent_session_db") or os.path.join(ORCA_ROOT, "agent-session-domain.db")
 )
+PROFILE_STATE_DB = os.environ.get("ORCA_PROFILE_STATE_DB") or str(_CFG.get("profile_state_db") or os.path.join(ORCA_ROOT, "profiles", "local-default", "profile-state.db"))
 BOT_SESSION_PROJECTS: dict[str, str] = {}
 for _src in (_COLLECT_CFG, _PROFILE.get("stage1") if isinstance(_PROFILE.get("stage1"), dict) else {}):
     for _row in (_src.get("bot_dirs") or []):
@@ -105,6 +106,8 @@ ONE_SHOT_RUN_IDLE_MS = 30 * 60 * 1000    # Rule 1b: inactive/disabled/one-shot/s
 FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron self-heal idle >= 30 minutes
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
 AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
+BROADCAST_TITLE_MARKER = "全队事务播报"
+BROADCAST_MIN_PROTECT_MS = 2 * 60 * 60 * 1000
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> read-only zombie isolation
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 LONG_SESSION_SIZE_BYTES = 5 * 1024 * 1024
@@ -128,7 +131,7 @@ WORKING_STATES = {"working", "running", "busy", "active"}
 CLOSED_ITEM_STATUSES = {"done", "cancelled", "canceled", "closed"}
 
 RUN_SUFFIX_RE = re.compile(r"^(?P<base>.+?)\s+run\s+(?P<num>\d+)\s*$", re.IGNORECASE)
-HOURLY_BROADCAST_RE = re.compile(r"^\d{2}:00\s+全队事务播报")
+HOURLY_BROADCAST_RE = re.compile(r"^\d{2}:\d{2}\s+全队事务播报")
 ONE_SHOT_OR_SHELL_RUN_RE = re.compile(
     r"(?:SLA|\bDEV\b|复检|复查|回查|回读|检查点|触发壳|单次|一次性|播报|\b(?:Item|MR|PR|Issue)\s*[:#!]?\s*\d+\b)",
     re.IGNORECASE,
@@ -372,17 +375,22 @@ def is_active_recurring_run_base(
     return False
 
 
-def resolve_stage2_registry_file() -> str:
-    explicit = os.environ.get("ORCA_STAGE2_REGISTRY_FILE") or str(
-        _CFG.get("stage2_registry_file") or ""
-    )
+def _resolve_planner_patrol_file(env_vars: tuple[str, ...], cfg_key: str, filename: str) -> str:
+    explicit = next((os.environ[k] for k in env_vars if os.environ.get(k)), "") or str(_CFG.get(cfg_key) or "")
     if explicit:
         return os.path.expanduser(explicit)
     stage1_cfg = _PROFILE.get("stage1") if isinstance(_PROFILE.get("stage1"), dict) else {}
     for entry in stage1_cfg.get("bot_dirs") or []:
         if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[0]) == PLANNER_BOT:
-            return os.path.join(str(entry[1]), "patrol", "stage2_registry.json")
-    return os.path.join(ORCA_ROOT, "bots", "bot", "patrol", "stage2_registry.json")
+            return os.path.join(str(entry[1]), "patrol", filename)
+    return os.path.join(ORCA_ROOT, "bots", "bot", "patrol", filename)
+
+def resolve_stage2_registry_file() -> str:
+    return _resolve_planner_patrol_file(("ORCA_STAGE2_REGISTRY_FILE",), "stage2_registry_file", "stage2_registry.json")
+
+
+def resolve_broadcast_state_file() -> str:
+    return _resolve_planner_patrol_file(("BROADCAST_STATE_FILE", "ORCA_BROADCAST_STATE_FILE"), "broadcast_state_file", "hourly_broadcast_state.json")
 
 
 def _collect_registry_automation_ids(obj: Any, out: set[str]) -> None:
@@ -606,6 +614,9 @@ def is_open_item(item: dict[str, Any]) -> bool:
     return status not in CLOSED_ITEM_STATUSES
 
 
+def is_broadcast_chat(title: str) -> bool: return BROADCAST_TITLE_MARKER in (title or "")
+
+
 def periodic_group_key(title: str) -> tuple[str | None, int]:
     """Return (group_key, run_number) for periodic patrol/broadcast chats."""
     t = (title or "").strip()
@@ -797,6 +808,8 @@ def classify_bot_chats(
     all_open_item_numbers: set[int],
     enabled_recurring_auto_bases: set[str] | None = None,
     self_session_id: str = "",
+    broadcast_state_chat_id: str = "", broadcast_state_created_ms: int = 0,
+    broadcast_meta: dict[str, dict[str, Any]] | None = None, broadcast_guard_fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Classify all non-closed chats of a bot into protected / kept / close candidates."""
     open_chats = [c for c in chats if isinstance(c, dict) and not c.get("closed")]
@@ -804,19 +817,24 @@ def classify_bot_chats(
     item_index = build_open_item_index(bot, items, all_open_item_numbers, chats_by_id)
 
     # First pass: group periodic runs across ALL open chats of this bot
-    periodic_groups: dict[str, list[tuple[int, int, str]]] = {}
+    periodic_groups: dict[str, list[tuple]] = {}
     for c in open_chats:
-        cid = str(c.get("id") or "")
-        grp, run_num = periodic_group_key(str(c.get("title") or ""))
+        cid, title_c = str(c.get("id") or "").strip(), str(c.get("title") or "")
+        grp, run_num = periodic_group_key(title_c)
         if grp and cid:
             act = int(c.get("lastActivityAt") or 0) if isinstance(c.get("lastActivityAt"), (int, float)) else 0
-            periodic_groups.setdefault(grp, []).append((act, run_num, cid))
+            meta = (broadcast_meta or {}).get(cid) or {} if grp == "__hourly_broadcast__" else {}
+            created_ms = int(meta.get("createdAtMs") or c.get("createdAt") or (broadcast_state_created_ms if broadcast_state_chat_id and cid == broadcast_state_chat_id else 0) or 0) if grp == "__hourly_broadcast__" else None
+            periodic_groups.setdefault(grp, []).append((act, run_num, cid, created_ms) if grp == "__hourly_broadcast__" else (act, run_num, cid))
 
     active_latest_periodic_ids: set[str] = set()
     inactive_or_oneshot_run_ids: set[str] = set()
     old_periodic_ids: set[str] = set()
     for grp, entries in periodic_groups.items():
-        entries.sort(reverse=True)
+        if grp == "__hourly_broadcast__":
+            entries.sort(key=lambda e: (e[3], int(bool(broadcast_state_chat_id and e[2] == broadcast_state_chat_id)), e[0], e[2]), reverse=True)
+        else:
+            entries.sort(reverse=True)
         latest_cid = entries[0][2]
         if grp == "__hourly_broadcast__":
             active_latest_periodic_ids.add(latest_cid)
@@ -828,8 +846,7 @@ def classify_bot_chats(
                 inactive_or_oneshot_run_ids.add(latest_cid)
         else:
             active_latest_periodic_ids.add(latest_cid)
-        for _, _, old_cid in entries[1:]:
-            old_periodic_ids.add(old_cid)
+        old_periodic_ids.update(e[2] for e in entries[1:])
 
     protected: list[dict[str, Any]] = []
     kept: list[dict[str, Any]] = []
@@ -870,6 +887,8 @@ def classify_bot_chats(
         # Redline 5: Owner participated
         if is_owner_participated_chat(bot, c, person_session_ids, automation_session_ids):
             reasons.append("owner_participated")
+        if broadcast_state_chat_id and cid == broadcast_state_chat_id:
+            reasons.append("latest_broadcast_state")
 
         if reasons:
             protected.append(
@@ -886,8 +905,15 @@ def classify_bot_chats(
         is_fast_notify = is_fast_notify_chat(title)
         is_sync_or_tmp = title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS)
         close_rule: str | None = None
+        guard_reason: str | None = None
         if cid in old_periodic_ids:
-            close_rule = "rule1_old_periodic_run"
+            if is_broadcast_chat(title):
+                meta = (broadcast_meta or {}).get(cid) or {}
+                last_out = max(int(raw_act), int(meta["lastOutputAtMs"]) if _is_positive_number(meta.get("lastOutputAtMs")) else 0)
+                created_ms = int(meta.get("createdAtMs") or c.get("createdAt") or 0)
+                guard_reason = ("broadcast_meta_unavailable" if broadcast_guard_fail_closed else "broadcast_unread" if meta.get("unread") is True or c.get("unread") is True else
+                    "broadcast_created_under_2h" if created_ms > 0 and now_ms - created_ms < BROADCAST_MIN_PROTECT_MS else "broadcast_output_under_2h" if now_ms - last_out < BROADCAST_MIN_PROTECT_MS else None)
+            if guard_reason is None: close_rule = "rule1_old_periodic_run"
         elif cid in inactive_or_oneshot_run_ids:
             if age_ms >= ONE_SHOT_RUN_IDLE_MS:
                 close_rule = "rule1_inactive_or_oneshot_run_30m"
@@ -913,7 +939,9 @@ def classify_bot_chats(
                 }
             )
         else:
-            if cid in active_latest_periodic_ids:
+            if guard_reason is not None:
+                kept_reason = guard_reason
+            elif cid in active_latest_periodic_ids:
                 kept_reason = "latest_periodic_run"
             elif cid in inactive_or_oneshot_run_ids:
                 kept_reason = "oneshot_run_under_30m"
@@ -1350,6 +1378,41 @@ def _open_orca_sqlite_ro(path: str):
     return con
 
 
+def _sqlite_rows(path: str, sql: str, args: tuple = ()) -> list[tuple]:
+    con = _open_orca_sqlite_ro(path)
+    try:
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+
+
+def load_broadcast_chat_metadata(
+    bot_chats_map: dict[str, list[dict[str, Any]]], *, session_db_path: str | None = None, profile_db_path: str | None = None,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    chats = {str(c.get("id") or "").strip(): c for cs in (bot_chats_map or {}).values() for c in (cs or [])
+             if isinstance(c, dict) and not c.get("closed") and c.get("id") and BROADCAST_TITLE_MARKER in str(c.get("title") or "")}
+    if not chats:
+        return {}, False
+    ids, ph = tuple(chats), ",".join("?" * len(chats))
+    created, ack_map, manual_map, meta, session_ok = {}, {}, {}, {}, True
+    try:
+        rows = _sqlite_rows(session_db_path or AGENT_SESSION_DB,
+            f"SELECT session_id, json_extract(record_json, '$.createdAt') FROM agent_session_records WHERE session_id IN ({ph})", ids)
+        created = {str(s): int(c) for s, c in rows if _is_positive_number(c)}
+        ui = json.loads(_sqlite_rows(profile_db_path or PROFILE_STATE_DB, "SELECT payload FROM profile_state_documents WHERE domain='ui'")[0][0])
+        ack_map, manual_map = ui.get("acknowledgedAgentsByPaneKey") or {}, ui.get("manuallyUnreadTurnsByPaneKey") or {}
+    except Exception:
+        session_ok = False
+    for cid, chat in chats.items():
+        last_out = int(chat["lastActivityAt"]) if _is_positive_number(chat.get("lastActivityAt")) else 0
+        prefix = f"structured-agent-session-{cid}:"
+        acks = [int(v) for k, v in ack_map.items() if isinstance(k, str) and k.startswith(prefix) and _is_positive_number(v)]
+        manual = any(isinstance(k, str) and k.startswith(prefix) and bool(v) for k, v in manual_map.items())
+        meta[cid] = {"createdAtMs": created.get(cid), "lastOutputAtMs": last_out or None,
+                     "unread": manual or not acks or (last_out > 0 and max(acks) < last_out)}
+    return meta, not session_ok
+
+
 def load_chat_native_session_map(db_path: str | None = None) -> dict[str, list[str]]:
     """Map Orca chat/session IDs to Claude native .jsonl session IDs (read-only)."""
     path = db_path if db_path is not None else AGENT_SESSION_DB
@@ -1662,6 +1725,7 @@ def execute_cleanup(
     dedupe_file: str | None = None,
     state_file: str | None = None,
     stage2_registry_file: str | None = None,
+    broadcast_state_file: str | None = None, session_db_path: str | None = None, profile_db_path: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
     session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
@@ -1840,6 +1904,16 @@ def execute_cleanup(
             summary["warnings"].append(state_warn)
     prev_owner_entries = state_obj.get("owner_participated_chats")
 
+    try:
+        with open(broadcast_state_file if broadcast_state_file is not None else resolve_broadcast_state_file(), "r", encoding="utf-8") as fh:
+            b_state = json.load(fh)
+        b_state = b_state if isinstance(b_state, dict) else {}
+    except Exception:
+        b_state = {}
+    b_state_chat_id = str(b_state.get("chatId") or "").strip()
+    b_state_created_ms = int(b_state["createdAtMs"]) if _is_positive_number(b_state.get("createdAtMs")) else 0
+    broadcast_meta, broadcast_fail_closed = load_broadcast_chat_metadata(bot_chats_map, session_db_path=session_db_path, profile_db_path=profile_db_path)
+
     # 4. Classify and optionally close in batches of <=100
     for b in bots:
         if b in failed_bots:
@@ -1860,6 +1934,7 @@ def execute_cleanup(
             all_open_item_numbers=all_open_item_numbers,
             enabled_recurring_auto_bases=enabled_recurring_auto_bases,
             self_session_id=self_sid,
+            broadcast_state_chat_id=b_state_chat_id, broadcast_state_created_ms=b_state_created_ms, broadcast_meta=broadcast_meta, broadcast_guard_fail_closed=broadcast_fail_closed,
         )
         candidate_ids = [c["id"] for c in plan["candidates"]]
         summary["totalCandidates"] += len(candidate_ids)
@@ -2222,6 +2297,7 @@ def main() -> int:
         default=None,
         help="Stage 2 automation registry JSON path (defaults to planner patrol/stage2_registry.json)",
     )
+    parser.add_argument("--broadcast-state-file", default=None, help="Hourly broadcast state JSON path")
     parser.add_argument("--verbose", action="store_true", help="Include protected chat/automation breakdown")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
@@ -2249,6 +2325,7 @@ def main() -> int:
             dedupe_file=DEFAULT_STALLED_DEDUPE_FILE,
             state_file=args.state_file,
             stage2_registry_file=args.stage2_registry_file,
+            broadcast_state_file=args.broadcast_state_file,
         )
         log_text = format_log_entry(summary, verbose=args.verbose or (not live))
         if args.json:
