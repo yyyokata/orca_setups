@@ -10,7 +10,7 @@ Managed scripts and their probes:
   - cron_canary_gate         : schedule freshness, ok/errors, live stalled/spend unreported anomalies
   - cron_health_patrol       : 24h ok rate, wake vs silent-skip, errors, missed schedule slots
   - cron_patrol_gate         : per-kind 24h ok rate, dispatch vs skip, errors, missed slots
-  - claude_hooks             : recent transcript tool_result > threshold escape rate + Top 5 samples
+  - claude_hooks             : per-tool Read/Bash oversized (>threshold) real recall + Top 5 escapes
   - cron_daily_stage1        : latest daily facts, receipt completeness, collection failures
   - cron_sync_setups         : drift check (untracked/missing) + rollback/push failure scan
 
@@ -56,7 +56,7 @@ STATE_VERSION = 1
 DEFAULT_ALERT_COOLDOWN_HOURS = 2.0
 DEFAULT_CLEANUP_IDLE_HOURS = 6.0
 DEFAULT_HOOK_WINDOW_HOURS = 1.0
-DEFAULT_HOOK_THRESHOLD_BYTES = 20480
+DEFAULT_HOOK_THRESHOLD_BYTES = 16384
 DEFAULT_HOOK_WARN_PCT = 5.0
 DEFAULT_HOOK_FAIL_PCT = 20.0
 DEFAULT_CI_STALE_HOURS = 2.0
@@ -2885,9 +2885,9 @@ def probe_patrol(
     )
 
 
-def _content_size_bytes(content: Any) -> int:
+def _content_text(content: Any) -> str:
     if isinstance(content, str):
-        return len(content.encode("utf-8"))
+        return content
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
@@ -2898,8 +2898,35 @@ def _content_size_bytes(content: Any) -> int:
                     parts.append(json.dumps(item, ensure_ascii=False))
             else:
                 parts.append(str(item))
-        return len("\n".join(parts).encode("utf-8"))
-    return len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+        return "\n".join(parts)
+    return json.dumps(content, ensure_ascii=False)
+
+
+HOOK_EXIT_CODE_PREFIX_RE = re.compile(r"^Exit code \d+\r?\n")
+
+
+def _normalize_hook_body(stripped: str) -> str:
+    return HOOK_EXIT_CODE_PREFIX_RE.sub("", stripped, count=1)
+
+
+def _hook_bucket_stats(denied: int, truncated: int, escaped: int) -> dict[str, Any]:
+    caught = denied + truncated
+    oversized = caught + escaped
+    if oversized > 0:
+        recall = round(100.0 * caught / oversized, 2)
+        escape_rate = round(100.0 * escaped / oversized, 2)
+    else:
+        recall = 100.0
+        escape_rate = 0.0
+    return {
+        "denied": denied,
+        "truncated": truncated,
+        "caught": caught,
+        "escaped": escaped,
+        "oversized_total": oversized,
+        "recall_pct": recall,
+        "escape_rate_pct": escape_rate,
+    }
 
 
 def _tool_feature(name: str, tool_input: Any) -> str:
@@ -2917,15 +2944,27 @@ def _tool_feature(name: str, tool_input: Any) -> str:
 
 
 def scan_hook_transcripts(
-    projects_dir: str, window_hours: float, threshold_bytes: int, now_ts: float
+    projects_dir: str,
+    window_hours: float,
+    threshold_bytes: int,
+    now_ts: float,
+    since_ts: float = 0.0,
 ) -> dict[str, Any]:
     cutoff = now_ts - max(0.01, window_hours) * 3600.0
+    empty_read = {**_hook_bucket_stats(0, 0, 0), "dup_denied": 0}
+    empty_bash = _hook_bucket_stats(0, 0, 0)
     result: dict[str, Any] = {
         "files_scanned": 0,
         "total_results": 0,
+        "oversized_total": 0,
+        "new_oversized_samples": 0,
+        "last_oversized_ts": None,
         "escape_count": 0,
+        "other_escape_count": 0,
         "escape_rate_pct": 0.0,
         "coverage_pct": 100.0,
+        "read": empty_read,
+        "bash": empty_bash,
         "tool_counts": {},
         "top_escapes": [],
         "projects_dir_exists": bool(projects_dir) and os.path.isdir(projects_dir),
@@ -2947,6 +2986,11 @@ def scan_hook_transcripts(
     result["files_scanned"] = len(files)
     escapes: list[dict[str, Any]] = []
     tool_counts: dict[str, int] = {}
+    read_denied = read_dup_denied = read_escaped = 0
+    bash_denied = bash_truncated = bash_escaped = 0
+    other_escaped = 0
+    new_oversized = 0
+    last_oversized_ts: float | None = None
     for path in files:
         tool_uses: dict[str, tuple[str, Any]] = {}
         try:
@@ -2980,10 +3024,56 @@ def scan_hook_transcripts(
                             result["total_results"] += 1
                             tid = str(block.get("tool_use_id") or "")
                             name, tool_input = tool_uses.get(tid, ("unknown", {}))
+                            text = _content_text(block.get("content"))
+                            body = _normalize_hook_body(text.lstrip())
+                            size = len(text.encode("utf-8"))
+                            # Recover tool name from bounded, anchored hook markers when tool_use fell before lookback.
+                            if name == "unknown" and size <= threshold_bytes:
+                                if body.startswith(("PreToolUse:Read hook error: [pre_read_guard]", "[pre_read_guard]")):
+                                    name = "Read"
+                                elif body.startswith(
+                                    ("PreToolUse:Bash hook error: [pre_bash_guard]", "[pre_bash_guard] exit=", "[pre_bash_guard] 拦截")
+                                ):
+                                    name = "Bash"
                             tool_counts[name] = tool_counts.get(name, 0) + 1
-                            size = _content_size_bytes(block.get("content"))
-                            if size > threshold_bytes:
-                                result["escape_count"] += 1
+                            escaped_now = False
+                            oversized_now = False
+                            if name == "Read":
+                                if size <= threshold_bytes and body.startswith(
+                                    ("PreToolUse:Read hook error: [pre_read_guard]", "[pre_read_guard]")
+                                ):
+                                    if "拦截同会话重复读取" in body or "本会话已读取" in body:
+                                        read_dup_denied += 1
+                                    else:
+                                        read_denied += 1
+                                        oversized_now = True
+                                elif size > threshold_bytes:
+                                    read_escaped += 1
+                                    escaped_now = True
+                                    oversized_now = True
+                            elif name == "Bash":
+                                if size <= threshold_bytes and body.startswith(
+                                    ("PreToolUse:Bash hook error: [pre_bash_guard]", "[pre_bash_guard] 拦截")
+                                ):
+                                    bash_denied += 1
+                                    oversized_now = True
+                                elif size <= threshold_bytes and body.startswith("[pre_bash_guard] exit="):
+                                    bash_truncated += 1
+                                    oversized_now = True
+                                elif size > threshold_bytes:
+                                    bash_escaped += 1
+                                    escaped_now = True
+                                    oversized_now = True
+                            elif size > threshold_bytes:
+                                other_escaped += 1
+                                escaped_now = True
+                                oversized_now = True
+                            if oversized_now:
+                                if last_oversized_ts is None or ts > last_oversized_ts:
+                                    last_oversized_ts = ts
+                                if ts > since_ts:
+                                    new_oversized += 1
+                            if escaped_now:
                                 escapes.append(
                                     {
                                         "type": "hook_escape",
@@ -2995,13 +3085,23 @@ def scan_hook_transcripts(
                                 )
         except OSError:
             continue
+    read_stats = {**_hook_bucket_stats(read_denied, 0, read_escaped), "dup_denied": read_dup_denied}
+    bash_stats = _hook_bucket_stats(bash_denied, bash_truncated, bash_escaped)
+    result["read"] = read_stats
+    result["bash"] = bash_stats
     result["tool_counts"] = tool_counts
-    total = result["total_results"]
-    escape_count = result["escape_count"]
-    if total > 0:
-        rate = 100.0 * escape_count / total
-        result["escape_rate_pct"] = round(rate, 2)
-        result["coverage_pct"] = round(100.0 - rate, 2)
+    result["oversized_total"] = read_stats["oversized_total"] + bash_stats["oversized_total"]
+    result["new_oversized_samples"] = new_oversized
+    result["last_oversized_ts"] = last_oversized_ts
+    result["other_escape_count"] = other_escaped
+    result["escape_count"] = read_escaped + bash_escaped + other_escaped
+    rates: list[float] = [b["escape_rate_pct"] for b in (read_stats, bash_stats) if b["oversized_total"] > 0]
+    if other_escaped > 0 and result["total_results"] > 0:
+        rates.append(round(100.0 * other_escaped / result["total_results"], 2))
+    if rates:
+        worst_esc = max(rates)
+        result["escape_rate_pct"] = worst_esc
+        result["coverage_pct"] = round(100.0 - worst_esc, 2)
     escapes.sort(key=lambda x: -int(x.get("size_bytes") or 0))
     result["top_escapes"] = escapes[:5]
     return result
@@ -3021,6 +3121,7 @@ def probe_hooks(
         settings["hook_window_hours"],
         settings["hook_threshold_bytes"],
         now_ts,
+        since_ts=since_ts,
     )
     issue_codes: list[str] = []
     issues: list[str] = []
@@ -3031,27 +3132,57 @@ def probe_hooks(
         samples.append({"type": "projects_dir_missing", "path": settings["claude_projects_dir"]})
     total = scan["total_results"]
     escape_count = scan["escape_count"]
-    rate = scan["escape_rate_pct"]
-    if total > 0 and rate > float(settings["hook_fail_pct"]):
+    warn_pct = float(settings["hook_warn_pct"])
+    fail_pct = float(settings["hook_fail_pct"])
+    read_stats = scan["read"]
+    bash_stats = scan["bash"]
+    severity = 0  # 0=PASS, 1=WARN, 2=FAIL
+    for label, stats in (("Read", read_stats), ("Bash", bash_stats)):
+        if stats["oversized_total"] <= 0:
+            continue
+        esc_rate = stats["escape_rate_pct"]
+        if esc_rate > fail_pct:
+            severity = max(severity, 2)
+            issues.append(
+                f"{label} oversized recall {stats['recall_pct']:.1f}% "
+                f"(escapes={stats['escaped']}/{stats['oversized_total']}) below fail floor {100.0 - fail_pct:g}%"
+            )
+        elif esc_rate > warn_pct:
+            severity = max(severity, 1)
+            issues.append(
+                f"{label} oversized recall {stats['recall_pct']:.1f}% "
+                f"(escapes={stats['escaped']}/{stats['oversized_total']}) below warn floor {100.0 - warn_pct:g}%"
+            )
+    other_esc = scan["other_escape_count"]
+    if other_esc > 0 and total > 0:
+        other_rate = 100.0 * other_esc / total
+        if other_rate > fail_pct:
+            severity = max(severity, 2)
+            issues.append(
+                f"other-tool >{settings['hook_threshold_bytes']}B escape rate {other_rate:.1f}% "
+                f"({other_esc}/{total}) exceeds fail threshold {fail_pct:g}%"
+            )
+        elif other_rate > warn_pct:
+            severity = max(severity, 1)
+            issues.append(
+                f"other-tool >{settings['hook_threshold_bytes']}B escape rate {other_rate:.1f}% "
+                f"({other_esc}/{total}) exceeds warn threshold {warn_pct:g}%"
+            )
+    if severity > 0:
+        issue_codes.append("hook_escape_spike")
+    if severity == 2:
         status = "FAIL"
-        issue_codes.append("hook_escape_spike")
-        issues.append(
-            f"hook large-output escape rate {rate:.1f}% exceeds fail threshold {settings['hook_fail_pct']:g}%"
-        )
-    elif total > 0 and rate > float(settings["hook_warn_pct"]):
-        status = "WARN"
-        issue_codes.append("hook_escape_spike")
-        issues.append(
-            f"hook large-output escape rate {rate:.1f}% exceeds warn threshold {settings['hook_warn_pct']:g}%"
-        )
-    elif issue_codes:
+    elif severity == 1 or issue_codes:
         status = "WARN"
     else:
         status = "PASS"
     metric = (
-        f"coverage={scan['coverage_pct']:.1f}% "
-        f"(>{settings['hook_threshold_bytes']}B escapes={escape_count}/{total}, "
-        f"files={scan['files_scanned']})"
+        f"read_recall={read_stats['recall_pct']:.1f}% "
+        f"({read_stats['caught']}/{read_stats['oversized_total']}, esc={read_stats['escaped']}) "
+        f"bash_recall={bash_stats['recall_pct']:.1f}% "
+        f"({bash_stats['caught']}/{bash_stats['oversized_total']}, "
+        f"deny={bash_stats['denied']} trunc={bash_stats['truncated']} esc={bash_stats['escaped']}) "
+        f"[>{settings['hook_threshold_bytes']}B, other_esc={other_esc}, files={scan['files_scanned']}]"
     )
     return _result(
         status=status,
@@ -3062,14 +3193,18 @@ def probe_hooks(
         run_ok_rate=1.0,
         issue_codes=issue_codes,
         issues=issues,
-        live_runs_new=1 if total > 0 else 0,
-        last_log_ts=None,
+        live_runs_new=1 if scan["new_oversized_samples"] > 0 else 0,
+        last_log_ts=scan["last_oversized_ts"],
         details={
             "files_scanned": scan["files_scanned"],
             "total_results": total,
+            "oversized_total": scan["oversized_total"],
             "escape_count": escape_count,
-            "escape_rate_pct": rate,
+            "other_escape_count": other_esc,
+            "escape_rate_pct": scan["escape_rate_pct"],
             "coverage_pct": scan["coverage_pct"],
+            "read": read_stats,
+            "bash": bash_stats,
             "top_escapes": scan["top_escapes"],
             "tool_counts": scan["tool_counts"],
         },

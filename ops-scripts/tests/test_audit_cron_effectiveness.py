@@ -1384,9 +1384,10 @@ class HookProbeTests(unittest.TestCase):
     def test_hook_escape_stats_and_top_samples(self):
         path = os.path.join(self.session_dir, "session-1.jsonl")
         lines = [
+            # 1) Bash escape (>16KB)
             json.dumps(
                 {
-                    "timestamp": self._ts(120),
+                    "timestamp": self._ts(180),
                     "message": {
                         "content": [
                             {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat big.txt"}}
@@ -1396,7 +1397,7 @@ class HookProbeTests(unittest.TestCase):
             ),
             json.dumps(
                 {
-                    "timestamp": self._ts(110),
+                    "timestamp": self._ts(175),
                     "message": {
                         "content": [
                             {"type": "tool_result", "tool_use_id": "t1", "content": "x" * 25000}
@@ -1404,26 +1405,108 @@ class HookProbeTests(unittest.TestCase):
                     },
                 }
             ),
+            # 2) Bash truncated by pre_bash_guard: exit=0 AND non-zero `Exit code 1\n` prefix (F1) + unknown recovery
             json.dumps(
                 {
-                    "timestamp": self._ts(100),
+                    "timestamp": self._ts(170),
                     "message": {
                         "content": [
-                            {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/tmp/a.txt"}}
+                            {"type": "tool_use", "id": "t_btrunc", "name": "Bash", "input": {"command": "rg foo ."}}
                         ]
                     },
                 }
             ),
             json.dumps(
                 {
-                    "timestamp": self._ts(90),
+                    "timestamp": self._ts(165),
                     "message": {
                         "content": [
-                            {"type": "tool_result", "tool_use_id": "t2", "content": "y" * 5000}
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t_btrunc",
+                                "content": "[pre_bash_guard] exit=0 bytes=40000 lines=900 log=/tmp/claude-out/a.log\npreview",
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t_unknown_nz",
+                                "content": "Exit code 1\n[pre_bash_guard] exit=1 bytes=25000 lines=400 log=/tmp/claude-out/b.log\nerr",
+                            },
                         ]
                     },
                 }
             ),
+            # 3) Bash >16KB escapes: incidental mention AND oversized deny-marker body (G2) must still count as escape
+            json.dumps(
+                {
+                    "timestamp": self._ts(160),
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "t_binc", "name": "Bash", "input": {"command": "cat pre_bash_guard.py"}},
+                            {"type": "tool_use", "id": "t_bdeny_big", "name": "Bash", "input": {"command": "cat old.log"}},
+                        ]
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": self._ts(155),
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "t_binc", "content": "hdr [pre_bash_guard] " + ("b" * 18000)},
+                            {"type": "tool_result", "tool_use_id": "t_bdeny_big", "content": "[pre_bash_guard] 拦截 " + ("d" * 18000)},
+                        ]
+                    },
+                }
+            ),
+            # 4) Read oversized deny + Read duplicate-read deny (excluded from >16KB denominator) + small Read
+            json.dumps(
+                {
+                    "timestamp": self._ts(140),
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "t_rdeny", "name": "Read", "input": {"file_path": "/tmp/big.py"}},
+                            {"type": "tool_use", "id": "t_rdup", "name": "Read", "input": {"file_path": "/tmp/dup.py"}},
+                            {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/tmp/a.txt"}},
+                        ]
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": self._ts(130),
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t_rdeny",
+                                "content": "PreToolUse:Read hook error: [pre_read_guard] 拦截无切片整读：`big.py` 大小 30,000 B",
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t_rdup",
+                                "content": "PreToolUse:Read hook error: [pre_read_guard] 拦截同会话重复读取：`dup.py` 大小 8,000 B",
+                            },
+                            {"type": "tool_result", "tool_use_id": "t2", "content": "y" * 5000},
+                        ]
+                    },
+                }
+            ),
+            # 5) 20 small Bash calls to ensure tiny commands CANNOT dilute Bash oversized recall!
+            *[
+                json.dumps(
+                    {
+                        "timestamp": self._ts(120 - i),
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "id": f"tsmall_{i}", "name": "Bash", "input": {"command": "echo ok"}},
+                                {"type": "tool_result", "tool_use_id": f"tsmall_{i}", "content": "ok\n"},
+                            ]
+                        },
+                    }
+                )
+                for i in range(20)
+            ],
+            # 6) Other tool (Write) >16KB escape
             json.dumps(
                 {
                     "timestamp": self._ts(80),
@@ -1458,33 +1541,98 @@ class HookProbeTests(unittest.TestCase):
         ]
         Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        scan = audit.scan_hook_transcripts(self.projects, 1.0, 20480, self.now_ts)
+        scan = audit.scan_hook_transcripts(self.projects, 1.0, 16384, self.now_ts)
         self.assertEqual(scan["files_scanned"], 1)
-        self.assertEqual(scan["total_results"], 3)
-        self.assertEqual(scan["escape_count"], 2)
-        self.assertAlmostEqual(scan["escape_rate_pct"], 66.67, places=1)
-        self.assertAlmostEqual(scan["coverage_pct"], 33.33, places=1)
-        self.assertEqual(len(scan["top_escapes"]), 2)
+        self.assertEqual(scan["total_results"], 29)
+        # Read: 1 oversized deny / 1 oversized total = 100.0% (dup_denied=1 excluded from denominator)
+        self.assertEqual(scan["read"]["denied"], 1)
+        self.assertEqual(scan["read"]["dup_denied"], 1)
+        self.assertEqual(scan["read"]["escaped"], 0)
+        self.assertEqual(scan["read"]["oversized_total"], 1)
+        self.assertAlmostEqual(scan["read"]["recall_pct"], 100.0, places=1)
+        # Bash: 2 truncated (exit=0 + recovered Exit code 1), 3 escaped (t1 + incidental + >16KB deny body) => 2/5 = 40.0%
+        self.assertEqual(scan["bash"]["denied"], 0)
+        self.assertEqual(scan["bash"]["truncated"], 2)
+        self.assertEqual(scan["bash"]["escaped"], 3)
+        self.assertEqual(scan["bash"]["oversized_total"], 5)
+        self.assertAlmostEqual(scan["bash"]["recall_pct"], 40.0, places=1)
+        self.assertAlmostEqual(scan["bash"]["escape_rate_pct"], 60.0, places=1)
+        # Effective coverage is worst across Read, Bash, and other = 40.0%
+        self.assertEqual(scan["escape_count"], 4)
+        self.assertEqual(scan["other_escape_count"], 1)
+        self.assertAlmostEqual(scan["coverage_pct"], 40.0, places=1)
+        self.assertAlmostEqual(scan["escape_rate_pct"], 60.0, places=1)
+        self.assertEqual(len(scan["top_escapes"]), 4)
         self.assertEqual(scan["top_escapes"][0]["tool"], "Write")
         self.assertEqual(scan["top_escapes"][0]["size_bytes"], 30000)
-        self.assertIn("/tmp/out.txt", scan["top_escapes"][0]["feature"])
-        self.assertEqual(scan["top_escapes"][1]["tool"], "Bash")
-        self.assertEqual(scan["top_escapes"][1]["size_bytes"], 25000)
 
         settings = {
             "claude_projects_dir": self.projects,
             "hook_window_hours": 1.0,
-            "hook_threshold_bytes": 20480,
+            "hook_threshold_bytes": 16384,
             "hook_warn_pct": 5.0,
             "hook_fail_pct": 20.0,
         }
         res = audit.probe_hooks({}, {}, settings, self.now_ts, self.now_ts - 3600, lambda *a, **kw: (0, "", ""), {})
         self.assertEqual(res["status"], "FAIL")
-        self.assertEqual(res["miss_count"], 2)
-        self.assertAlmostEqual(res["recall_pct"], 33.33, places=1)
-        self.assertEqual(len(res["samples"]), 2)
+        self.assertEqual(res["miss_count"], 4)
+        self.assertAlmostEqual(res["recall_pct"], 40.0, places=1)
         self.assertIn("hook_escape_spike", res["issue_codes"])
+        self.assertIn("bash_recall=40.0%", res["effectiveness_metric"])
+        self.assertIn("read_recall=100.0%", res["effectiveness_metric"])
         self.assertEqual(res["live_runs_new"], 1)
+        # F7: same window with since_ts >= latest oversized sample must not double-count live_runs_new.
+        res_dup = audit.probe_hooks({}, {}, settings, self.now_ts, self.now_ts, lambda *a, **kw: (0, "", ""), {})
+        self.assertEqual(res_dup["live_runs_new"], 0)
+
+        # F6: active Bash=100% + 2 Write escapes out of 3 results => top-level recall/status must agree (33.33% FAIL).
+        Path(path).write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "timestamp": self._ts(60),
+                            "message": {
+                                "content": [
+                                    {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "rg x"}},
+                                    {"type": "tool_use", "id": "w1", "name": "Write", "input": {"file_path": "/tmp/1"}},
+                                    {"type": "tool_use", "id": "w2", "name": "Write", "input": {"file_path": "/tmp/2"}},
+                                    {"type": "tool_result", "tool_use_id": "b1", "content": "[pre_bash_guard] exit=0 bytes=30000 lines=500 log=/tmp/a.log\nok"},
+                                    {"type": "tool_result", "tool_use_id": "w1", "content": "w" * 20000},
+                                    {"type": "tool_result", "tool_use_id": "w2", "content": "w" * 20000},
+                                ]
+                            },
+                        }
+                    )
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res_other = audit.probe_hooks({}, {}, settings, self.now_ts, self.now_ts - 3600, lambda *a, **kw: (0, "", ""), {})
+        self.assertEqual(res_other["status"], "FAIL")
+        self.assertAlmostEqual(res_other["recall_pct"], 33.33, places=1)
+        self.assertAlmostEqual(res_other["details"]["escape_rate_pct"], 66.67, places=1)
+
+        # F7: silent small-only window (oversized_total=0) must PASS with live_runs_new=0.
+        Path(path).write_text(
+            json.dumps(
+                {
+                    "timestamp": self._ts(30),
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "echo hi"}},
+                            {"type": "tool_result", "tool_use_id": "s1", "content": "hi\n"},
+                        ]
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res_quiet = audit.probe_hooks({}, {}, settings, self.now_ts, self.now_ts - 3600, lambda *a, **kw: (0, "", ""), {})
+        self.assertEqual(res_quiet["status"], "PASS")
+        self.assertEqual(res_quiet["live_runs_new"], 0)
 
 
 class StateMachineTests(unittest.TestCase):

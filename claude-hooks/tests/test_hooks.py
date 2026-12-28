@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Table-driven contract tests for Item 197 candidate Claude Code hooks.
+"""Contract and real-execution smoke tests for Claude Code PreToolUse hooks.
 
-Covers Read rendered-`cat -n` slice/unsliced accounting, suggestion
-self-consistency, anti-deadlock/duplicate/whitelist boundaries, and Bash
-env-shell orca/for-loop/compound, cat/sed/rg, git/orca/JSON-CLI/trailing-2>&1/
-injection boundaries through the real subprocess PreToolUse JSON contract.
-Also executes wrapped commands in a temp directory to verify bash syntax,
-stderr merge, exit codes (including rg 0/1/2), byte-budget preview, full small
-output, and absence of shell injection side effects.
+Covers Read rendered-`cat -n` slice/unsliced accounting, anti-deadlock/duplicate
+boundaries, and the universal subshell output-bounding spooler in
+`pre_bash_guard.py` (small pass-through, >16KB truncation, exit codes, `cd`
+persistence, profile alias/function isolation, outer `errexit`, signal/timeout
+recovery, log permissions/fail-open, and in-process latency).
 """
 
 from __future__ import annotations
@@ -19,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -128,7 +127,7 @@ def bash_outcome(cmd: str, **tool_extra):
 
 
 def log_path_from_command(command: str) -> str | None:
-    m = re.search(r"_log=(?:'([^']+)'|([^\s;]+))", command)
+    m = re.search(r"(?:__pbg_log|_log)=(?:'([^']+)'|([^\s;]+))", command)
     if not m:
         return None
     return m.group(1) or m.group(2)
@@ -515,1017 +514,238 @@ class TestPreReadGuard(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(state_path).st_mode), 0o600)
 
 
+
 class TestPreBashGuard(unittest.TestCase):
     def setUp(self):
-        self._td = tempfile.TemporaryDirectory(prefix="item192_bash_")
+        self._td = tempfile.TemporaryDirectory(prefix="pbg_test_")
         self.addCleanup(self._td.cleanup)
         self.dir = Path(self._td.name)
-        self.fakebin = self.dir / "fakebin"
-        self.fakebin.mkdir()
-        self._write_fake_pytest()
-        self._write_fake_cli()
-        self._write_fake_rg()
-        self.marker = self.dir / "injection_marker"
         self.created_logs: list[str] = []
         self.addCleanup(self._cleanup_logs)
 
     def _cleanup_logs(self):
         for log in self.created_logs:
-            try:
-                os.unlink(log)
-            except FileNotFoundError:
-                pass
+            for path in (log, log + ".pwd"):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
 
-    def _write_fake_pytest(self):
-        script = self.fakebin / "pytest"
-        script.write_text(
-            "#!/bin/sh\n"
-            "echo \"FAKE_PYTEST_ARGS:$*\"\n"
-            "echo \"FAKE_PYTEST_FOO:${FOO:-}\"\n"
-            "echo \"FAKE_PYTEST_STDERR:${FAKE_STDERR:-err}\" >&2\n"
-            "if [ -n \"${FAKE_LINES:-}\" ]; then\n"
-            "  i=1\n"
-            "  while [ \"$i\" -le \"$FAKE_LINES\" ]; do\n"
-            "    echo \"FAKE_LINE_$i\"\n"
-            "    i=$((i+1))\n"
-            "  done\n"
-            "fi\n"
-            "exit \"${FAKE_EXIT:-0}\"\n",
-            encoding="utf-8",
-        )
-        script.chmod(0o755)
-
-    def _write_fake_cli(self):
-        script = self.fakebin / "cli-tool"
-        script.write_text(
-            "#!/bin/sh\n"
-            "echo \"FAKE_CLI_ARGS:$*\" >&2\n"
-            "echo \"FAKE_CLI_STDERR:${FAKE_STDERR:-cli-err}\" >&2\n"
-            "if [ -n \"${FAKE_JSON_BYTES:-}\" ]; then\n"
-            "  printf '{\"data\":\"'\n"
-            "  head -c \"$FAKE_JSON_BYTES\" /dev/zero | tr '\\0' 'x'\n"
-            "  printf '\"}'\n"
-            "fi\n"
-            "if [ -n \"${FAKE_CLI_LINES:-}\" ]; then\n"
-            "  i=1\n"
-            "  while [ \"$i\" -le \"$FAKE_CLI_LINES\" ]; do\n"
-            "    echo \"CLI_LINE_$i\"\n"
-            "    i=$((i+1))\n"
-            "  done\n"
-            "fi\n"
-            "exit \"${FAKE_EXIT:-0}\"\n",
-            encoding="utf-8",
-        )
-        script.chmod(0o755)
-
-    def _write_fake_rg(self):
-        script = self.fakebin / "rg"
-        real = shutil.which("rg")
-        if real:
-            script.symlink_to(real)
-            return
-        script.write_text(
-            "#!/bin/sh\n"
-            "pattern=''\n"
-            "file=''\n"
-            "number=''\n"
-            "for arg in \"$@\"; do\n"
-            "  case \"$arg\" in\n"
-            "    -n) number=1 ;;\n"
-            "    -*) ;;\n"
-            "    *) if [ -z \"$pattern\" ]; then pattern=\"$arg\"; else file=\"$arg\"; fi ;;\n"
-            "  esac\n"
-            "done\n"
-            "if [ -z \"$file\" ] || [ ! -e \"$file\" ]; then\n"
-            "  echo \"rg: ${file}: No such file or directory (os error 2)\" >&2\n"
-            "  exit 2\n"
-            "fi\n"
-            "if [ -n \"$number\" ]; then\n"
-            "  grep -n -- \"$pattern\" \"$file\"\n"
-            "else\n"
-            "  grep -- \"$pattern\" \"$file\"\n"
-            "fi\n"
-            "rc=$?\n"
-            "if [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 1 ]; then\n"
-            "  exit \"$rc\"\n"
-            "fi\n"
-            "exit 2\n",
-            encoding="utf-8",
-        )
-        script.chmod(0o755)
-
-    def _env_with_fakebin(self, **extra):
-        env = os.environ.copy()
-        env["PATH"] = str(self.fakebin) + ":" + env.get("PATH", "")
-        env.update({k: str(v) for k, v in extra.items()})
-        return env
-
-    def _run_wrapped(self, cmd: str, env_extra=None):
+    def _run_wrapped(self, cmd: str, check_pwd: bool = False):
         kind, val = bash_outcome(cmd)
         self.assertEqual(kind, "rewrite", f"expected rewrite for {cmd!r}, got {kind}: {val!r}")
         updated = val["command"]
-        syntax = subprocess.run(
-            ["bash", "-n", "-c", updated], stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
+        syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True)
         self.assertEqual(
-            syntax.returncode,
-            0,
-            f"bash -n failed for {cmd!r}: {syntax.stderr.decode('utf-8', 'replace')}",
+            syntax.returncode, 0, f"bash -n failed: {syntax.stderr.decode('utf-8', 'replace')}"
         )
-        env = self._env_with_fakebin(**(env_extra or {}))
-        proc = subprocess.run(
-            ["bash", "-c", updated],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            timeout=20,
-        )
+        run_cmd = updated
+        if check_pwd:
+            run_cmd += '; __t_rc=$?; printf "PWD=%s\\n" "$PWD" >&2; exit "$__t_rc"'
+        proc = subprocess.run(["bash", "-c", run_cmd], capture_output=True, timeout=20)
         out = proc.stdout.decode("utf-8", "replace")
         err = proc.stderr.decode("utf-8", "replace")
         log_path = log_path_from_command(updated)
-        log_text = ""
-        if log_path and os.path.exists(log_path):
+        if log_path:
             self.created_logs.append(log_path)
-            log_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
-        return proc.returncode, out, err, log_path, log_text, updated
+        return proc.returncode, out, err, log_path, updated
 
-    def test_simple_high_noise_rewritten_and_bash_syntax(self):
+    def test_small_output_exact_and_cleans_log(self):
+        rc, out, _, log_path, _ = self._run_wrapped("printf 'abc'; printf 'err' >&2; exit 7")
+        self.assertEqual(rc, 7)
+        self.assertEqual(out, "abcerr")
+        self.assertIsNotNone(log_path)
+        self.assertFalse(os.path.exists(log_path))
+
+    def test_large_output_truncated_and_persisted(self):
+        # Covers exit 0 and non-zero large outputs, 16320B headroom (F10), and 0600 log perms (F8).
+        big_cmd = "python3 - <<'PY'\nfor i in range(400): print(f'line-{i:04d}-" + "x" * 60 + "')\nPY"
+        rc, out, _, log_path, _ = self._run_wrapped(big_cmd)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("[pre_bash_guard] exit=0 bytes="))
+        self.assertLessEqual(len(out.encode("utf-8")), 16384)
+        self.assertIn("line-0399-", out)
+        self.assertTrue(os.path.exists(log_path))
+        self.assertGreater(os.path.getsize(log_path), 20000)
+        self.assertEqual(stat.S_IMODE(os.stat(log_path).st_mode), 0o600)
+
+        rc_nz, out_nz, _, log_nz, _ = self._run_wrapped("python3 -c 'print(\"x\"*16375)'; exit 7")
+        self.assertEqual(rc_nz, 7)
+        self.assertTrue(out_nz.startswith("[pre_bash_guard] exit=7 bytes="))
+        self.assertLessEqual(len(out_nz.encode("utf-8")), 16384)
+        self.assertTrue(os.path.exists(log_nz))
+
+    def test_compound_heredoc_set_e_exit_comment_and_vars(self):
         cases = [
-            "pytest",
-            "pytest -q",
-            "python3 -m pytest tests",
-            "python3 -m unittest discover",
-            "python3 -W error -m pytest",
-            "pip install requests",
-            "pip3 install -e .",
-            "python3 -m pip install requests",
-            "make",
-            "make test",
-            "cmake --build build",
-            "cargo test",
-            "cargo build --release",
-            "cargo check",
-            "cargo clippy",
-            "go test ./...",
-            "go build ./...",
-            "go vet ./...",
-            "npm test",
-            "npm install",
-            "npm ci",
-            "npm run test",
-            "npm run build",
-            "pnpm install",
-            "yarn test",
-            "yarn ci",
-            "git diff",
-            "git log",
-            "git log --oneline",
-            "git show",
-            "git show HEAD",
-            "git -C /tmp/repo diff",
-            "git -C /tmp/repo log",
-            "git -C/tmp/repo diff",
-            "git -C /tmp/r show HEAD:file.txt",
-            "${ORCA_CLI_COMMAND:-orca} bot item show 123",
-            "${ORCA_CLI_COMMAND:-orca} worktree ps",
-            "$ORCA_CLI_COMMAND bot item show 123",
-            "${ORCA_CLI_COMMAND} skills get x",
-            '"$ORCA_CLI_COMMAND" bot item show 123',
-            "orca skills get orchestration --reference references/x.md",
-            "cat file.txt",
-            "sed -n '1,20p' file.txt",
-            "rg pattern .",
-            "pytest -q 2>&1",
-            "git diff 2>&1",
-            "orca worktree ps 2>&1",
+            ("set -e\necho one\nfalse\necho two", 1, "one\n"),
+            ("echo hi; exit 42", 42, "hi\n"),
+            ("# only a comment", 0, ""),
+            ("__pbg_log=bad; _rc=99; echo ok", 0, "ok\n"),
+            ("printf 'a\\nb\\nc\\n' | nl -ba | sed -n '2,3p'", 0, "     2\tb\n     3\tc\n"),
+            ("echo \\\\", 0, "\\\n"),
         ]
-        for cmd in cases:
+        for cmd, exp_rc, exp_out in cases:
             with self.subTest(cmd=cmd):
-                obj, _ = run_hook(BASH_HOOK, bash_payload(cmd))
-                kind, val = outcome(obj)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-                updated = val["command"]
-                expected_base = cmd[:-4].rstrip() if cmd.endswith("2>&1") else cmd
-                self.assertIn("[pre_bash_guard]", updated)
-                self.assertIn("tail -n 80", updated)
-                self.assertIn(f"{{ {expected_base}; }}", updated)
-                syntax = subprocess.run(
-                    ["bash", "-n", "-c", updated],
+                rc, out, _, _, _ = self._run_wrapped(cmd)
+                self.assertEqual(rc, exp_rc)
+                self.assertEqual(out, exp_out)
+
+    def test_outer_errexit_and_profile_pollution_isolation(self):
+        # G1: outer `bash -e` must still flush output before returning non-zero.
+        kind, val = bash_outcome("printf before; false; printf after")
+        self.assertEqual(kind, "rewrite")
+        lp = log_path_from_command(val["command"])
+        if lp:
+            self.created_logs.append(lp)
+        proc = subprocess.run(["bash", "-e", "-c", val["command"]], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "before")
+
+        # F4: user aliases/functions for cat/wc/rm/tail/mkdir/cd must not pollute wrapper.
+        prelude = (
+            "cat() { echo FUNC-CAT; }; wc() { echo 0; }; rm() { echo FUNC-RM; return 1; }; "
+            "tail() { echo FUNC-TAIL; }; mkdir() { echo FUNC-MKDIR; return 1; }; "
+            "cd() { echo FUNC-CD; builtin cd \"$@\"; }; "
+        )
+        _, v_small = bash_outcome("echo hi")
+        lp_s = log_path_from_command(v_small["command"])
+        if lp_s:
+            self.created_logs.append(lp_s)
+        p_s = subprocess.run(["bash", "-c", prelude + v_small["command"]], capture_output=True, text=True, timeout=10)
+        self.assertEqual((p_s.returncode, p_s.stdout), (0, "hi\n"))
+
+        _, v_big = bash_outcome("python3 -c 'print(\"x\"*20000)'")
+        lp_b = log_path_from_command(v_big["command"])
+        if lp_b:
+            self.created_logs.append(lp_b)
+        p_b = subprocess.run(["bash", "-c", prelude + v_big["command"]], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_b.returncode, 0)
+        self.assertTrue(p_b.stdout.startswith("[pre_bash_guard] exit=0 "))
+        self.assertLessEqual(len(p_b.stdout.encode("utf-8")), 16384)
+
+    def test_signal_interrupt_recovery_and_fail_open(self):
+        # F2: SIGTERM/SIGINT recovers buffered output promptly and preserves signal exit status.
+        for sig, kill_pg, body, expect_out in (
+            (signal.SIGTERM, False, "echo BEFORE; sleep 1.0; echo AFTER", True),
+            (signal.SIGTERM, True, "echo BEFORE; sleep 1.0; echo AFTER", True),
+            (signal.SIGINT, True, "echo BEFORE; sleep 1.0; echo AFTER", True),
+            (signal.SIGTERM, True, "sleep 1.0", False),
+        ):
+            with self.subTest(sig=sig, kill_pg=kill_pg, expect_out=expect_out):
+                _, val = bash_outcome(body)
+                lp = log_path_from_command(val["command"])
+                if lp:
+                    self.created_logs.append(lp)
+                t0 = time.monotonic()
+                proc = subprocess.Popen(
+                    ["bash", "-c", val["command"]],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
                 )
-                self.assertEqual(
-                    syntax.returncode,
-                    0,
-                    f"bash -n failed: {syntax.stderr.decode('utf-8', 'replace')}",
-                )
+                time.sleep(0.15)
+                (os.killpg if kill_pg else os.kill)(proc.pid, sig)
+                out, _ = proc.communicate(timeout=3)
+                dt = time.monotonic() - t0
+                self.assertEqual(proc.returncode, -sig)
+                self.assertLess(dt, 0.7)
+                if expect_out:
+                    self.assertIn("[pre_bash_guard] interrupted", out)
+                    self.assertIn("BEFORE", out)
+                    self.assertNotIn("AFTER", out)
+                else:
+                    self.assertEqual(out, "")
+                    self.assertFalse(os.path.exists(lp))
 
-        # updatedInput preserves unrelated tool_input fields.
-        obj, _ = run_hook(
-            BASH_HOOK,
-            bash_payload("pytest -q", description="run tests", timeout=123),
-        )
-        kind, val = outcome(obj)
-        self.assertEqual(kind, "rewrite")
-        self.assertEqual(val.get("description"), "run tests")
-        self.assertEqual(val.get("timeout"), 123)
+        # F8: fail-open when log dir cannot be created/written.
+        bash_mod = load_module("pbg_failopen_mod", BASH_HOOK)
+        bad_dir = str(self.dir / "not_a_dir")
+        Path(bad_dir).write_text("file", encoding="utf-8")
+        old_dir = bash_mod.OUT_DIR
+        try:
+            bash_mod.OUT_DIR = bad_dir
+            wrapped = bash_mod.build_wrapped_command("echo STILL_RUNS; exit 3")
+        finally:
+            bash_mod.OUT_DIR = old_dir
+        proc = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, timeout=10)
+        self.assertEqual((proc.returncode, proc.stdout), (3, "STILL_RUNS\n"))
 
-    def test_small_and_compact_commands_not_rewritten(self):
-        cases = [
-            "ls -la",
-            "grep -n foo file",
-            "git status",
-            "git status 2>&1",
-            "git log -n 5",
-            "git log --max-count=3",
-            "git log --max-count 3",
-            "git log -3",
-            "git log -n5",
-            "git log --oneline -n 5",
-            "git log --oneline --max-count=3",
-            "git diff --stat",
-            "git diff --name-only",
-            "git diff --name-status",
-            "git diff --shortstat",
-            "git diff --numstat",
-            "git diff --quiet",
-            "git diff --stat=120",
-            "git show --stat",
-            "git show --no-patch",
-            "git show -s",
-            "git show --stat HEAD",
-            "git --no-pager log -n 5",
-            "git",
-            "python3 script.py",
-            "python3 -c 'print(1)'",
-            "python3 -W error script.py",
-            "python3 -m json.tool",
-            "python3 -m pip install --dry-run x",
-            "python3 -m pytest --help",
-            "pip list",
-            "pip show x",
-            "pip install --dry-run x",
-            "pip install --dry-run -r x",
-            "make -n",
-            "make -n test",
-            "make --dry-run",
-            "make -q",
-            "make -t",
-            "cmake -S . -B build",
-            "cargo --version",
-            "cargo run",
-            "go run main.go",
-            "npm run lint",
-            "npm --version",
-            "npm",
-            "pytest --help",
-            "pytest -h",
-            "pytest --version",
-            "pytest -V",
-            "git log -h",
-            "cli-tool",
-            "cli-tool --json ci-platform mr get 1 --jq .x",
-            "cli-tool --jq .x ci-platform mr get 1",
-            "orca bot item show --after 5 --json",
-            "FOO=1",
-            "FOO=1 python3 script.py",
-            "echo 2>&1",
-            "echo hi",
-        ]
-        for cmd in cases:
+    def test_cd_persistence_preserved_on_success_only(self):
+        weird = self.dir / "-space dir"
+        weird.mkdir()
+        target = os.path.realpath(str(weird))
+        rc, out, err, _, _ = self._run_wrapped(f"cd -- {shlex.quote(target)} && pwd", check_pwd=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), target)
+        self.assertEqual(err.strip(), f"PWD={target}")
+
+        rc2, _, err2, _, _ = self._run_wrapped(f"cd -- {shlex.quote(target)} && false", check_pwd=True)
+        self.assertEqual(rc2, 1)
+        self.assertNotEqual(err2.strip(), f"PWD={target}")
+
+    def test_skip_cases_and_idempotency(self):
+        # Background flag skipped.
+        self.assertEqual(bash_outcome("echo hi", run_in_background=True), ("allow", None))
+        # Bare cd, trailing line continuation, trailing background &, NUL, empty skipped.
+        for cmd in ("", "   ", "cd", "cd /tmp", "echo hi \\", "sleep 1 &", "echo \x00"):
             with self.subTest(cmd=cmd):
-                obj, _ = run_hook(BASH_HOOK, bash_payload(cmd))
-                self.assertEqual(outcome(obj), ("allow", None), f"{cmd!r} -> {obj!r}")
-
-    def test_git_global_options_and_compact_flags(self):
-        wrap_cases = [
-            "git -C /tmp/r diff",
-            "git -C/tmp/r diff",
-            "git --git-dir=/tmp/r/.git diff",
-            "git --git-dir /tmp/r/.git diff",
-            "git --work-tree=/tmp/w diff",
-            "git --work-tree /tmp/w diff",
-            "git -c core.pager=cat diff",
-            "git --no-pager diff",
-            "git -P diff",
-            "git --literal-pathspecs diff",
-            "git -C /tmp/r --no-pager -c a=b log",
-            "git -C /tmp/r show HEAD:file",
-            "git -C /tmp/r log --oneline",
-            "git -C /tmp/r diff --no-index a b",
-        ]
-        for cmd in wrap_cases:
-            with self.subTest(wrap=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-        allow_cases = [
-            "git -C /tmp/r diff --stat",
-            "git -C /tmp/r diff --name-only",
-            "git -C /tmp/r diff --name-status",
-            "git -C /tmp/r diff --shortstat",
-            "git -C /tmp/r diff --numstat",
-            "git -C /tmp/r diff --quiet",
-            "git -C /tmp/r diff --stat=120",
-            "git -C /tmp/r log -n 5",
-            "git -C /tmp/r log -n5",
-            "git -C /tmp/r log -5",
-            "git -C /tmp/r log --max-count=3",
-            "git -C /tmp/r log --max-count 3",
-            "git -C /tmp/r log --oneline -n 5",
-            "git -C /tmp/r log --oneline --max-count=3",
-            "git -C /tmp/r show --stat",
-            "git -C /tmp/r show --no-patch",
-            "git -C /tmp/r show -s",
-            "git --no-pager diff --stat",
-            "git -P log -n 1",
-            "git --literal-pathspecs diff --name-only",
-            "git -c a=b diff --stat",
-            "git --exec-path",
-            "git diff --help",
-            "git log --help",
-            "git show -h",
-        ]
-        for cmd in allow_cases:
-            with self.subTest(allow=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "allow", f"{cmd!r} -> {kind}: {val!r}")
-
-    def test_orca_patterns_and_literal_env_prefix(self):
-        wrap_cases = [
-            "orca bot item show 123",
-            "orca bot item show 123 --json",
-            '"${ORCA_CLI_COMMAND:-orca}" bot item show 123',
-            '"${ORCA_CLI_COMMAND:-orca}" bot item show 123 --json',
-            "orca worktree ps",
-            "orca worktree ps --json",
-            '"${ORCA_CLI_COMMAND:-orca}" worktree ps',
-            "$ORCA_CLI_COMMAND worktree ps",
-            "${ORCA_CLI_COMMAND} worktree ps",
-            '"$ORCA_CLI_COMMAND" worktree ps',
-            "orca --json worktree ps",
-            "orca skills get orchestration",
-            "orca skills get orchestration --reference references/recovery.md",
-            '"${ORCA_CLI_COMMAND:-orca}" skills get orchestration',
-            "${ORCA_CLI_COMMAND} skills get orchestration",
-            '"$ORCA_CLI_COMMAND" skills get orchestration',
-            "orca bot work list",
-            "orca bot work list --json",
-            "orca repo list --json",
-            "orca automations list --json",
-            '"${ORCA_CLI_COMMAND:-orca}" automations list --json',
-            "FOO=1 orca worktree ps",
-        ]
-        for cmd in wrap_cases:
-            with self.subTest(wrap=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-        allow_cases = [
-            "orca bot item show 123 --after 5",
-            "orca bot item show --after=5 123",
-            "orca bot item show --help",
-            "orca worktree ps --help",
-            "orca worktree ps --version",
-            "orca skills get orchestration --list",
-            "orca skills get --list=1 orchestration",
-            "orca bot work list --bot foo",
-            "orca bot work list --bot=foo --json",
-            "orca repo list",
-            "orca repo list --json-file x",
-            "orca automations list",
-            "orca automations list --bot x",
-            "orca automations list --json-file x",
-            "orca",
-            "${ORCA_CLI_COMMAND:-other} worktree ps",
-            "env orca worktree ps",
-        ]
-        for cmd in allow_cases:
-            with self.subTest(allow=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "allow", f"{cmd!r} -> {kind}: {val!r}")
-
-    def test_cat_sed_rg_patterns(self):
-        wrap_cases = [
-            "cat file.txt",
-            "cat -n file.txt",
-            "cat -A file1 file2",
-            "cat -- file.txt",
-            "cat --number file.txt",
-            "cat file.txt 2>&1",
-            "sed -n '1,20p' file.txt",
-            "sed -n '1,240p' scripts/run.py",
-            "sed -En '1,20p' file.txt",
-            "sed -rn '1,20p' file.txt",
-            "sed --quiet '1,20p' file.txt",
-            "sed --silent '1,20p' file.txt",
-            "sed -n -e '1,20p' file.txt",
-            "sed -n -f script.sed file.txt",
-            "sed -n --expression='1,20p' file.txt",
-            "sed -n --line-length 10 '1,20p' file.txt",
-            "sed -n '1,20p' -- file.txt",
-            "sed -n '1,20p' file1 file2",
-            "rg pattern .",
-            "rg -n pattern file.txt",
-            "rg -i --glob '*.py' pattern dir",
-            "rg -c pattern .",
-            "rg -l pattern .",
-            "rg --files",
-            "rg --stats pattern .",
-            "rg pattern file.txt 2>&1",
-        ]
-        for cmd in wrap_cases:
-            with self.subTest(wrap=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-        allow_cases = [
-            "cat",
-            "cat -n",
-            "cat -",
-            "cat -- -",
-            "cat -n -",
-            "cat --help",
-            "cat --version",
-            "cat file.txt | head",
-            "cat file.txt > /tmp/out.txt",
-            "cat <<EOF\nhello\nEOF",
-            "sed -n '1,20p'",
-            "sed -n '1,20p' -",
-            "sed '1,20p' file.txt",
-            "sed -i 's/a/b/' file.txt",
-            "sed -i.bak -n '1p' file.txt",
-            "sed -n -i '1p' file.txt",
-            "sed --in-place -n '1p' file.txt",
-            "sed --in-place=.bak -n '1p' file.txt",
-            "sed -Eni '1p' file.txt",
-            "sed -n -e '1p'",
-            "sed -n -f s.sed",
-            "sed -n '1p' file.txt | head",
-            "sed -n '1p' file.txt > /tmp/out.txt",
-            "sed -n '1p' file.txt 2>/dev/null",
-            "rg",
-            "rg -q pattern .",
-            "rg --quiet pattern .",
-            "rg --help",
-            "rg -h",
-            "rg --version",
-            "rg -V",
-            "rg pattern . | head",
-            "rg pattern . > /tmp/out.txt",
-            "rg pattern . 2>/dev/null",
-        ]
-        for cmd in allow_cases:
-            with self.subTest(allow=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "allow", f"{cmd!r} -> {kind}: {val!r}")
-
-    def test_json_cli_patterns(self):
-        wrap_cases = [
-            "cli-tool --json ci-platform mr get 1",
-            "cli-tool ci-platform mr get --json",
-            "cli-tool --no-auto-upgrade --json ci-platform mr get 1",
-            "cli-tool --json=true ci-platform mr get 1",
-            "FOO=1 cli-tool --json ci-platform mr get 1",
-            "PATH=/usr/bin cli-tool --json ci-platform mr get 1",
-        ]
-        for cmd in wrap_cases:
-            with self.subTest(wrap=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-        allow_cases = [
-            "cli-tool ci-platform mr get 1",
-            "cli-tool --help",
-            "cli-tool --json --help",
-            "cli-tool --json ci-platform mr get 1 --jq .result",
-            "cli-tool --jq .result --json ci-platform mr get 1",
-            "cli-tool --json-file x ci-platform mr get 1",
-        ]
-        for cmd in allow_cases:
-            with self.subTest(allow=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "allow", f"{cmd!r} -> {kind}: {val!r}")
-
-    def test_trailing_2gt1_strip_and_execution_semantics(self):
-        # Hook contract: trailing unquoted 2>&1 is stripped from the base
-        # because the wrapper already merges stderr into the log.
-        obj, _ = run_hook(BASH_HOOK, bash_payload("pytest -q 2>&1"))
-        kind, val = outcome(obj)
-        self.assertEqual(kind, "rewrite")
-        updated = val["command"]
-        self.assertIn("{ pytest -q; }", updated)
-        self.assertNotIn("{ pytest -q 2>&1; }", updated)
-        syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True)
-        self.assertEqual(syntax.returncode, 0, syntax.stderr.decode("utf-8", "replace"))
-
-        # Real execution: exit code 7, stderr merged, stdout preserved; small
-        # output is returned in full (no truncation or metadata prefix).
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(
-            "pytest -q 2>&1", {"FAKE_EXIT": 7, "FAKE_STDERR": "boom"}
-        )
-        self.assertEqual(rc, 7)
-        self.assertIn("FAKE_PYTEST_ARGS:-q", out)
-        self.assertIn("FAKE_PYTEST_STDERR:boom", out)
-        self.assertIn("FAKE_PYTEST_STDERR:boom", log_text)
-        self.assertEqual(out, log_text)
-        self.assertIsNotNone(log_path)
-
-        # Unwrapped command has identical exit code and stderr content.
-        raw = subprocess.run(
-            ["bash", "-c", "pytest -q 2>&1"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=self._env_with_fakebin(FAKE_EXIT=7, FAKE_STDERR="boom"),
-        )
-        self.assertEqual(raw.returncode, rc)
-        raw_out = raw.stdout.decode("utf-8", "replace")
-        self.assertIn("FAKE_PYTEST_STDERR:boom", raw_out)
-        self.assertIn("FAKE_PYTEST_ARGS:-q", raw_out)
-
-        # <=16KB and >80 lines: full output preserves head and tail.
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(
-            "cli-tool --json ci-platform mr get 1",
-            {"FAKE_CLI_LINES": 120, "FAKE_STDERR": "cli-err"},
-        )
-        self.assertEqual(rc, 0)
-        self.assertIn("CLI_LINE_1\n", out)
-        self.assertIn("CLI_LINE_120\n", out)
-        self.assertNotIn("bounded preview", out)
-        self.assertNotIn("preview truncated", out)
-        self.assertEqual(out, log_text)
-        self.assertIsNotNone(log_path)
-
-        # >20KB single-line JSON: bounded byte preview + metadata, full log.
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(
-            "cli-tool --json ci-platform mr get 1",
-            {"FAKE_JSON_BYTES": 30000, "FAKE_STDERR": "cli-boom"},
-        )
-        self.assertEqual(rc, 0)
-        self.assertGreaterEqual(len(log_text.encode("utf-8")), 30000)
-        self.assertIn('{"data":"', log_text)
-        self.assertIn("FAKE_CLI_STDERR:cli-boom", log_text)
-        self.assertIn("[pre_bash_guard] exit=0 bytes=", out)
-        self.assertIn("lines=", out)
-        self.assertIn(f"log={log_path}", out)
-        self.assertIn("bounded preview", out)
-        self.assertIn("preview truncated", out)
-        self.assertLessEqual(len(out.encode("utf-8")), 13 * 1024)
-        self.assertLess(len(out.encode("utf-8")), len(log_text.encode("utf-8")))
-        self.assertIsNotNone(log_path)
-
-    def test_cat_sed_rg_wrapped_execution(self):
-        small = self.dir / "small.txt"
-        small.write_text("".join(f"row {i}\n" for i in range(1, 61)), encoding="utf-8")
-        small_q = shlex.quote(str(small))
-
-        # <=16KB: exact lossless passthrough for cat/sed/rg.
-        env = self._env_with_fakebin()
-        for cmd in (f"cat {small_q}", f"sed -n '1,20p' {small_q}"):
-            with self.subTest(small=cmd):
-                raw = subprocess.run(
-                    ["bash", "-c", cmd],
-                    capture_output=True,
-                    timeout=20,
-                    env=env,
-                )
-                rc, out, err, log_path, log_text, updated = self._run_wrapped(cmd)
-                self.assertEqual(rc, 0)
-                self.assertEqual(rc, raw.returncode)
-                self.assertEqual(out, raw.stdout.decode("utf-8", "replace"))
-                self.assertEqual(out, log_text)
-                self.assertIn("[pre_bash_guard]", updated)
-                self.assertIsNotNone(log_path)
-
-        rg_small = f"rg -n row {small_q}"
-        raw = subprocess.run(
-            ["bash", "-c", rg_small], capture_output=True, timeout=20, env=env
-        )
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(rg_small)
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, raw.stdout.decode("utf-8", "replace"))
-        self.assertEqual(out, log_text)
-        self.assertIn("1:row 1\n", out)
-
-        # rg no-match exit code 1 passes through faithfully.
-        no_match = f"rg -n absent_token {small_q}"
-        raw = subprocess.run(
-            ["bash", "-c", no_match], capture_output=True, timeout=20, env=env
-        )
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(no_match)
-        self.assertEqual(raw.returncode, 1)
-        self.assertEqual(rc, 1)
-        self.assertEqual(out, "")
-        self.assertEqual(out, log_text)
-
-        # rg error exit code 2 passes through faithfully with merged stderr.
-        missing = self.dir / "missing_dir_xyz"
-        rg_err = f"rg -n row {shlex.quote(str(missing))}"
-        raw = subprocess.run(
-            ["bash", "-c", rg_err], capture_output=True, timeout=20, env=env
-        )
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(rg_err)
-        self.assertEqual(raw.returncode, 2)
-        self.assertEqual(rc, 2)
-        self.assertIn(raw.stderr.decode("utf-8", "replace").strip().splitlines()[0], out)
-        self.assertEqual(out, log_text)
-
-        # >16KB (300 * 100 B): bounded preview + full log preserves raw output.
-        large = self.dir / "large.txt"
-        large.write_text(
-            "".join(f"needle {i:03d} " + "x" * 88 + "\n" for i in range(1, 301)),
-            encoding="utf-8",
-        )
-        large_q = shlex.quote(str(large))
+                self.assertEqual(bash_outcome(cmd), ("allow", None))
+        # F3/F11: diagnostic queries, escaped trailing space, comment ending in &, cmd-sub cd MUST wrap.
         for cmd in (
-            f"cat {large_q}",
-            f"sed -n '1,300p' {large_q}",
-            f"rg -n needle {large_q}",
+            "grep foo /tmp/claude-out/sample.log",
+            "rg '[pre_bash_guard] exit=' ~/.claude/projects",
+            "echo foo\\ ",
+            "echo hi\n# note &",
+            "cd $(echo /tmp)",
         ):
-            with self.subTest(large=cmd):
-                raw = subprocess.run(
-                    ["bash", "-c", cmd], capture_output=True, timeout=20, env=env
-                )
-                self.assertEqual(raw.returncode, 0)
-                rc, out, err, log_path, log_text, _ = self._run_wrapped(cmd)
-                self.assertEqual(rc, 0)
-                self.assertGreaterEqual(len(log_text.encode("utf-8")), 30000)
-                self.assertEqual(log_text, raw.stdout.decode("utf-8", "replace"))
-                self.assertIn("[pre_bash_guard] exit=0 bytes=", out)
-                self.assertIn("bounded preview", out)
-                self.assertIn("preview truncated", out)
-                self.assertIn(f"log={log_path}", out)
-                self.assertLessEqual(len(out.encode("utf-8")), 13 * 1024)
-                self.assertLess(
-                    len(out.encode("utf-8")), len(log_text.encode("utf-8"))
-                )
-
-    def test_git_wrapped_execution_real_temp_repo(self):
-        repo = self.dir / "repo"
-        home = self.dir / "home"
-        home.mkdir()
-        env = os.environ.copy()
-        env.update(
-            {
-                "HOME": str(home),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_AUTHOR_NAME": "Test",
-                "GIT_AUTHOR_EMAIL": "test@example.com",
-                "GIT_COMMITTER_NAME": "Test",
-                "GIT_COMMITTER_EMAIL": "test@example.com",
-            }
-        )
-        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, env=env)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, env=env)
-        (repo / "a.txt").write_text("".join(f"line {i}\n" for i in range(1, 101)), encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True, env=env)
-        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True, env=env)
-        (repo / "a.txt").write_text("".join(f"changed {i}\n" for i in range(1, 101)), encoding="utf-8")
-
-        cmd = f"git -C {shlex.quote(str(repo))} diff"
-        kind, val = bash_outcome(cmd)
-        self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-        updated = val["command"]
-        syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True)
-        self.assertEqual(syntax.returncode, 0, syntax.stderr.decode("utf-8", "replace"))
-        proc = subprocess.run(["bash", "-c", updated], capture_output=True, env=env, timeout=20)
-        out = proc.stdout.decode("utf-8", "replace")
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
-        self.assertIn("-line 1", out)
-        self.assertIn("+changed 1", out)
-        self.assertIn("changed 100", out)
-        log_path = log_path_from_command(updated)
-        self.assertIsNotNone(log_path)
-        self.created_logs.append(log_path)
-        log_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
-        self.assertIn("-line 1", log_text)
-        self.assertIn("+changed 1", log_text)
-
-        # Non-zero exit + stderr merge with trailing 2>&1.
-        cmd = f"git -C {shlex.quote(str(repo))} show HEAD:missing.txt 2>&1"
-        kind, val = bash_outcome(cmd)
-        self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-        updated = val["command"]
-        self.assertIn("show HEAD:missing.txt; }", updated)
-        syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True)
-        self.assertEqual(syntax.returncode, 0, syntax.stderr.decode("utf-8", "replace"))
-        proc = subprocess.run(["bash", "-c", updated], capture_output=True, env=env, timeout=20)
-        out = proc.stdout.decode("utf-8", "replace")
-        raw = subprocess.run(
-            ["bash", "-c", cmd], capture_output=True, env=env, timeout=20
-        )
-        raw_out = (raw.stdout + raw.stderr).decode("utf-8", "replace")
-        self.assertEqual(proc.returncode, raw.returncode)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("fatal:", out)
-        self.assertIn("fatal:", raw_out)
-        log_path = log_path_from_command(updated)
-        self.assertIsNotNone(log_path)
-        self.created_logs.append(log_path)
-
-    def test_compound_bounded_allow(self):
-        cases = [
-            "pytest -q | head -n 20",
-            "printf '%s\\n' 1 | while read -r id; do orca bot item show \"$id\"; done | while read -r line; do printf '%s\\n' \"$line\"; done | head -n 80",
-            "pytest -q | wc -l",
-            "pytest -q | grep -c FAIL",
-            "pytest -q > /tmp/out.txt",
-            "pytest -q > /tmp/out.txt 2>&1",
-            "pytest -q &> /tmp/out.txt",
-            "pytest -q 2>&1 | head",
-            "pytest -q 2>&1 | head -n 5; echo done",
-            "orca worktree ps | head -n 80",
-            "orca worktree ps | tail -n 80",
-            "orca worktree ps | wc -l",
-            "orca worktree ps | grep -c foo",
-            "orca worktree ps | rg foo",
-            "orca worktree ps | python3 -c 'import sys; print(len(sys.stdin.read()))'",
-            "orca worktree ps | jq .",
-            "orca worktree ps > /tmp/x",
-            "orca worktree ps > /tmp/x 2>&1",
-            "orca worktree ps &> /tmp/x",
-            "orca worktree ps >> /tmp/x",
-            "orca worktree ps >/dev/null",
-            "orca worktree ps 2>&1 | head",
-            "orca worktree ps | head; echo done",
-            "orca worktree ps | head && echo done",
-            "cd /tmp && orca worktree ps | head",
-            '"${ORCA_CLI_COMMAND:-orca}" worktree ps | head',
-            'for id in 1 2; do "${ORCA_CLI_COMMAND:-orca}" bot item show "$id"; done | head -n 80',
-            'while read id; do orca bot item show "$id"; done < /tmp/ids > /tmp/out.txt',
-            'if true; then orca worktree ps; fi | head -n 20',
-            '{ orca worktree ps; echo done; } > /tmp/out.txt',
-            'for id in 1 2; do if true; then orca bot item show "$id"; fi; done > /tmp/out.txt',
-            "git diff | head -n 20",
-            "cli-tool --json x | jq .",
-        ]
-        for cmd in cases:
-            with self.subTest(cmd=cmd):
-                obj, _ = run_hook(BASH_HOOK, bash_payload(cmd))
-                self.assertEqual(outcome(obj), ("allow", None), f"{cmd!r} -> {obj!r}")
-
-    def test_compound_unbounded_worktree_ps_denied_static(self):
-        cases = [
-            "orca worktree ps; echo done",
-            "orca worktree ps && echo done",
-            "echo hi && orca worktree ps",
-            'for id in 1 2; do orca bot item show "$id"; done | head -n 80; orca worktree ps',
-            "orca worktree ps || echo failed",
-            "orca worktree ps | cat",
-            "orca worktree ps | tee /tmp/x",
-            "orca worktree ps 2>/dev/null",
-            "orca worktree ps 2> /tmp/err",
-            "cd /tmp && orca worktree ps",
-            '"${ORCA_CLI_COMMAND:-orca}" worktree ps; echo done',
-            "PATH=/usr/bin orca worktree ps; echo done",
-            "FOO=1 orca worktree ps && echo done",
-            "orca worktree ps 2>&1; echo done",
-            "printf '%s\\n' 1 | while read -r id; do orca bot item show \"$id\"; done | head -n 80; orca worktree ps",
-            "orca worktree ps >&2",
-            "orca bot item show 1; echo done",
-            "orca skills get orchestration; echo done",
-            "orca bot work list; echo done",
-            "orca repo list --json; echo done",
-            "orca automations list --json && echo done",
-            "printf x | { cat; } > /tmp/out.txt; orca worktree ps",
-            '"$ORCA_CLI_COMMAND" bot item show 1; echo done',
-            "${ORCA_CLI_COMMAND} worktree ps && echo done",
-            'for id in 1 2; do "${ORCA_CLI_COMMAND:-orca}" bot item show "$id"; done',
-            'for id in 1 2; do\n  "$ORCA_CLI_COMMAND" bot item show "$id"\ndone',
-            'for id in 1 2; do "${ORCA_CLI_COMMAND:-orca}" bot item show "$id" | tee /tmp/x; done',
-            "for id in 1 2; do orca worktree ps; done",
-        ]
-        reasons = set()
-        for cmd in cases:
-            with self.subTest(cmd=cmd):
-                kind, reason = bash_outcome(cmd)
-                self.assertEqual(kind, "deny", f"{cmd!r} -> {kind}: {reason!r}")
-                self.assertIn("orca worktree ps", reason)
-                self.assertIn("| head -n 80", reason)
-                self.assertIn("> /tmp/out.txt", reason)
-                reasons.add(reason)
-        # Static reason: no command interpolation anywhere.
-        self.assertEqual(len(reasons), 1)
-        self.assertNotIn("touch", next(iter(reasons)))
-
-        marker = self.marker
-        for cmd in (
-            f"orca worktree ps; touch {marker}",
-            f"orca worktree ps && echo {marker}",
-            f"orca skills get orchestration; touch {marker}",
-        ):
-            with self.subTest(injection=cmd):
-                kind, reason = bash_outcome(cmd)
-                self.assertEqual(kind, "deny")
-                self.assertNotIn(str(marker), reason)
-
-    def test_compound_other_high_noise_allowed_no_false_positive(self):
-        cases = [
-            "pytest -q; echo done",
-            "pytest -q && echo done",
-            "pytest -q || echo failed",
-            "git diff && echo done",
-            "git log; echo done",
-            "cli-tool --json x; echo done",
-            "git show HEAD; echo done",
-            "make; echo done",
-            "orca bot item show 1 --after 5; echo done",
-            "orca bot item show 1 --after=5 | cat",
-            "orca skills get --list; echo done",
-            "orca repo list; echo done",
-            "orca automations list; echo done",
-            "for id in 1 2; do orca bot item show \"$id\" --after 5; done",
-            "for id in 1 2; do\n  \"${ORCA_CLI_COMMAND:-orca}\" bot item show \"$id\" --after 5\ndone",
-            "for id in 1 2; do orca worktree ps --help; done",
-            "for id in 1 2; do orca skills get --list; done",
-        ]
-        for cmd in cases:
-            with self.subTest(cmd=cmd):
-                obj, _ = run_hook(BASH_HOOK, bash_payload(cmd))
-                self.assertEqual(outcome(obj), ("allow", None), f"{cmd!r} -> {obj!r}")
-
-    def test_dangerous_metacharacters_no_rewrite_no_injection(self):
-        marker = self.marker
-        allow_cases = [
-            f"pytest -q $(touch {marker})",
-            f"pytest -q `touch {marker}`",
-            f"pytest -q; touch {marker}",
-            f"pytest -q && touch {marker}",
-            f"pytest -q || touch {marker}",
-            "pytest -q | sh",
-            f"pytest -q > {marker}",
-            f"pytest -q >> {marker}",
-            f"pytest -q < {marker}",
-            "pytest -q <<< x",
-            "cat <<EOF\nx\nEOF",
-            f"pytest -q\n touch {marker}",
-            f"pytest -q\r touch {marker}",
-            f"pytest -q & touch {marker}",
-            "pytest -q # comment",
-            "pytest -q 'unterminated",
-            "pytest -q \\",
-            "pytest -q (echo hi)",
-            "pytest -q {",
-            "pytest -q }",
-            f"cli-tool --json $(touch {marker})",
-            f"git diff $(touch {marker})",
-            f"FOO=$(touch {marker}) pytest -q",
-            f"orca worktree ps $(touch {marker})",
-            f"orca worktree ps `touch {marker}`",
-            f"pytest -q 2>&1; touch {marker}",
-            f"pytest -q 2>&1 && touch {marker}",
-            f"pytest -q 2>&1\n touch {marker}",
-            f"pytest -q \"foo $(touch {marker})\"",
-            f"FOO=a;b pytest -q; touch {marker}",
-            "pytest -q $((1 + 2))",
-            "pytest -q <(echo hi)",
-        ]
-        for cmd in allow_cases:
-            with self.subTest(cmd=cmd):
-                obj, _ = run_hook(BASH_HOOK, bash_payload(cmd))
-                self.assertEqual(outcome(obj), ("allow", None), f"{cmd!r} -> {obj!r}")
-
-    def test_quoted_safe_metachars_wrapped_and_no_side_effect(self):
-        marker = self.marker
-        cases = [
-            "pytest -k 'a; touch " + str(marker) + "'",
-            "FOO='x; touch " + str(marker) + "' pytest -q",
-            "pytest -q 'literal $(touch " + str(marker) + ")'",
-            "git -C '/tmp/a;b' diff",
-        ]
-        for cmd in cases:
-            with self.subTest(cmd=cmd):
+            with self.subTest(must_wrap=cmd):
                 kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-                updated = val["command"]
-                syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True)
-                self.assertEqual(syntax.returncode, 0, syntax.stderr.decode("utf-8", "replace"))
-                if cmd.startswith("pytest") or cmd.startswith("FOO="):
-                    proc = subprocess.run(
-                        ["bash", "-c", updated],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        env=self._env_with_fakebin(),
-                        timeout=20,
-                    )
-                    out = proc.stdout.decode("utf-8", "replace")
-                    log_path = log_path_from_command(updated)
-                    if log_path and os.path.exists(log_path):
-                        self.created_logs.append(log_path)
-                    self.assertEqual(proc.returncode, 0)
-                    self.assertFalse(marker.exists(), cmd)
-
-    def test_env_assignments_safe_and_preserved(self):
-        for cmd in (
-            "FOO=1 pytest -q",
-            'FOO="a b" pytest -q',
-            "FOO='a;b' pytest -q",
-            "A=1 B=2 pytest -q",
-            "PATH=/usr/bin orca worktree ps",
-            "FOO=1 cli-tool --json x",
-            "FOO=1 git diff",
-        ):
-            with self.subTest(cmd=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "rewrite", f"{cmd!r} -> {kind}: {val!r}")
-                self.assertIn(f"{{ {cmd}; }}", val["command"])
-
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(
-            "FOO=bar pytest -q", {"FAKE_EXIT": 0}
-        )
-        self.assertEqual(rc, 0)
-        self.assertIn("FAKE_PYTEST_FOO:bar", out)
-        self.assertIn("FAKE_PYTEST_ARGS:-q", out)
-
-        marker = self.marker
-        rc, out, err, log_path, log_text, _ = self._run_wrapped(
-            "FOO='x; touch " + str(marker) + "' pytest -q", {"FAKE_EXIT": 0}
-        )
-        self.assertEqual(rc, 0)
-        self.assertFalse(marker.exists())
-        self.assertIn("FAKE_PYTEST_ARGS:-q", out)
-
-    def test_background_and_invalid_payloads(self):
-        for cmd in ("pytest -q", "orca worktree ps", "orca worktree ps; echo done"):
-            obj, _ = run_hook(BASH_HOOK, bash_payload(cmd, run_in_background=True))
-            self.assertEqual(outcome(obj), ("allow", None), cmd)
-
+                self.assertEqual(kind, "rewrite")
+                self.assertEqual(bash_outcome(val["command"]), ("allow", None))
+        # Invalid/non-Bash payloads fail open.
         for payload in (
             {"tool_name": "Read", "tool_input": {"file_path": "x"}},
             {"tool_name": "Bash", "tool_input": {}},
             {"tool_name": "Bash", "tool_input": {"command": 123}},
-            {"tool_name": "Bash", "tool_input": []},
-            {"tool_name": "Bash"},
         ):
             obj, _ = run_hook(BASH_HOOK, payload)
-            self.assertEqual(obj, {}, payload)
-        # Baseline contract treats missing tool_name as matching Bash.
-        obj, _ = run_hook(BASH_HOOK, {"tool_input": {"command": "pytest -q"}})
-        self.assertEqual(outcome(obj)[0], "rewrite")
-        for raw in (b"", b"   ", b"{", b"[]", b"null", b"not-json"):
+            self.assertEqual(obj, {})
+        for raw in (b"", b"   ", b"{", b"null", b"not-json"):
             obj, _ = run_hook(BASH_HOOK, None, raw_input=raw)
-            self.assertEqual(obj, {}, raw)
-
-    def test_no_double_wrap_guard(self):
-        for cmd in (
-            "pytest /tmp/claude-out/foo.log",
-            "pytest '[pre_bash_guard]'",
-            "git diff /tmp/claude-out/x",
-            "cat /tmp/claude-out/foo.log",
-            "sed -n '1,5p' /tmp/claude-out/foo.log",
-            "rg foo /tmp/claude-out/foo.log",
-        ):
-            with self.subTest(cmd=cmd):
-                kind, val = bash_outcome(cmd)
-                self.assertEqual(kind, "allow", f"{cmd!r} -> {kind}: {val!r}")
+            self.assertEqual(obj, {})
+        # Missing tool_name defaults to Bash.
+        obj, _ = run_hook(BASH_HOOK, {"tool_input": {"command": "echo hi"}})
+        self.assertEqual(outcome(obj)[0], "rewrite")
 
     def test_latency_in_process_millisecond_scale(self):
-        read_mod = load_module("item192_candidate_read", READ_HOOK)
-        bash_mod = load_module("item192_candidate_bash", BASH_HOOK)
+        read_mod = load_module("pbg_read_mod", READ_HOOK)
+        bash_mod = load_module("pbg_bash_mod", BASH_HOOK)
         small = self.dir / "small.txt"
         small.write_bytes(b"x" * 1000 + b"\n")
         huge_line = self.dir / "huge.txt"
         huge_line.write_bytes(b"x" * 500_000 + b"\n")
 
-        def measure(fn, payload, n=80):
+        def measure(mod, payload, n=80):
             times = []
             for _ in range(n):
                 t0 = time.perf_counter()
-                out = call_main_inproc(fn, payload)
+                out = call_main_inproc(mod, payload)
                 times.append((time.perf_counter() - t0) * 1000.0)
             self.assertIsInstance(out, dict)
             times.sort()
             return times
 
         cases = {
-            "bash_rewrite": (
-                bash_mod,
-                bash_payload("pytest -q"),
-            ),
-            "bash_allow": (
-                bash_mod,
-                bash_payload("ls -la"),
-            ),
-            "read_allow": (
-                read_mod,
-                read_payload(small),
-            ),
-            "read_deny": (
-                read_mod,
-                read_payload(huge_line),
-            ),
-            "read_limit1_allow": (
-                read_mod,
-                read_payload(huge_line, offset=1, limit=1),
-            ),
+            "bash_rewrite": (bash_mod, bash_payload("git show HEAD | sed -n '1,200p'")),
+            "bash_allow": (bash_mod, bash_payload("cd /tmp")),
+            "read_allow": (read_mod, read_payload(small)),
+            "read_deny": (read_mod, read_payload(huge_line)),
         }
         for name, (mod, payload) in cases.items():
             with self.subTest(case=name):
                 times = measure(mod, payload)
-                p50 = times[len(times) // 2]
                 p95 = times[int(len(times) * 0.95)]
-                p99 = times[min(len(times) - 1, int(len(times) * 0.99))]
-                print(
-                    f"[latency] {name}: p50={p50:.3f}ms p95={p95:.3f}ms p99={p99:.3f}ms",
-                    file=sys.stderr,
-                )
                 self.assertLess(p95, 2.0, f"{name} p95={p95:.3f}ms")
 
 
