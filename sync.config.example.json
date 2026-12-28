@@ -96,15 +96,31 @@
       ],
       "exclude": [
         "production-reality-profile.md",
+        "common-pitfalls-and-cli.md",
         "tests/**"
       ],
-      "replacements": true
+      "replacements": true,
+      "extraReplacements": [
+        {
+          "name": "index-drop-ignored-pitfalls-row",
+          "mode": "regex",
+          "pattern": "^\\| `common-pitfalls-and-cli\\.md` \\|[^\\n]*\\n",
+          "replacement": "",
+          "flags": "m"
+        }
+      ]
     },
     {
       "name": "shared-rules-production-profile",
       "source": "~/.orca/bots/shared-rules/production-reality-profile.md",
       "mode": "ignore",
       "reason": "Local concrete business profile is private; the public repo keeps a generic template only."
+    },
+    {
+      "name": "shared-rules-common-pitfalls",
+      "source": "~/.orca/bots/shared-rules/common-pitfalls-and-cli.md",
+      "mode": "ignore",
+      "reason": "Machine-specific local environment/CLI notes are private; the public repo keeps generic docs only."
     },
     {
       "name": "shared-rules-tools",
