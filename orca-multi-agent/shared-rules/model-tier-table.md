@@ -16,7 +16,7 @@
 | `reasoning-model` | `provider-secondary/reasoning-model[1m]` | **`low` / `medium` / `high` / `xhigh`**（**无 `max`**） | 长上下文架构阅读、方案综合、深度复盘、A3/A4 对抗审阅 |
 | `frontier-model` | `auto/frontier-model[1m]`（先走 `provider-secondary` 限 8 并发，溢出走 `provider-primary`；固定走个人池任务可显式指定 `provider-primary/frontier-model[1m]`） | **`high` / `max`**（`sonnet` 槽位试切 `high`；高危终裁显式 `max`） | 严苛契约/并发边界把关、复杂统筹、A3/A4 对抗审阅与 T4 终裁 |
 
-> **配置红线**：① 传 `--effort` 时 `--model` 必须用基础 `[1m]` ID，绝不带 `:max`/`:xhigh`/`:high` 后缀；② 任务级路由按会话固定，**严禁单会话中途切模型**（否则 Prompt Cache 归零）；③ **派单结构化打标**：派发 Worker 时在标题或 Spec 首行必须显式携带 `[action:A0|A1|A2|A3|A4|A5]`（例如 `[review:L2][tier:T2|action:A2|m:fast-model-max]`），消除下游阶段耗时统计盲猜。
+> **配置红线**：① 传 `--effort` 时 `--model` 必须用基础 `[1m]` ID，绝不带 `:max`/`:xhigh`/`:high` 后缀；② 任务级路由按会话固定，**严禁单会话中途切模型**（否则 Prompt Cache 归零）；③ **派单结构化打标**：开发/整改派单仅标输入 `[scope:small|medium|large]`（非改代码标 `[review:none|design]`，已废弃 `[review:auto]` 且禁手写 `[review:L?]`）；Worker 派发必带 `[action:A0|A1|A2|A3|A4|A5]`（例如 `[scope:medium][tier:T2|action:A2|m:fast-model-max]`）；`[review:L0|L1|L2|L3]` 仅由 `~/.orca/bots/shared-rules/review_launch.py` 算档后自动贴标。
 
 ## 三、原子 Action（A0–A5）× 模型能力边界（全队通用）
 
@@ -37,7 +37,7 @@
 
 | Bot | 唯一入口定位 | 内部闭环方式 | 明确不做 |
 |---|---|---|---|
-| **Planner** | 规划、架构、调研、全局总控 | 亲自牵头纯方案/架构设计与前置只读调研（自拉强模型只读 Worker），与 Owner 共建线上画像，拆 Spec（标 `[review:L1\|L2\|L3]`）后**单跳交 `Lead`**，端到端盯 MR 合入主干 | 不改业务代码；不把纯方案/调研甩给 `Lead` |
+| **Planner** | 规划、架构、调研、全局总控 | 亲自牵头纯方案/架构设计与前置只读调研（自拉强模型只读 Worker），与 Owner 共建线上画像，拆 Spec（标 `[scope:small\|medium\|large]`，禁手写 `[review:L*\|auto]`）后**单跳交 `Lead`**，端到端盯 MR 合入主干 | 不改业务代码；不把纯方案/调研甩给 `Lead` |
 | **Lead** | **唯一项目执行、编码与质量中枢** | 承接 `Planner` 派发的项目/MR 单、Owner 直连的明确编码小活、他人 MR 审查与复杂排障；在同一个 Item 内按 Action 直拉隔离 Worker（`fast-model:max` 编码 + 独立 `fast-model:max` 收集 + 独立强模型 A3/A4 盲审与裁决 + 原地续跑原编码 Worker 整改）直至收口 | 不再向已撤编的 `Coder` 发消息；不自写自审放行；不再按旧 Role A/B/C 切分审查 |
 | **Utility** | 非项目日常与元治理 | 工具/环境排查、A0 静态脚本与 SSOT 一致性治理、Token/缓存/返工率度量与每日 `23:30` 轻量复盘、`orca_setups` 脱敏同步；**凡涉及脚本/同步/配置代码改动一律按 `code-review-protocol.md` 在内部走独立强模型 A3/A4 审阅门禁（L1 ≥1 席强模型、L2 异构双强，严禁 `fast-model:max` 单席写完直推 `crontab` 或公开仓）** | 不介入业务方案与业务仓代码审阅裁决；不跳过强模型审阅直推运维代码 |
 
@@ -50,7 +50,7 @@
 - **T2（标准编码/常规复盘/L2 审阅）**：编码固定 `fast-model:max`；每日复盘 Stage 2 用 `reasoning-model:high`；L2 常规审按 `shared-rules/code-review-protocol.md` 执行（G3 对照 `frontier-model:max` vs `frontier-model:high` vs `reasoning-model:high`）。
 - **T3（复杂规划/诊断/L3 高危审阅）**：规划与多文件诊断进 **G4**（`frontier-model:high/max` vs `reasoning-model:high/xhigh`）；L3 审阅按 `code-review-protocol.md` 执行。
 - **T4（P0 终裁/高危变更）**：`frontier-model:max` 或 `reasoning-model:xhigh`（不参与降档灰度）。
-- **灰度打标**：`[review:L1|L2|L3]` 与 `[tier:T0..T4|bucket:G1..G4|m:fast-model-max|reasoning-model-med|reasoning-model-high|reasoning-model-xhigh|frontier-model-high|frontier-model-max]`；仅按实际返工率与漏检率评估，漏检真实 P1 ≥ 1 次立即回滚升档。
+- **灰度打标**：开发输入标 `[scope:small|medium|large]`，审查结果由 `review_launch.py` 自动贴 `[review:L0|L1|L2|L3]`，配 `[tier:T0..T4|bucket:G1..G4|m:fast-model-max|reasoning-model-med|reasoning-model-high|reasoning-model-xhigh|frontier-model-high|frontier-model-max]`；仅按实际返工率与漏检率评估，漏检真实 P1 ≥ 1 次立即回滚升档。
 
 ## 六、关联 SSOT 指针（禁止在此重抄）
 

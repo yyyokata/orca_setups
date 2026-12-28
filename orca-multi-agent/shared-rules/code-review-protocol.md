@@ -43,13 +43,10 @@
 <!-- review:tiers:start -->
 ## 三、客观分级配法（L1 / L2 / L3）
 
-### 3.1 强制派单标签（消灭未标 `[review:Lx]` 灰区）
+### 3.1 强制派单标签与唯一审查入口（输入与结果拆分，代码物理硬闸）
 
-所有派单标题 / Spec 首行必须携带以下标签之一：
-
-- `[review:none]`：纯只读调研、源码溯源、日志排查、数据/指标统计、纯环境诊断（无代码 diff，配 `[action:A1|A3]`）；
-- `[review:design]`：纯方案/架构设计、RFC、实验口径评审（评设计文档而非代码 diff）；
-- `[review:L1|L2|L3]`：含 `BASE..HEAD` 代码/配置/脚本变更的审阅，按下方硬配对矩阵自上而下命中（高危维度优先于行数）。
+- **开发/整改派单（输入标签）**：发往 `Lead`/`Utility` 的代码或脚本 `handoff` **必须**携带 `[scope:small|medium|large]`（非改代码的纯只读调研/诊断标 `[review:none]`，纯方案/架构/RFC 标 `[review:design]`）。**已废弃 `[review:auto]`，严禁在开发派单手写 `[review:L0|L1|L2|L3]`**（由 `pre_bash_guard.py` 物理拦截）。
+- **代码审查派单（结果标签与唯一入口）**：`[review:L0|L1|L2|L3]` 仅作审查结果标签，**严禁协调 Bot 手写 `orca orchestration worker-start` 派 A3/A4 代码审查或手挑模型**；一律通过单一入口 `~/.orca/bots/shared-rules/review_launch.py start|verify` 自动调用 `prep_review_pack.py` 算档、静态选模型/effort、自动贴 `[review:L?]` 并登记 `dispatch_id`（手写审查 `worker-start` 由 `pre_bash_guard.py` 直接 `deny`）。
 
 ### 3.2 行数统计口径硬规定
 
@@ -93,7 +90,7 @@
   1. **合入/重放上游核心 MR（哪怕零文本冲突）**：凡合入涉及状态机、调度、权限或生命周期的上游 MR，必须追加 1 轮**语义交集 A3/A4 复审**（专查上游新不变量是否漏覆盖本单新增路径，以及是否应抽象收口而非散落补 `if`）；
   2. **精简专项或 >1,000 行大单 R2 放行前**：必须对**整 MR 变更文件**跑一次 A0 全量机械盘点（`unused` 须在删完后复跑至 **0 新增不动点**以穿透 `A→B→C` 级联死代码，并人工/脚本辅查跨文件同名函数漂移与高相似重复、重复单测 fixture），清单直喂 A4 裁决，绝不只看“本轮删了多少行没删坏”就放行；
   3. **运维/A0 脚本上线前**：必须用真实 CLI/数据样本（而非纯理想自写 Mock）做异常态干跑并过强模型审阅。
-- **三 Subject 同权收敛**：自动修补覆盖本次 `introduced` 全部 **P0/P1（正确性 + 性能 + 精简去膨胀同步闭环，严禁只修漏洞不删冗余）**；P2/P3 与 `pre_existing` 非 P0 禁进 R2/R3；原则 ≤2 波、封顶 3 波，R1 清零 `introduced` P0/P1 且原生 CI 绿即放行。
+- **三 Subject 同权收敛与 P2/P3 物理锁死**：自动修补覆盖本次 `introduced` 全部 **P0/P1（正确性 + 性能 + 精简去膨胀同步闭环，严禁只修漏洞不删冗余）**；按 `scope` 强制分流——**`scope:small` 直接筛掉全部 P2/P3**（不输出、不展开、不修），**`scope:medium|large` 最多保留 ≤5 条单行 P2/P3 清单供 Owner 过目**；A4 终裁必须落盘 `<out>/verdict.json`（`{"p0", "p1", "blocking"}`），凡 `p0==0 && p1==0 && !blocking` 或 `round>=3`，由 `review_launch.py` 与 `pre_bash_guard.py` 物理锁死 R2/R3 自动续审（含 `orchestration send --to dispatch:<A4>` 后门），仅 Owner 明确点名修改时可用 `ORCA_OWNER_OVERRIDE=1` 放行。原则 ≤2 波、封顶 3 波，R1 清零 `introduced` P0/P1 且原生 CI 绿即放行。
 - **反垃圾补丁**：禁为低概率 P2/P3 叠防御边界补丁和特化边界单测；前轮产生过度防御/膨胀或回归时**优先回退精简**。
 - **待问 Owner 与默认概率过滤纪律**：① **生产环境基本不会触发的极低概率边缘问题**（如非标准入口绕过、人为重复同步历史副本、罕见竞态/符号链接环等），一律按第四节默认概率过滤口径直接筛掉不修，**严禁拿来打扰 Owner 裁决**；② 平台/自动化审查机器人评论线程（`review-bot`/`ai-reviewer` 等）一律自主源码核查后修复或标误判直接关闭，禁请示 Owner；③ 仅缺线上画像（实质影响 P1/P2 判定）或拟砍 Owner 点名核心需求/外部契约时问 Owner，且**必须直接发到对话/Needs you 题干里**（先查 `production-reality-profile.md` 防重复追问），严禁只存本地 scratch 不推送。
 - 放行/结案前清零远端 open 外部或机器评审线程。

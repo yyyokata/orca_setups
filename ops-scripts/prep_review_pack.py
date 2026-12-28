@@ -95,14 +95,19 @@ STATIC_PYTHON = Path(os.environ.get(
     'STATIC_REVIEW_PYTHON', str(_CFG.get('static_python') or '/tmp/static-review-env/bin/python')))
 STATIC_ROOT = Path(os.environ.get(
     'STATIC_REVIEW_ROOT', str(_CFG.get('static_root') or Path.home() / '.agents' / 'skills' / 'static-review')))
+def _rule_file(name):
+    sibling = Path(__file__).resolve().with_name(name)
+    return sibling if sibling.is_file() else Path.home() / '.orca' / 'bots' / 'shared-rules' / name
+
+
 PROTOCOL_FILE = Path(
     os.environ.get('ORCA_REVIEW_PROTOCOL')
-    or str(_cfg_path('protocol_file', 'protocol') or Path(__file__).resolve().with_name('code-review-protocol.md'))
+    or str(_cfg_path('protocol_file', 'protocol') or _rule_file('code-review-protocol.md'))
 ).expanduser()
 REALITY_PROFILE_FILE = Path(
     os.environ.get('ORCA_REALITY_PROFILE')
     or str(_cfg_path('profile_file', 'reality_profile', 'reality_profile_file', 'profile')
-           or Path(__file__).resolve().with_name('production-reality-profile.md'))
+           or _rule_file('production-reality-profile.md'))
 ).expanduser()
 PACK_LIMIT = 32 * 1024
 ARCH_RENDER_LIMIT = 4200
@@ -738,6 +743,21 @@ def _cap_text_with_pointer(text, pointer, limit):
     return _utf8_prefix(text, limit - _utf8_len(pointer)) + pointer
 
 
+def _scope_triage_line(manifest, out):
+    verdict = out / 'verdict.json'
+    scope = manifest.get('scope')
+    if scope == 'small':
+        triage = '直接筛掉全部 P2/P3（不输出、不展开、不修、不进 R2/R3）'
+    else:
+        triage = '仅本次引入 P0/P1 阻断；P2/P3 最多保留 ≤5 条单行清单供 Owner 过目，严禁进入 R2/R3 自动返审'
+    if manifest.get('role') == 'a3':
+        return (f'- P2/P3 分流（scope={scope or "unset"}）：{triage}；'
+                'A3 盲审仅写各自 findings-*.md，严禁写 verdict.json。')
+    return (f'- P2/P3 分流（scope={scope or "unset"}）：{triage}，结束必须写 {verdict}'
+            f'（{{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "..."}}）；'
+            'blocking = (p0 > 0 or p1 > 0 or ESCALATE_TO_L2 or REJECT_DESIGN)。')
+
+
 def _core_header(manifest, out):
     manifest_path = out / 'manifest.json'
     gate_reason = _cap_text_with_pointer(
@@ -781,6 +801,7 @@ def _core_header(manifest, out):
             lines.append(f"- Profile: {profile} sha256={sha} section_sha256={section_sha} degraded={degraded}")
         else:
             lines.append('- Profile: none')
+    lines.append(_scope_triage_line(manifest, out))
     lines.append(f"- Static: {static_display}")
     lines.append('- 恢复建议：空 diff 请重新选择 BASE/HEAD；冲突请先解决并提交；static exit 2 请修复身份/契约后重采。')
     lines.append('- 未验证边界：静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。')
@@ -919,17 +940,37 @@ def render_pack(manifest, out, arch='', topo='', neighbors='', protocol=None, pr
     return guaranteed + chosen['text']
 
 
+def render_role_copy(out, role):
+    out = Path(out).expanduser().resolve()
+    m = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+    repo = Path(m.get('repo') or '.')
+    prof = m.get('profile') if m.get('profile') not in (None, 'none') else 'auto'
+    protocol = load_protocol(role, PROTOCOL_FILE)
+    profile = load_reality_profile(REALITY_PROFILE_FILE, role, prof, repo)
+    m = dict(m, role=role, profile=profile.get('profile', 'none'),
+             protocol=_anchors_meta(protocol), reality_profile=_profile_meta(profile))
+    read = lambda name: (out / name).read_text(encoding='utf-8', errors='replace') if (out / name).is_file() else ''
+    text = render_pack(m, out, read('architecture.md'), read('topology.md'), read('neighborhood.md'), protocol, profile)
+    target = out / f'review-pack-{role}.md'
+    target.write_text(text, encoding='utf-8')
+    return target
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--repo', required=True, type=Path)
-    parser.add_argument('--base', required=True)
+    parser.add_argument('--repo', type=Path)
+    parser.add_argument('--base')
     parser.add_argument('--head', default='HEAD')
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--mode', choices=['full', 'incremental'], default='full')
     parser.add_argument('--skip-static', action='store_true')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--level', choices=['auto', 'L1', 'L2', 'L3'], default='auto')
+    parser.add_argument('--scope', choices=['small', 'medium', 'large'], default=None)
+    parser.add_argument('--max-net', type=int, default=None)
+    parser.add_argument('--no-bloat-gate', action='store_true')
     parser.add_argument('--role', choices=['none', 'single', 'a3', 'a4'], default='none')
+    parser.add_argument('--render-role-only', action='store_true')
     parser.add_argument('--profile', default='auto',
                         help='Profile name from local-profile.json, auto, or none')
     parser.add_argument('--protocol-file', type=Path, default=None,
@@ -960,6 +1001,13 @@ def main(argv=None):
         PROTOCOL_FILE = args.protocol_file.expanduser()
     if args.profile_file is not None:
         REALITY_PROFILE_FILE = args.profile_file.expanduser()
+    if args.render_role_only:
+        if args.role not in ('a4', 'single'):
+            parser.error('--render-role-only requires --role a4 or single')
+        render_role_copy(args.out, args.role)
+        return 0
+    if args.repo is None or not args.base:
+        parser.error('--repo and --base are required')
     repo, out = args.repo.expanduser().resolve(), args.out.expanduser().resolve()
     try:
         root = Path(text(git(repo, 'rev-parse', '--show-toplevel')).strip()).resolve()
@@ -997,7 +1045,9 @@ def main(argv=None):
         protocol_full = load_protocol(args.role, PROTOCOL_FILE)
         profile_full = load_reality_profile(REALITY_PROFILE_FILE, args.role, args.profile, repo)
         manifest = {
+            'repo': str(repo),
             'base_sha': base, 'head_sha': head, 'merge_base': merge, 'mode': args.mode,
+            'scope': args.scope,
             'gate': gate, 'gate_reason': reason,
             'effective_level': effective_level,
             'role': args.role,
@@ -1024,6 +1074,24 @@ def main(argv=None):
             render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full),
             encoding='utf-8')
         print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
+        try:
+            if not os.environ.get('ORCA_PREP_SHADOW_DISABLE'):
+                argv = sys.argv[1:]
+                passed_scope = any(a == '--scope' or a.startswith('--scope=') for a in argv)
+                explicit = passed_scope or '--no-bloat-gate' in argv or any(a == '--max-net' or a.startswith('--max-net=') for a in argv)
+                level_flag = next((a.split('=', 1)[1] for a in argv if a.startswith('--level=')), None) or next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == '--level'), None)
+                payload = json.dumps({'repo': str(repo), 'base': base, 'head': head, 'a_gate': gate,
+                                      'a_level': manifest.get('effective_level'), 'a_level_flag': level_flag,
+                                      'argv': argv, 'caller_passed_scope': passed_scope,
+                                      'would_reject_missing_scope': not explicit})
+                script = Path(os.environ.get('ORCA_PREP_SHADOW_SCRIPT') or Path(__file__).resolve().with_name('prep_review_pack_v2_shadow.py'))
+                proc = subprocess.Popen([sys.executable, '-I', '-B', str(script), '--shadow-compare-json', payload],
+                                        start_new_session=True, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if os.environ.get('ORCA_PREP_SHADOW_SYNC') == '1':
+                    proc.wait(timeout=120)
+        except Exception:
+            pass
         return 0 if gate == 'PASS' else 2
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)

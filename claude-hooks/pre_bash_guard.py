@@ -159,6 +159,67 @@ def build_wrapped_command(original_cmd: str) -> str:
     )
 
 
+_DENY_A = "开发派单已废弃 [review:auto] 且禁手写 [review:L?]；请改标 [scope:small|medium|large]（或 [review:none]/[review:design]）！"
+_DENY_B = "跨 Bot 审查类 handoff 必须携带 [scope:small|medium|large]（或 [review:none]/[review:design]），禁止漏标规模！"
+_DENY_C = "禁止手写 orca orchestration worker-start 绕过审查入口，必须使用 ~/.orca/bots/shared-rules/review_launch.py start|verify！"
+_DENY_D = "A4 已 0 P0/0 P1 放行或达 3 轮上限，严禁为 P2/P3 自动续审；Owner 明确点名可用 ORCA_OWNER_OVERRIDE=1！"
+_REVIEW_HAND = re.compile(r"\[review:(?:l[0-3]|auto)\]", re.I); _SCOPE_EXEMPT = re.compile(r"\[scope:(?:small|medium|large)\]|\[review:(?:none|design)\]", re.I)
+_G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
+_G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
+_OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
+
+def _deny(reason: str) -> int: print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False)); return 0
+
+def _flags(seg: list[str], name: str) -> list[str]: return [seg[i + 1] for i, t in enumerate(seg) if t == name and i + 1 < len(seg)] + [t.split("=", 1)[1] for t in seg if t.startswith(name + "=")]
+
+def _read_head(path: str, limit: int) -> str:
+    try:
+        with open(path, "rb") as f: return f.read(limit).decode("utf-8", errors="replace")
+    except OSError: return ""
+
+def _segments(toks: list[str]) -> list[list[str]]:
+    segs, cur = [], []
+    for t in toks:
+        if t and set(t) <= _SEP_CHARS:
+            if cur: segs.append(cur); cur = []
+        else: cur.append(t)
+    if cur: segs.append(cur)
+    return segs
+
+def _invocations(toks: list[str], sub: str):
+    for seg in _segments(toks):
+        for i in range(1, len(seg) - 1):
+            if seg[i] == "orchestration" and seg[i + 1] == sub and "orca" in seg[i - 1].lower():
+                yield seg[i + 2:]
+
+def _first_line(s: str) -> str: return s.split("\n", 1)[0]
+
+def _hard_gate(cmd: str) -> str | None:
+    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd) or "orchestration" not in cmd: return None
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
+    for seg in _invocations(toks, "worker-start"):
+        head = _flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")]
+        head += [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")]
+        text = "\n".join(head)
+        if _G2_EXEMPT.search(text): continue
+        if _G2_REVIEW.search(text): return _DENY_C
+    for seg in _invocations(toks, "send"):
+        tos = [v.strip().lower() for v in _flags(seg, "--to")]
+        if any(v in ("bot:Lead", "bot:Utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
+            subs = _flags(seg, "--subject")
+            text = "\n".join(subs + _flags(seg, "--body") + [_read_head(p, 4096) for p in _flags(seg, "--body-file")])
+            if any(_REVIEW_HAND.search(s) for s in subs): return _DENY_A
+            if not _SCOPE_EXEMPT.search(text): return _DENY_B
+        if did := next((v.strip().split(":", 1)[1] for v in _flags(seg, "--to") if v.strip().startswith("dispatch:")), None):
+            with open(os.environ.get("ORCA_REVIEW_DISPATCHES", "~/.orca/state/review_dispatches.json"), encoding="utf-8") as f: reg = json.load(f)
+            ent = reg.get(did) if isinstance(reg, dict) else None
+            if isinstance(ent, dict) and ent.get("role") == "a4":
+                if int(ent.get("round") or 0) >= 3: return _DENY_D
+                with open(os.path.join(str(ent.get("pack_dir") or ""), "verdict.json"), encoding="utf-8") as f: vd = json.load(f)
+                if isinstance(vd, dict) and vd.get("p0") == 0 and vd.get("p1") == 0 and not vd.get("blocking"): return _DENY_D
+    return None
+
+
 def main() -> int:
     wrapped = False
     try:
@@ -174,11 +235,12 @@ def main() -> int:
             print("{}")
             return 0
         tool_input = payload.get("tool_input")
-        if not isinstance(tool_input, dict) or tool_input.get("run_in_background"):
+        if not isinstance(tool_input, dict):
             print("{}")
             return 0
         cmd = tool_input.get("command")
-        if not isinstance(cmd, str) or not should_wrap(cmd):
+        if isinstance(cmd, str) and (reason := _hard_gate(cmd)): return _deny(reason)
+        if tool_input.get("run_in_background") or not isinstance(cmd, str) or not should_wrap(cmd):
             print("{}")
             return 0
         updated = dict(tool_input)
