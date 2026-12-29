@@ -109,6 +109,7 @@ AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
 BROADCAST_TITLE_MARKER = "全队事务播报"
 DAILY_REVIEW_TITLE_MARKER = "每日全天效率与质量复盘"
 BROADCAST_MIN_PROTECT_MS = 2 * 60 * 60 * 1000
+BROADCAST_UNREAD_MAX_PROTECT_MS = 6 * 60 * 60 * 1000
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> zombie classification / auto-settle
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 HOME_AUTO_RESET_BYTES = 6 * 1024 * 1024
@@ -983,7 +984,9 @@ def classify_bot_chats(
                 meta = (broadcast_meta or {}).get(cid) or {}
                 last_out = max(int(raw_act), int(meta["lastOutputAtMs"]) if _is_positive_number(meta.get("lastOutputAtMs")) else 0)
                 created_ms = int(meta.get("createdAtMs") or c.get("createdAt") or 0)
-                guard_reason = ("broadcast_meta_unavailable" if broadcast_guard_fail_closed else "broadcast_unread" if meta.get("unread") is True or c.get("unread") is True else
+                is_unread = meta.get("unread") is True or c.get("unread") is True
+                unread_guard = is_unread and now_ms - max(created_ms, last_out) < BROADCAST_UNREAD_MAX_PROTECT_MS
+                guard_reason = ("broadcast_meta_unavailable" if broadcast_guard_fail_closed else "broadcast_unread" if unread_guard else
                     "broadcast_created_under_2h" if created_ms > 0 and now_ms - created_ms < BROADCAST_MIN_PROTECT_MS else "broadcast_output_under_2h" if now_ms - last_out < BROADCAST_MIN_PROTECT_MS else None)
             if guard_reason is None: close_rule = "rule1_old_periodic_run"
         elif cid in inactive_or_oneshot_run_ids:
@@ -1229,6 +1232,7 @@ def reconcile_refused_chats(
     now_ms: int,
     *,
     parsed_close: tuple[set[str], dict[str, dict[str, Any]]] | None = None,
+    blocker_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Single refused reconciliation used by reminder admission, diagnostics and persistence."""
     closed_ids, refused_entries = parsed_close if parsed_close is not None else parse_close_results(bot_plans)
@@ -1249,6 +1253,15 @@ def reconcile_refused_chats(
             "reason": str(info.get("reason") or prev_entry.get("reason") or "unknown"),
             "title": str(info.get("title") or prev_entry.get("title") or ""),
         }
+    if isinstance(blocker_snapshot, dict):
+        for cid, entry in list(next_refused.items()):
+            if cid in refused_entries:
+                continue
+            bot = str((entry or {}).get("bot") or "")
+            if bot in failed_bots or bot not in (bot_plans or {}):
+                continue
+            if classify_zombie_blocker(cid, blocker_snapshot)["category"] == "clear":
+                next_refused.pop(cid, None)
     return next_refused
 
 
@@ -1504,7 +1517,7 @@ def _default_session_meta_resolver(session_db_path: str | None = None) -> Callab
     return resolve
 
 
-def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session_db_path: str | None = None) -> dict[str, Any] | None:
+def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session_db_path: str | None = None, profile_db_path: str | None = None) -> dict[str, Any] | None:
     """Single read-only DB snapshot for zombie classification and Home safety checks."""
     odb, adb = orch_db_path or ORCHESTRATION_DB, session_db_path or AGENT_SESSION_DB
     if not (os.path.isfile(odb) and os.path.isfile(adb)): return None
@@ -1524,7 +1537,7 @@ def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session
         "for(const r of odb.prepare('SELECT id, coordinator_orca_session_id c, coordinator_handle h FROM runs').all()){"
         "  if(r.c) runToCoord[String(r.id)]=String(r.c).toLowerCase();"
         "  else if(!r.h) detachedRuns[String(r.id)]=1;}"
-        "const openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
+        "const openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, m.read mread, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
         "const openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
         "const activeDc=odb.prepare(\"SELECT r.coordinator_orca_session_id c, count(*) n FROM dispatch_contexts d JOIN runs r ON r.id=d.run_id WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id\").all();"
         "const unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();"
@@ -1548,6 +1561,16 @@ def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session
                         if bid: active_bots[bid] = str(bobj.get("name") or entry)
                     except Exception: pass
             data["activeBotIds"] = active_bots
+            prof_db = profile_db_path or PROFILE_STATE_DB
+            if os.path.isfile(prof_db):
+                try:
+                    prows = _sqlite_rows(prof_db, "SELECT payload FROM profile_state_documents WHERE domain='bots'")
+                    if prows:
+                        blist = json.loads(prows[0][0])
+                        if isinstance(blist, list):
+                            data["pausedBotIds"] = sorted(str(b.get("id") or "").strip() for b in blist if isinstance(b, dict) and b.get("paused") is True and b.get("id"))
+                except Exception:
+                    pass
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -1580,6 +1603,7 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
         return {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "outboundOpenReqs": [], "taskIds": []}
     cid, live, r2c = str(chat_id or "").strip().lower(), snapshot.get("liveSessions") or {}, snapshot.get("runToCoord") or {}
     active_bots = snapshot.get("activeBotIds") if isinstance(snapshot.get("activeBotIds"), dict) else {}
+    paused_bots = {str(x).strip() for x in (snapshot.get("pausedBotIds") or []) if str(x).strip()}
     active_dc = sum(int(x.get("n") or 0) for x in (snapshot.get("activeDc") or []) if str(x.get("c") or "").lower() == cid)
     tasks = [str(t.get("id") or "") for t in (snapshot.get("openTasks") or []) if str(t.get("c") or "").lower() == cid and t.get("id")]
     replyable_msgs, replyable_owners, decomm_reqs, virtual_reqs, outbound_open = [], [], [], [], []
@@ -1592,10 +1616,12 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
         if not to_bot_name and q.get("brec"):
             try: to_bot_name = str(json.loads(q["brec"]).get("toBotName") or "")
             except Exception: pass
-        if tbi and active_bots and tbi not in active_bots:
+        if tbi and ((active_bots and tbi not in active_bots) or tbi in paused_bots):
             decomm_reqs.append({"messageId": mid, "toBotId": tbi, "toBotName": to_bot_name or "unknown"})
             continue
         if tsid == cid:
+            if q.get("mread") in (1, "1", True):
+                continue
             if fsid and fsid in live:
                 replyable_msgs.append(mid)
                 if tbi: replyable_owners.append({"messageId": mid, "toBotId": tbi, "toBotName": to_bot_name})
@@ -1950,7 +1976,7 @@ def execute_cleanup(
 
     # 4. Classify, settle >24h replyable zombies (skipping unreplyable/fenced retries), and close in batches of <=100
     blocker_snapshot = load_orchestration_blocker_snapshot(
-        orch_db_path=orch_db_path, session_db_path=session_db_path
+        orch_db_path=orch_db_path, session_db_path=session_db_path, profile_db_path=profile_db_path
     )
     zombie_diagnostics: list[dict[str, Any]] = []
     seen_diag_ids: set[str] = set()
@@ -2056,6 +2082,7 @@ def execute_cleanup(
         failed_bots,
         now_ts_ms,
         parsed_close=parsed_close,
+        blocker_snapshot=blocker_snapshot,
     )
     next_owner = reconcile_owner_participated_chats(
         state_obj, summary["bots"], bot_chats_map, failed_bots, parsed_close[0]

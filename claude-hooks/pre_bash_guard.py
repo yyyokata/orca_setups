@@ -23,6 +23,9 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import sqlite3
+import subprocess
 import sys
 import time
 
@@ -179,12 +182,41 @@ _REVIEW_HAND = re.compile(r"\[review:(?:l[0-3]|auto)\]", re.I); _SCOPE_EXEMPT = 
 _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
 _OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
-_A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "enforce"
+_A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "enforce"; _A12_EXPECTED_MODEL = "provider-primary/fast-model[1m]"
+_SED_RANGE_RE = re.compile(r"^\d+(?:,(?:\d+|\$))?p(?:;\d+(?:,(?:\d+|\$))?p)*$")
+_READONLY_PROGS = {"cd", "pwd", "echo", "printf", "ls", "wc", "stat", "true", "cat", "nl", "head", "tail", "sed"}
+_HEAD_TAIL = {"head", "tail"}
+_CTRL_KEYWORDS = {"for", "while", "until", "if", "case"}
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HOME_ALLOW_RE = re.compile(r"extract_handoff_card\.py|\bbot\s+(?:new-chat|memory|work\s+list|item\b)|\borchestration\s+reply\b|handoff-cards/|/memory/", re.I)
+_HOME_BYTES = 8 * 1024 * 1024
+_ACTIVE_DC_JS = (
+    "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});"
+    "try{db.exec('PRAGMA busy_timeout=1000');"
+    "const r=db.prepare(\"SELECT count(*) c FROM dispatch_contexts d JOIN runs u ON u.id=d.run_id "
+    "WHERE lower(u.coordinator_orca_session_id)=lower(?) AND d.status IN ('pending','dispatched')\").get(process.argv[2]);"
+    "console.log(r?r.c:0);}finally{db.close();}"
+)
+_SHADOW_REASONS = {
+    "home_reset_gate": "Home 对话已超限（>=8MB 或 >=2 次压缩）且无在途 Worker，请先落盘交接卡并立刻执行 `orca bot new-chat`！",
+    "bash_pure_read_gate": "纯文件读取（sed -n 区间 / 单文件 cat）请改用原生 Read(file_path, offset, limit)，避免走 Bash 包装开销！",
+    "a1_a2_model_route": _DENY_E,
+}
 
-def _deny(reason: str, logged: bool = False) -> int:
-    if not logged: _tel("deny")
+def _deny(reason: str, extra: dict | None = None) -> int:
+    if extra: _tel("enforce_block" if extra.get("mode") == "ENFORCE" else "deny", 0, 2, **extra)
+    else: _tel("deny")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False))
     return 0
+
+def _gate_mode(rule: str, default: str = "SHADOW") -> str:
+    try:
+        with open(os.environ.get("ORCA_GUARD_ENFORCE_CONFIG") or os.path.expanduser("~/.orca/state/guard_enforce.json"), encoding="utf-8") as f:
+            v = json.load(f).get(rule)
+        if v is True or (isinstance(v, str) and v.strip().upper() == "ENFORCE"): return "ENFORCE"
+        if v is False or (isinstance(v, str) and v.strip().upper() == "SHADOW"): return "SHADOW"
+    except Exception: pass
+    return default
 
 def _load_json(path: str) -> dict:
     try:
@@ -218,26 +250,176 @@ def _first_line(s: str) -> str: return s.split("\n", 1)[0]
 
 def _head(seg: list[str]) -> str: return "\n".join(_flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")] + [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")])
 
+def _save_cache(cp: str, cache: dict) -> None:
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(cp, "w", encoding="utf-8") as f: json.dump(cache, f)
+    except Exception: pass
+
+def _home_over_limit_idle(payload: dict) -> str | None:
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
+    if not sid: return None
+    root = os.path.realpath(os.path.expanduser(os.environ.get("ORCA_ROOT") or "~/.orca"))
+    bots_dir, adb = os.path.join(root, "bots") + os.sep, os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(root, "agent-session-domain.db")
+    tp = str(payload.get("transcript_path") or "").strip()
+    if not (os.path.isfile(adb) and tp and os.path.isfile(tp)): return None
+    try:
+        con = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=0.5)
+        try: row = con.execute("SELECT json_extract(record_json,'$.conversationName'),json_extract(record_json,'$.launchDirectory') FROM agent_session_records WHERE session_id IN (?,?) LIMIT 1", (sid, sid.lower())).fetchone()
+        finally: con.close()
+        if not row or str(row[0] or "") != "Home" or not os.path.realpath(str(row[1] or "")).startswith(bots_dir): return None
+        st = os.stat(tp); sz = st.st_size
+    except Exception: return None
+    cp = os.path.join(OUT_DIR, f".pbg_home_{re.sub(r'[^a-zA-Z0-9_-]', '', sid)[:40] or 'x'}.json")
+    try: cache = json.load(open(cp, encoding="utf-8"))
+    except Exception: cache = {}
+    dirty, compacts = False, 0
+    if sz < _HOME_BYTES:
+        if cache.get("p") == tp and cache.get("sz") == sz and cache.get("mt") == st.st_mtime_ns: compacts = int(cache.get("c") or 0)
+        else:
+            try:
+                with open(tp, "rb") as f:
+                    for ln in f:
+                        if b'"compact_boundary"' in ln and b'"subtype"' in ln:
+                            try:
+                                if (o := json.loads(ln)) and isinstance(o, dict) and o.get("subtype") == "compact_boundary": compacts += 1
+                            except Exception: pass
+            except OSError: return None
+            cache.update({"p": tp, "sz": sz, "mt": st.st_mtime_ns, "c": compacts}); dirty = True
+        if compacts < 2:
+            if dirty: _save_cache(cp, cache)
+            return None
+    odb = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.join(root, "orchestration.db")
+    if os.path.isfile(odb):
+        try: omt, now = os.stat(odb).st_mtime_ns, time.time()
+        except OSError: return None
+        if cache.get("omt") == omt and now - float(cache.get("ots") or 0) < 15.0: dc = int(cache.get("dc") or 0)
+        else:
+            nb = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/lib/node/bin/node")
+            try:
+                p = subprocess.run([nb, "-e", _ACTIVE_DC_JS, odb, sid], capture_output=True, text=True, timeout=1.5)
+                if p.returncode != 0: return None
+                dc = int((p.stdout or "1").strip() or "1"); cache.update({"omt": omt, "ots": now, "dc": dc}); dirty = True
+            except Exception: return None
+        if dc > 0:
+            if dirty: _save_cache(cp, cache)
+            return None
+    if dirty: _save_cache(cp, cache)
+    return f"home_size={sz/(1024*1024):.1f}MB" if sz >= _HOME_BYTES else f"home_size={sz/(1024*1024):.1f}MB,compacts={compacts}"
+
+def _preclean_cmd(cmd: str) -> str | None:
+    if "<<" in cmd or "$(" in cmd or "`" in cmd or "\x00" in cmd: return None
+    out, i, n, q = [], 0, len(cmd), ""
+    while i < n:
+        c = cmd[i]
+        if q:
+            out.append(c)
+            if c == "\\" and q == '"' and i + 1 < n: out.append(cmd[i + 1]); i += 2; continue
+            if c == q: q = ""
+            i += 1; continue
+        if c in "'\"": q = c; out.append(c); i += 1; continue
+        if c == ">":
+            m = re.match(r">(?:/dev/null(?![0-9A-Za-z_/])|&1(?![0-9A-Za-z_]))", cmd[i:]) if out and out[-1] == "2" and (len(out) == 1 or out[-2] in " \t\r\n") else None
+            if not m: return None
+            out.pop(); out.append(" "); i += m.end(); continue
+        out.append(c); i += 1
+    return "".join(out)
+def _is_plain_path(p: str) -> bool: return bool(p) and p != "-" and not p.startswith(("-", "/dev/")) and not any(ch in p for ch in "*?[<>()\n")
+def _split_args(toks: list[str]) -> tuple[list[str], list[str]]:
+    return [t for t in toks[1:] if t.startswith("-") and t != "-"], [t for t in toks[1:] if not (t.startswith("-") and t != "-")]
+def _sed_args(toks: list[str], need_file: bool = True) -> tuple[str, str] | None:
+    flags, rest = _split_args(toks)
+    if "-n" not in flags or any(f not in ("-n", "-e") for f in flags): return None
+    if need_file: return (rest[0], rest[1]) if len(rest) == 2 and _SED_RANGE_RE.match(rest[0]) and _is_plain_path(rest[1]) else None
+    return (rest[0], "") if len(rest) == 1 and _SED_RANGE_RE.match(rest[0]) else None
+def _reader_file(toks: list[str]) -> str | None:
+    flags, rest = _split_args(toks)
+    return None if os.path.basename(toks[0]) == "cat" and any(f not in ("-n", "-b") for f in flags) else (rest[0] if len(rest) == 1 and _is_plain_path(rest[0]) else None)
+def _match_sed_stmt(stages: list[list[str]]) -> str | None:
+    if not stages or any(not st for st in stages): return None
+    p0 = os.path.basename(stages[0][0])
+    if len(stages) == 1: return f"sed -n {sa[0]} {sa[1]}" if p0 == "sed" and (sa := _sed_args(stages[0])) else None
+    if p0 == "sed": return f"sed -n {sa[0]} {sa[1]}" if (sa := _sed_args(stages[0])) and all(os.path.basename(st[0]) in _HEAD_TAIL for st in stages[1:]) else None
+    if p0 in ("nl", "cat") and len(stages) in (2, 3) and os.path.basename(stages[1][0]) == "sed":
+        rf, sa = _reader_file(stages[0]), _sed_args(stages[1], need_file=False)
+        if rf and sa and (len(stages) == 2 or os.path.basename(stages[2][0]) in _HEAD_TAIL): return f"sed -n {sa[0]} {rf}"
+    return None
+def _classify_stmt(stages: list[list[str]]) -> tuple[str, str]:
+    norm = []
+    for st in stages:
+        i = next((j for j, t in enumerate(st) if not _ASSIGN_RE.match(t)), len(st))
+        if i < len(st) and st[i] in _CTRL_KEYWORDS: return "reject", ""
+        norm.append(st[i:])
+    if any(st and (os.path.basename(st[0]) == "tee" or (os.path.basename(st[0]) == "sed" and any(a == "--in-place" or a.startswith("--in-place=") or (a.startswith("-") and not a.startswith("--") and "i" in a[1:]) for a in st[1:]))) for st in norm): return "reject", ""
+    if all(not st for st in norm): return "readonly", ""
+    if len(norm) == 1 and os.path.basename(norm[0][0]) == "cat" and (rf := _reader_file(norm[0])): return "pure_cat_read", f"cat {rf}"
+    if s := _match_sed_stmt(norm): return "pure_sed_read", s
+    return ("readonly", "") if all((not st) or os.path.basename(st[0]) in _READONLY_PROGS for st in norm) else ("other", "")
+def _check_pure_read(cmd: str) -> str | None:
+    try:
+        s = _preclean_cmd(cmd.strip())
+        if not s: return None
+        lex = shlex.shlex(s, posix=True, punctuation_chars=";&|\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
+        stmts, stages, cur = [], [], []
+        for t in list(lex):
+            if t == "|":
+                if not cur: return None
+                stages.append(cur); cur = []
+            elif t in ("&&", "||", ";", "\n"):
+                if cur: stages.append(cur); cur = []
+                if stages: stmts.append(stages); stages = []
+            elif t and set(t) <= set(";&|\n"): return None
+            else: cur.append(t)
+        if cur: stages.append(cur)
+        if stages: stmts.append(stages)
+        kinds = [_classify_stmt(st) for st in stmts]
+        if len(kinds) == 1: return kinds[0][1] if kinds[0][0] in ("pure_sed_read", "pure_cat_read") else None
+        return next((d for k, d in kinds if k == "pure_sed_read"), None) if all(k in ("pure_sed_read", "pure_cat_read", "readonly") for k, _ in kinds) and any(k == "pure_sed_read" for k, _ in kinds) else None
+    except Exception:
+        return None
+
+def _a12_mode() -> str:
+    m = os.environ.get("ORCA_A1A2_GUARD_MODE", "").strip().lower()
+    if m in ("shadow", "enforce"): return "ENFORCE" if m == "enforce" else "SHADOW"
+    return _gate_mode("a1_a2_model_route", DEFAULT_A12_MODE).upper()
+
+def _a12_hit(seg: list[str]) -> str | None:
+    models, efforts, head = _flags(seg, "--model"), _flags(seg, "--effort"), _head(seg)
+    if _A12_RE.search(head) and not _A34_RE.search(head) and not ("--retry-of" in seg and not models and not efforts):
+        if models != [_A12_EXPECTED_MODEL] or [e.lower() for e in efforts] != ["max"]:
+            return f"A1/A2 model={','.join(models) or '<missing>'} effort={','.join(efforts) or '<missing>'}"
+    if any("deepseek" in m.lower() for m in models) and [e.lower() for e in efforts] != ["max"]:
+        return f"deepseek_without_max model={','.join(models)} effort={','.join(efforts) or '<missing>'}"
+    return None
+
+def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
+    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd): return None
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
+    hits: list[tuple[str, str]] = []
+    if not _HOME_ALLOW_RE.search(cmd) and (d := _home_over_limit_idle(payload)): hits.append(("home_reset_gate", d))
+    if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
+    if "orchestration" in cmd and "worker-start" in cmd:
+        try:
+            nlex = shlex.shlex(re.sub(r"\\\r?\n", " ", cmd), posix=True, punctuation_chars="();<>|&\n"); nlex.whitespace = " \t\r"; nlex.whitespace_split = True; nlex.commenters = ""
+            for seg in _invocations(list(nlex), "worker-start"):
+                if "--help" in seg or "-h" in seg or "--terminal" in seg: continue
+                if d := _a12_hit(seg): hits.append(("a1_a2_model_route", d)); break
+        except Exception: pass
+    for rule, detail in hits:
+        mode = _a12_mode() if rule == "a1_a2_model_route" else _gate_mode(rule)
+        extra = {"rule": rule, "mode": mode, "would_block": True, "session_id": sid, "detail": detail[:160]}
+        if mode == "ENFORCE": return _SHADOW_REASONS[rule], extra
+        _tel("shadow_hit", 0, 0, **extra)
+    return None
+
 def _hard_gate(cmd: str) -> str | None:
     if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd) or "orchestration" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
-    nlex = shlex.shlex(re.sub(r"\\\r?\n", " ", cmd), posix=True, punctuation_chars="();<>|&\n"); nlex.whitespace = " \t\r"; nlex.whitespace_split = True; nlex.commenters = ""; ntoks = list(nlex)
     for seg in _invocations(toks, "worker-start"):
         if "--help" in seg or "-h" in seg: continue
         text = _head(seg)
         if _G2_EXEMPT.search(text): continue
         if _G2_REVIEW.search(text): return _DENY_C
-    for seg in _invocations(ntoks, "worker-start"):
-        if "--help" in seg or "-h" in seg or "--terminal" in seg: continue
-        text = _head(seg)
-        if _A12_RE.search(text) and not _A34_RE.search(text):
-            if not ("--retry-of" in seg and not _flags(seg, "--model") and not _flags(seg, "--effort")):
-                if _flags(seg, "--model") != ["provider-primary/fast-model[1m]"] or [e.lower() for e in _flags(seg, "--effort")] != ["max"]:
-                    m = os.environ.get("ORCA_A1A2_GUARD_MODE", DEFAULT_A12_MODE).strip().lower(); mode = m if m in ("shadow", "enforce") else DEFAULT_A12_MODE
-                    if mode == "shadow":
-                        _tel("shadow_hit", rule="a1_a2_model_route", mode="shadow")
-                    else:
-                        _tel("deny", rule="a1_a2_model_route", mode="enforce"); return _DENY_E
     for seg in _invocations(toks, "send"):
         tos = [v.strip().lower() for v in _flags(seg, "--to")]
         if any(v in ("bot:Lead", "bot:Utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
@@ -274,9 +456,13 @@ def main() -> int:
             print("{}")
             return 0
         cmd = tool_input.get("command")
-        if isinstance(cmd, str) and (reason := _hard_gate(cmd)):
-            tel_done = True
-            return _deny(reason, reason == _DENY_E)
+        if isinstance(cmd, str):
+            if reason := _hard_gate(cmd):
+                tel_done = True
+                return _deny(reason)
+            if hit := _shadow_gates(cmd, payload):
+                tel_done = True
+                return _deny(hit[0], hit[1])
         if tool_input.get("run_in_background") or not isinstance(cmd, str) or not should_wrap(cmd):
             print("{}")
             return 0
