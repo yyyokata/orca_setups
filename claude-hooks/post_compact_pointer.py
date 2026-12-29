@@ -102,11 +102,225 @@ def _is_home_carryover_only(transcript_path: str) -> bool:
         return False
 
 
+_TAG_LINE_RE = re.compile(r"^(?:\s*\[[^\]\n]+\])+\s*$")
+_TAG_LEAD_RE = re.compile(r"^(?:\s*\[[^\]\n]+\])+\s*")
+_CONT_RE = re.compile(r"^\s*This session is being continued from a previous conversation", re.I)
+_META_PREFIXES = (
+    "Base directory for this skill:",
+    "Reload of /",
+    "Skill /",
+    "# Update Config Skill",
+    "[Orca sent this automation run",
+    "[Orca rules update:",
+    "<task-notification>",
+)
+_FROM_HEAD_RE = re.compile(r"^\s*(?:────|----)\s+From: .*?\(([^()\n]+)\)\s*(?:────|----)\s*", re.I)
+_WORKER_PREAMBLE = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker."
+_QUOTED_LINE_RE = re.compile(r"^\s*>", re.M)
+_INJECT_LINE_RE = re.compile(r"^\s*(?:\[Your [^\n]*|\[Orca:[^\n]*|\[perf-skill-route\][^\n]*|──── From:[^\n]*)$", re.M)
+_FENCE_RE = re.compile(r"```.*?```", re.S)
+_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+# High-confidence structured review / final-verdict / retro / governance markers only.
+# Generic task verbs must not be used here: they appear in ordinary Skill requests.
+_TASK_REJECT_RE = re.compile(
+    r"\[review:\s*(?:l[0-3]?|design|auto)\s*\]"
+    r"|\baction:\s*a[34]\b"
+    r"|\brole:\s*a[34]\b"
+    r"|final[- ]?review|review\s*pack|纯只读|只读(?:审查|核查|诊断|源码|根因|轻量|复核|对照|方案)"
+    r"|最终裁决|盲审|终裁|独立审查|审查报告|评审人收口|最终核验|裁定|强审|裁决|审查|审阅|复核|评审|评审人"
+    r"|复盘|每日全天效率|整改|审计|抽查|回溯|归零|窄修|治理|收口|结项|基线重建|Rollover|清零"
+    r"|续接|重启后|重启完成|精确一次|止损关闭|整单止损",
+    re.I,
+)
+_TASK_TAG_RE = re.compile(r"\[(?:scope|tier|action|review|role|bucket|m)\s*:[^\]\n]*\]", re.I)
+_REVIEW_NONE_RE = re.compile(r"\[review:\s*none\s*\]", re.I)
+_LOAD_REQUEST_RE = re.compile(
+    r"(?:执行|完成|进行|做|跑)[^\n]{0,80}(?:实机压测|对称(?:压测|[46四六]\s*臂)|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])|实测|采集|清场)"
+    r"|机械执行|数据采集|实机压测|远端压测|对称压测|对称\s*[46四六]\s*臂"
+    r"|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])",
+    re.I,
+)
+_PERF_STRONG_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])L20(?![A-Za-z0-9_])"
+    r"|GPU\s*(?:[4-9]|1[0-9])(?![0-9])"
+    r"|bench_runner"
+    r"|jump-remote-session|jump_session\.py"
+    r"|serving-performance"
+    r"|实机压测|远端压测|实机实测|远端实测|实机采集|远端采集"
+    r"|对称\s*(?:压测|[46四六]\s*臂)"
+    r"|(?:[46四六]\s*臂|ABBA|ABCCBA)[^\n]{0,30}(?:实测|压测|采集|清场)"
+    r"|(?:实测|压测|采集|清场)[^\n]{0,30}(?:[46四六]\s*臂|ABBA|ABCCBA)"
+    r"|nsys|火焰图",
+    re.I,
+)
+_SERVING_PERF_EXTRA_RE = re.compile(r"压测[^\n]{0,80}(?:qps|p99|吞吐|profiler)", re.I)
+_LOCAL_SERVING_RE = re.compile(
+    r"local-debug-helper|开发机起服|nova_serving_toolbox|构建\s*Snapshot|推理部署"
+    r"|部署(?:推理|服务)|起服(?:部署|实测|压测)",
+    re.I,
+)
+_BENCH_RUNNER_PATH = "~/Workspace/performance/common/tools/bench_runner.py"
+
+
+
+def _strip_quoted(text: str) -> str:
+    text = _REMINDER_RE.sub(" ", text)
+    text = _FENCE_RE.sub(" ", text)
+    text = _INJECT_LINE_RE.sub(" ", text)
+    lines = [ln for ln in text.splitlines() if not _QUOTED_LINE_RE.match(ln)]
+    return "\n".join(lines)
+
+
+def _title_zone(text: str) -> tuple[str, str]:
+    """Return (reject_zone, intent_zone) from already quote/injection-cleaned text."""
+    lines = text.splitlines()
+    reject_lines, intent_lines = [], []
+    seen_content = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            if seen_content:
+                break
+            continue
+        if _TAG_LINE_RE.match(line):
+            reject_lines.append(line)
+            continue
+        stripped = _TAG_LEAD_RE.sub("", line).strip()
+        if not stripped:
+            reject_lines.append(line)
+            continue
+        reject_lines.append(line)
+        intent_lines.append(stripped)
+        seen_content = True
+        if len("\n".join(intent_lines)) > 900:
+            break
+    return "\n".join(reject_lines).strip(), "\n".join(intent_lines).strip()
+
+
+def _first_content_line(rz: str) -> str:
+    for raw in rz.splitlines():
+        line = _TAG_LEAD_RE.sub("", raw.strip()).strip()
+        if not line or line.rstrip("：:") in ("任务", "目标", "Task"):
+            continue
+        return line
+    return ""
+
+
+def _tagged_skill_allowed(name: str, first_content: str) -> bool:
+    if not first_content:
+        return False
+    if name == "serving-performance":
+        return bool(_LOAD_REQUEST_RE.search(first_content))
+    if name == "local-debug-helper":
+        head = first_content.lower()
+        return bool(_LOCAL_SERVING_RE.search(first_content)) or (
+            "mps" in head and "numa" in head and "component-a" in head
+        )
+    rx = next(r for n, r in SKILL_RES if n == name)
+    extra = (
+        name == "metrics-guide"
+        and re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", first_content.lower())
+        and "模型" in first_content
+    )
+    if not (extra or rx.search(first_content)):
+        return False
+    return name != "perf_platform-cli" or not _perf_platformPERF_RE.search(first_content)
+
+
+def _actionable_prompt(prompt: str) -> tuple[str, str] | None:
+    """Return (reject_zone, intent_text) for actionable entries; ignore history/injections/meta."""
+    if not isinstance(prompt, str):
+        return None
+    text = prompt.strip()
+    if not text or _CONT_RE.match(text):
+        return None
+    if text.startswith(_META_PREFIXES):
+        return None
+    if _WORKER_PREAMBLE in text and "=== TASK ===" in text:
+        task = text.split("=== TASK ===", 1)[1].strip()
+        if not task:
+            return None
+        clean = _strip_quoted(task)
+        if not clean.strip():
+            return None
+        rz, iz = _title_zone(clean)
+        return rz, "".join((iz + "\n" + clean)[:4000])
+    stripped = _strip_prompt_preambles(text)
+    if not stripped:
+        return None
+    if _WORKER_PREAMBLE in stripped and "=== TASK ===" in stripped:
+        task = stripped.split("=== TASK ===", 1)[1].strip()
+        if not task:
+            return None
+        clean = _strip_quoted(task)
+        if not clean.strip():
+            return None
+        rz, iz = _title_zone(clean)
+        return rz, "".join((iz + "\n" + clean)[:4000])
+    fm = _FROM_HEAD_RE.match(stripped)
+    if fm:
+        mtype = fm.group(1).strip().lower()
+        if mtype != "handoff":
+            return None
+        body = stripped[fm.end():].strip()
+        if body.lower().startswith("subject:"):
+            body = body.split(":", 1)[1].lstrip()
+        body = body.lstrip()
+        clean = _strip_quoted(body)
+        if not clean.strip():
+            return None
+        rz, iz = _title_zone(clean)
+        return rz, "".join((iz + "\n" + clean)[:4000])
+    clean = _strip_quoted(stripped)
+    if not clean.strip():
+        return None
+    rz, iz = _title_zone(clean)
+    return rz, "".join((iz + "\n" + clean)[:4000])
+
+
 def _match_skills(prompt: str) -> list[str]:
-    low = prompt.lower(); extra = {
-        "local-debug-helper": "mps" in low and "numa" in low and "component-a" in low, "serving-performance": "压测" in prompt and any(k in low for k in ("qps", "p99", "吞吐", "nsys", "profiler")),
-        "metrics-guide": re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", low) and "模型" in prompt}
-    return [n for n, rx in SKILL_RES if (extra.get(n) or rx.search(prompt)) and (n != "perf_platform-cli" or not _perf_platformPERF_RE.search(prompt))]
+    ap = _actionable_prompt(prompt)
+    if not ap:
+        return []
+    rz, intent = ap
+    if _TASK_REJECT_RE.search(rz):
+        return []
+    hit_perf = bool(_PERF_STRONG_RE.search(intent)) or bool(_SERVING_PERF_EXTRA_RE.search(intent))
+    head = intent[: len(rz) + 1200] if rz else intent[:1200]
+    hit_local = bool(_LOCAL_SERVING_RE.search(intent)) or (
+        "mps" in head.lower() and "numa" in head.lower() and "component-a" in head.lower()
+    )
+    hits = []
+    for n, rx in SKILL_RES:
+        if n == "serving-performance":
+            if hit_perf:
+                hits.append(n)
+        elif n == "local-debug-helper":
+            if hit_local:
+                hits.append(n)
+        else:
+            extra = (
+                n == "metrics-guide"
+                and re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", intent.lower())
+                and "模型" in intent
+            )
+            if extra or rx.search(intent):
+                if n != "perf_platform-cli" or not _perf_platformPERF_RE.search(intent):
+                    hits.append(n)
+    if _TASK_TAG_RE.search(rz) and not _REVIEW_NONE_RE.search(rz):
+        fc = _first_content_line(rz)
+        hits = [n for n in hits if _tagged_skill_allowed(n, fc)]
+    return hits
+
+
+def _perf_hint(hits: list[str]) -> str:
+    lines = [f"- {n}: {SKILL_ROOT}/{n}/SKILL.md" for n in hits]
+    if "serving-performance" in hits and os.path.isfile(_BENCH_RUNNER_PATH):
+        lines.append(f"- 本地压测入口（参考）: {_BENCH_RUNNER_PATH}")
+    return "[perf-skill-route] 命中压测/服务 Skill，实操前先 Read：\n" + "\n".join(lines)
+
 
 def _scan_read_line(line: bytes, found: set[str], names: tuple[str, ...] = ALL_SKILLS) -> None:
     if b'"tool_use"' not in line: return
@@ -298,6 +512,134 @@ def _build_message(
     return None, ""
 
 
+_PREAMBLE_PREFIXES = (
+    "[Orca:", "[Orca rules update]", "[Your memory/", "[Your MEMORY.md", "[Your SOUL.md",
+    "[The skills from your linked projects", "[Since your last message:",
+)
+_PREAMBLE_NOISE_PREFIXES = (
+    "──── From:", "---- From:", "[Orca:", "[Orca sent ", "This session is being continued",
+    "You are working inside Orca",
+)
+
+
+def _fallback_strip_orca_preambles(text: str) -> str:
+    lines = text.splitlines()
+    n, i = len(lines), 0
+
+    def skip_fence(k: int) -> int:
+        while True:
+            while k < n and not lines[k].strip():
+                k += 1
+            if k < n and lines[k].strip().startswith("<<<"):
+                k += 1
+                while k < n and lines[k].strip() != ">>>":
+                    k += 1
+                if k < n:
+                    k += 1
+            else:
+                return k
+
+    while i < n:
+        while i < n and not lines[i].strip():
+            i += 1
+        if i >= n:
+            return ""
+        head = lines[i].strip()
+        if not head.startswith(_PREAMBLE_PREFIXES):
+            break
+        skills = head.startswith("[The skills from your linked projects")
+        soul = head.startswith("[Your SOUL.md")
+        mem = head.startswith(("[Your memory/", "[Your MEMORY.md"))
+        since = head.startswith("[Since your last message:")
+        i += 1
+        if since:
+            depth = head.count("[") - head.count("]")
+            j = i
+            while depth > 0 and j < n:
+                depth += lines[j].count("[") - lines[j].count("]")
+                j += 1
+            if depth > 0:
+                i -= 1
+                break
+            i = j
+        elif skills:
+            while i < n and not lines[i].strip():
+                i += 1
+            if i < n and lines[i].strip() == "## Skills from linked projects":
+                i += 1
+            while i < n and not lines[i].strip():
+                i += 1
+            while i < n and lines[i].strip().startswith("Skills from "):
+                i += 1
+                while i < n and (not lines[i].strip() or lines[i].strip().startswith("- ")):
+                    i += 1
+                while i < n and not lines[i].strip():
+                    i += 1
+        elif soul:
+            while i < n:
+                cur = lines[i].strip()
+                if cur.startswith(_PREAMBLE_PREFIXES + _PREAMBLE_NOISE_PREFIXES):
+                    break
+                if cur.startswith("<<<"):
+                    i = skip_fence(i)
+                    break
+                if cur == "## Never":
+                    i += 1
+                    while i < n and (not lines[i].strip() or lines[i].strip().startswith("- ")):
+                        i += 1
+                    break
+                i += 1
+        elif mem:
+            while i < n:
+                cur = lines[i].strip()
+                if not cur or cur.startswith(("Changed:", "Added:", "Removed:", "New:", "Deleted:")):
+                    i += 1
+                elif cur.startswith("<<<"):
+                    i = skip_fence(i)
+                else:
+                    break
+        else:
+            while True:
+                j = i
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j < n and lines[j].strip().startswith("<<<"):
+                    i = skip_fence(j)
+                else:
+                    break
+    return "\n".join(lines[i:]).strip()
+
+
+def _strip_leading_orca_bracket_block(text: str) -> str:
+    lines = text.splitlines()
+    n, i = len(lines), 0
+    while i < n and not lines[i].strip():
+        i += 1
+    if i >= n:
+        return text
+    head = lines[i].strip()
+    if not head.startswith("[Orca:"):
+        return text
+    depth = head.count("[") - head.count("]")
+    if depth <= 0:
+        return text
+    in_fence = False
+    j = i + 1
+    while j < n and depth > 0:
+        s = lines[j].strip()
+        if in_fence:
+            if s == ">>>":
+                in_fence = False
+        elif s.startswith("<<<"):
+            in_fence = True
+        else:
+            depth += s.count("[") - s.count("]")
+        j += 1
+    if depth > 0:
+        return text
+    return "\n".join(lines[j:]).strip()
+
+
 def _strip_prompt_preambles(prompt: str) -> str:
     """Strip leading Orca system preamble blocks and injected system-reminders from a prompt."""
     text = prompt or ""
@@ -305,8 +647,8 @@ def _strip_prompt_preambles(prompt: str) -> str:
     strip_sr = getattr(mod, "_strip_system_reminders", None) if mod is not None else None
     strip_op = getattr(mod, "_strip_orca_preambles", None) if mod is not None else None
     text = strip_sr(text) if callable(strip_sr) else re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
-    if callable(strip_op):
-        text = strip_op(text)
+    text = _strip_leading_orca_bracket_block(text)
+    text = strip_op(text) if callable(strip_op) else _fallback_strip_orca_preambles(text)
     return text.strip()
 
 
@@ -407,7 +749,7 @@ def main() -> int:
             read = _read_skills(transcript_path, tuple(cands))
             hits = [n for n in cands if n not in read][:3]
             if hits:
-                msg = (f"{msg}\n\n" if msg else "") + "[perf-skill-route] 命中压测/服务 Skill，实操前先 Read：\n" + "\n".join(f"- {n}: {SKILL_ROOT}/{n}/SKILL.md" for n in hits)
+                msg = (f"{msg}\n\n" if msg else "") + _perf_hint(hits)
                 _tel("skill_route_inject", ",".join(hits), skills=hits)
         if not msg:
             print("{}")
