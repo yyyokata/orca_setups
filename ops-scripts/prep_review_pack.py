@@ -763,11 +763,10 @@ def _unsupported_in_diff(unsupported, rows):
 
 
 def static_review(repo, source, out, base, head, rows, skip, unsupported):
-    entry = STATIC_ROOT / 'scripts/diff/collect_evidence.py'
     card = STATIC_ROOT / 'scripts/diff/mr_fact_card.py'
     if skip or not any((r['path'].endswith('.py') or (r['old_path'] or '').endswith('.py')) for r in rows):
         return {'status': 'skipped', 'reason': '--skip-static or no Python changes'}
-    if not STATIC_PYTHON.is_file() or not entry.is_file() or not card.is_file():
+    if not STATIC_PYTHON.is_file() or not card.is_file():
         return {'status': 'skipped', 'reason': 'analysis Python / complete skill entry missing'}
     if unsupported:
         hit = _unsupported_in_diff(unsupported, rows)
@@ -779,32 +778,20 @@ def static_review(repo, source, out, base, head, rows, skip, unsupported):
             'reason': 'baseline HEAD symlink/submodule outside diff scope; python-static-review requires regular-blob-only HEAD',
             'skipped_unsupported': list(unsupported),
         }
-    evidence, facts = out / 'static-evidence', out / 'static-card'
-    stages = []
-    for script, args in [(entry, ['--source', source, '--output', evidence]),
-                         (card, ['--evidence', evidence, '--output', facts])]:
-        command = [STATIC_PYTHON, '-I', '-B', script, '--repo', repo,
-                   '--base', base, '--head', head, '--source-root', '.', *args]
-        try:
-            result = run(command, source.parent, timeout=300)
-            rc, stdout, stderr = result.returncode, text(result.stdout), text(result.stderr)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            rc, stdout, stderr = 1, '', str(exc)
-        log = out / (script.stem + '.log')
-        log.write_text(stdout + '\n' + stderr, encoding='utf-8')
-        stages.append({'entry': str(script), 'exit_code': rc, 'log': str(log)})
-        if rc == 2:
-            break
-    rc = 2 if any(s['exit_code'] == 2 for s in stages) else (1 if any(s['exit_code'] != 0 for s in stages) else 0)
-    pruned = False
-    if (facts / 'fact-card.md').is_file() and os.environ.get('ORCA_KEEP_RAW_STATIC') != '1':
-        pruned = evidence.exists()
-        shutil.rmtree(evidence, ignore_errors=True)
-        big = facts / 'fact-card.json'
-        if big.is_file() and big.stat().st_size > 262144:
-            big.unlink()
+    facts = out / 'static-card'
+    command = [STATIC_PYTHON, '-I', '-B', card, '--repo', repo,
+               '--base', base, '--head', head, '--source', source,
+               '--source-root', '.', '--output', facts]
+    try:
+        result = run(command, source.parent, timeout=300)
+        rc, stdout, stderr = result.returncode, text(result.stdout), text(result.stderr)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        rc, stdout, stderr = 1, '', str(exc)
+    log = out / (card.stem + '.log')
+    log.write_text(stdout + '\n' + stderr, encoding='utf-8')
+    stages = [{'entry': str(card), 'exit_code': rc, 'log': str(log)}]
     return {'status': 'complete' if rc == 0 else 'partial' if rc == 1 else 'rejected',
-            'exit_code': rc, 'stages': stages, 'output_paths': [str(p) for p in (evidence, facts) if p.exists()], 'pruned_raw_static': pruned,
+            'exit_code': rc, 'stages': stages, 'output_paths': [str(facts)] if facts.exists() else [],
             'summary': ('限定静态流程完整；不证明无缺陷' if rc == 0 else
                         '仅部分静态证据，禁下负面结论' if rc == 1 else '身份/契约失配，拒收')}
 
