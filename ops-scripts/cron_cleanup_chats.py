@@ -106,6 +106,7 @@ ACTIVE_WINDOW_MS = 5 * 60 * 1000         # Redline 3: active within 5 minutes
 BOT_COLLAB_IDLE_MS = 15 * 60 * 1000      # Rule 2a: internal collab / sync / tmp idle >= 15 minutes
 ONE_SHOT_RUN_IDLE_MS = 30 * 60 * 1000    # Rule 1b: inactive/disabled/one-shot/shell run idle >= 30 minutes
 FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron self-heal idle >= 30 minutes
+OWNER_CHAT_IDLE_MS = 6 * 3600 * 1000     # Rule 3: owner-participated chat idle >= 6 hours
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
 AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
 BROADCAST_TITLE_MARKER = "全队事务播报"
@@ -141,6 +142,11 @@ ONE_SHOT_OR_SHELL_RUN_RE = re.compile(
     re.IGNORECASE,
 )
 TIER_TAG_RE = re.compile(r"\[(?:tier|review):[^\]]+\]", re.IGNORECASE)
+META_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:\[(?:scope|review|tier|action|round|bucket|m)\s*:[^\]]*\]|"
+    r"(?:scope|review|tier|action|round|bucket|m)\s*:\s*[A-Za-z0-9_.-]+)\s*)+",
+    re.IGNORECASE,
+)
 _BOT_PREFIX_NAMES = [str(x) for x in (_CFG.get("bot_prefix_names") or ["utility", "planner", "lead", "worker", "your owner's agent"])]
 BOT_PREFIX_RE = re.compile(r"^(?:" + "|".join(re.escape(x) for x in _BOT_PREFIX_NAMES) + r")\s*:\s*", re.IGNORECASE)
 _BOT_HANDOFF_NAMES = [str(x) for x in dict.fromkeys(list(_BOTS_MAP.values()) + _BOT_PREFIX_NAMES + DEFAULT_BOTS) if x and x != "your owner's agent"]
@@ -573,6 +579,7 @@ def cleanup_expired_once_automations(
 
 def normalize_text(text: str) -> str:
     s = BOT_PREFIX_RE.sub("", text or "")
+    s = META_PREFIX_RE.sub("", s)
     s = TIER_TAG_RE.sub("", s)
     s = re.sub(r"\s+", "", s).lower()
     return s
@@ -835,15 +842,18 @@ def match_open_item_reason(
     # Only match open items owned by THIS bot (never cross-protect another bot's unrelated sub-chat).
     chat_mrs = extract_mr_numbers(title)
     ref_nums = extract_item_numbers(title) | extract_item_numbers(last_asked)
+    title_item_nums = extract_item_numbers(title)
 
     for meta in item_index["items"]:
         it_num = meta["number"]
         it_norm = meta["normTitle"]
         missing_or_home = meta["isHome"] or (not meta["directChatOpen"])
         is_newer_rollover = (not is_stale) and (chat_act >= meta["chatLastActivityAt"])
+        # An explicit title Item # that points to other items blocks only fuzzy title/rollover matches for this item.
+        fuzzy_allowed = (not title_item_nums) or (it_num in title_item_nums)
 
         # Direct title overlap for an active dedicated project main chat / rolled-over item chat
-        if len(it_norm) >= 10 and len(norm_chat_title) >= 10:
+        if fuzzy_allowed and len(it_norm) >= 10 and len(norm_chat_title) >= 10:
             if (missing_or_home or is_newer_rollover) and (
                 it_norm in norm_chat_title or norm_chat_title in it_norm
             ):
@@ -862,7 +872,7 @@ def match_open_item_reason(
             if chat_mrs and (chat_mrs & meta["mrs"]):
                 return f"open_item_mr:#{it_num}"
             prefix_len = min(10, len(it_norm))
-            if prefix_len >= 6 and it_norm[:prefix_len] in norm_chat_title:
+            if fuzzy_allowed and prefix_len >= 6 and it_norm[:prefix_len] in norm_chat_title:
                 if missing_or_home or not BOT_PREFIX_RE.match(title):
                     return f"open_item_rollover:#{it_num}"
     return None
@@ -959,9 +969,10 @@ def classify_bot_chats(
         item_reason = match_open_item_reason(bot, c, item_index, age_ms=age_ms)
         if item_reason:
             reasons.append(item_reason)
-        # Redline 5: Owner participated
-        if is_owner_participated_chat(bot, c, person_session_ids, automation_session_ids):
-            reasons.append("owner_participated")
+        # Redline 5: Owner participated (>=6h idle flows to rule3_owner_chat_idle_6h)
+        owner_participated = is_owner_participated_chat(bot, c, person_session_ids, automation_session_ids)
+        if owner_participated and age_ms < OWNER_CHAT_IDLE_MS:
+            reasons.append("owner_participated_under_6h")
         if broadcast_state_chat_id and cid == broadcast_state_chat_id:
             reasons.append("latest_broadcast_state")
 
@@ -1007,8 +1018,11 @@ def classify_bot_chats(
             elif bot in INTERNAL_COLLAB_BOTS and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
                 close_rule = "rule2_bot_internal_collab_15m"
 
-        if close_rule is None and cid not in active_latest_periodic_ids and age_ms > GENERAL_IDLE_MS:
-            close_rule = "rule3_idle_over_24h"
+        if close_rule is None and cid not in active_latest_periodic_ids:
+            if owner_participated and age_ms >= OWNER_CHAT_IDLE_MS and guard_reason is None:
+                close_rule = "rule3_owner_chat_idle_6h"
+            elif age_ms > GENERAL_IDLE_MS:
+                close_rule = "rule3_idle_over_24h"
 
         if close_rule:
             candidates.append(
