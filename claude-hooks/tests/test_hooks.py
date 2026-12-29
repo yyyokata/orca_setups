@@ -10,6 +10,7 @@ recovery, log permissions/fail-open, and in-process latency).
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import io
 import json
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -815,6 +817,306 @@ class TestTelemetryIsolation(unittest.TestCase):
             recs = [json.loads(l) for l in explicit.read_text(encoding="utf-8").splitlines() if l.strip()]
             self.assertTrue(any(r["component"] == "pre_read_guard" for r in recs))
             self.assertTrue(any(r["component"] == "pre_bash_guard" for r in recs))
+
+
+class TestPerfSkillRouteHooks(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="item296_route_")
+        self.addCleanup(self._td.cleanup)
+        self.dir = Path(self._td.name)
+        self.transcript = self.dir / "transcript.jsonl"
+        self.transcript.write_text("", encoding="utf-8")
+        self.guard = self.dir / "guard.json"
+        self.telemetry = self.dir / "telemetry.jsonl"
+        self.env = _isolated_env(
+            ORCA_GUARD_ENFORCE_PATH=str(self.guard),
+            OPS_TELEMETRY_PATH=str(self.telemetry),
+            ORCA_AGENT_SESSION_ID="",
+            ORCA_OWNER_OVERRIDE=None,
+        )
+        self.set_guard("SHADOW")
+
+    def set_guard(self, mode):
+        self.guard.write_text(json.dumps({"perf_skill_bash_gate": mode}), encoding="utf-8")
+
+    def tel_records(self):
+        if not self.telemetry.exists():
+            return []
+        return [json.loads(x) for x in self.telemetry.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def write_tool_uses(self, *uses):
+        lines = [{"type": "assistant", "message": {"content": [u]}} for u in uses]
+        self.transcript.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+
+    def test_channel_b_hit_read_skill_perf-platformperf_and_zero_io(self):
+        pcp_hook = str(HOOK_DIR / "post_compact_pointer.py")
+        payload = {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                   "prompt": "请按 GPU6 同卡对称 ABBA 实机压测方案执行"}
+        obj, _ = run_hook(pcp_hook, payload, env=self.env)
+        hso = obj["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "UserPromptSubmit")
+        self.assertIn("[perf-skill-route]", hso["additionalContext"])
+        self.assertIn("- serving-performance: ~/Workspace/performance/.claude/skills/serving-performance/SKILL.md", hso["additionalContext"])
+        rec = self.tel_records()[-1]
+        self.assertEqual((rec["action"], rec["detail"], rec["skills"]),
+                         ("skill_route_inject", "serving-performance", ["serving-performance"]))
+
+        link_dir = self.dir / "realpath-test"
+        link_dir.mkdir()
+        link = link_dir / "SKILL.md"
+        link.symlink_to("~/Workspace/skills/shared-skills/serving-performance/SKILL.md")
+        self.write_tool_uses({"type": "tool_use", "name": "Read", "input": {"file_path": str(link)}})
+        obj2, _ = run_hook(pcp_hook, payload, env=self.env)
+        self.assertEqual(obj2, {})
+        self.assertEqual(len(self.tel_records()), 1)
+
+        # Native Skill (unscoped and performance:-scoped) also skips Channel B injection.
+        for skill, prompt in (("serving-performance", "GPU6 ABBA 实机压测"),
+                              ("performance:local-debug-helper", "请用 local-debug-helper 开发机起服")):
+            self.write_tool_uses({"type": "tool_use", "name": "Skill", "input": {"skill": skill}})
+            obj_s, _ = run_hook(pcp_hook, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                                           "prompt": prompt}, env=self.env)
+            self.assertEqual(obj_s, {}, skill)
+        self.assertEqual(len(self.tel_records()), 1)
+
+        self.transcript.write_text("", encoding="utf-8")
+        obj3, _ = run_hook(pcp_hook, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                                      "prompt": "用 perf-platformperf 查 PilotBench 的 GPU6 ABBA 数据"}, env=self.env)
+        ctx = obj3["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("serving-performance", ctx)
+        self.assertNotIn("perf-platform-cli:", ctx)
+
+        before = len(self.tel_records())
+        obj4, _ = run_hook(pcp_hook, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                                      "prompt": "整理一下今天的工作日志"}, env=self.env)
+        self.assertEqual(obj4, {})
+        self.assertEqual(len(self.tel_records()), before)
+
+        # Zero-hit on a >=15MB transcript must neither call _read_skills nor open the transcript.
+        big = self.dir / "large_zero.jsonl"
+        with open(big, "wb") as fh:
+            fh.truncate(16 * 1024 * 1024 + 1)
+        mod = load_module("pcp_zeroio", pcp_hook)
+        real_open = builtins.open
+        read_calls, open_calls = [], []
+        def spy_open(file, *a, **kw):
+            try: path = os.path.abspath(os.fspath(file))
+            except TypeError: path = ""
+            if path == str(big):
+                open_calls.append(path)
+                return io.BytesIO(b"")
+            return real_open(file, *a, **kw)
+        def spy_read(*a, **kw):
+            read_calls.append((a, kw))
+            return set()
+        old_read = mod._read_skills
+        mod._read_skills = spy_read
+        try:
+            with unittest.mock.patch.dict(
+                os.environ,
+                _isolated_env(OPS_TELEMETRY_PATH=str(self.telemetry), ORCA_AGENT_SESSION_ID=""),
+                clear=True,
+            ):
+                with unittest.mock.patch("builtins.open", new=spy_open):
+                    out = call_main_inproc(mod, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(big),
+                                                 "prompt": "整理一下今天的工作日志"})
+        finally:
+            mod._read_skills = old_read
+        self.assertEqual(read_calls, [])
+        self.assertEqual(open_calls, [])
+        self.assertNotIn("[perf-skill-route]", out.get("hookSpecificOutput", {}).get("additionalContext", ""))
+        self.assertNotIn("skill_route_inject", [r["action"] for r in self.tel_records()[before:]])
+
+    def test_channel_b_merge_rollover_and_home_tail(self):
+        mod = load_module("pcp_merge", str(HOOK_DIR / "post_compact_pointer.py"))
+        prompt = "GPU6 实机压测"
+        with unittest.mock.patch.dict(
+            os.environ,
+            _isolated_env(OPS_TELEMETRY_PATH=str(self.telemetry), ORCA_AGENT_SESSION_ID=""),
+            clear=True,
+        ):
+            old_build, old_hb, old_ht = mod._build_message, mod._home_bot_dir, mod._consume_home_tail
+            mod._build_message = lambda **kw: ("ROLLOVER_MSG", "home_hard")
+            try:
+                out = call_main_inproc(mod, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                                             "prompt": prompt})
+            finally:
+                mod._build_message = old_build
+            ctx = out["hookSpecificOutput"]["additionalContext"]
+            self.assertTrue(ctx.startswith("ROLLOVER_MSG\n\n[perf-skill-route]"))
+            recs = self.tel_records()
+            self.assertIn(("skill_route_inject", "serving-performance"),
+                          [(r["action"], r.get("detail")) for r in recs])
+            self.assertIn(("inject", "home_hard"), [(r["action"], r.get("detail")) for r in recs])
+
+            mod._build_message = lambda **kw: (None, "")
+            mod._home_bot_dir = lambda: "/tmp/fake-bot"
+            mod._consume_home_tail = lambda *a: ("TAIL_MSG", "home_tail:owner")
+            try:
+                out2 = call_main_inproc(mod, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                                              "prompt": prompt})
+            finally:
+                mod._build_message, mod._home_bot_dir, mod._consume_home_tail = old_build, old_hb, old_ht
+            ctx2 = out2["hookSpecificOutput"]["additionalContext"]
+            self.assertTrue(ctx2.startswith("TAIL_MSG\n\n[perf-skill-route]"))
+            self.assertIn(("inject", "home_tail:owner"),
+                          [(r["action"], r.get("detail")) for r in self.tel_records()])
+
+    def test_channel_c_manual_poll_shadow_and_relay-host_health_allow(self):
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        cmd = "while true; do sleep 1; nvidia-smi; done"
+        obj, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                     "transcript_path": str(self.transcript), "tool_input": {"command": cmd}}, env=self.env)
+        hso = obj["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", hso)
+        self.assertIn("serving-performance/SKILL.md", hso["additionalContext"])
+        self.assertIn("local-debug-helper/SKILL.md", hso["additionalContext"])
+        self.assertIn("ORCA_OWNER_OVERRIDE=1", hso["additionalContext"])
+        self.assertNotIn("实操前先 Read", hso["additionalContext"])
+        rec = [r for r in self.tel_records() if r["action"] == "skill_route_bash_shadow"][-1]
+        self.assertEqual((rec["pattern"], rec["mode"]), ("manual_poll", "shadow"))
+        obj_bg, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                        "transcript_path": str(self.transcript),
+                                        "tool_input": {"command": cmd, "run_in_background": True}}, env=self.env)
+        self.assertIn("additionalContext", obj_bg["hookSpecificOutput"])
+        self.assertNotIn("permissionDecision", obj_bg["hookSpecificOutput"])
+        for safe in (
+            "python3 /x/jump_session.py exec --session mlurelay-host --command 'bench qps nsys docker run component-a'",
+            "sleep 2 && ps -ef",
+        ):
+            obj_s, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                           "transcript_path": str(self.transcript), "tool_input": {"command": safe}}, env=self.env)
+            self.assertNotIn("permissionDecision", obj_s.get("hookSpecificOutput", {}))
+            self.assertNotIn("additionalContext", obj_s.get("hookSpecificOutput", {}))
+
+    def test_channel_c_manual_poll_enforce_hint_scope_and_mlurelay-host(self):
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        self.set_guard("ENFORCE")
+        poll_payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "transcript_path": str(self.transcript),
+                        "tool_input": {"command": "while true; do sleep 1; nvidia-smi; done"}}
+        obj, _ = run_hook(pbg_hook, poll_payload, env=self.env)
+        kind, reason = outcome(obj)
+        self.assertEqual(kind, "deny")
+        self.assertIn("serving-performance/SKILL.md", reason)
+        self.assertIn("local-debug-helper/SKILL.md", reason)
+        self.assertIn("while/for", reason)
+        self.assertIn("sleep", reason)
+        self.assertIn("ORCA_OWNER_OVERRIDE=1", reason)
+        self.assertNotIn("实操前先 Read", reason)
+        rec = self.tel_records()[-1]
+        self.assertEqual((rec["action"], rec["rule"], rec["pattern"], rec["mode"]),
+                         ("deny", "perf_skill_bash_gate", "manual_poll", "enforce"))
+
+        for cmd in (
+            "while sleep 5; do nvidia-smi; done",
+            'while true; do for g in 0 1; do nvidia-smi -i "$g"; done; sleep 5; done',
+            'while true; do grep -q "DONE" bench.log && break; tail -n 5 bench.log; sleep 10; done',
+            'while true; do grep -q "done" bench.log && break; tail -n 5 bench.log; sleep 10; done',
+        ):
+            with self.subTest(cmd=cmd):
+                obj_b1, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                                "transcript_path": str(self.transcript), "tool_input": {"command": cmd}}, env=self.env)
+                self.assertEqual(outcome(obj_b1)[0], "deny")
+                rec_b1 = self.tel_records()[-1]
+                self.assertEqual((rec_b1["pattern"], rec_b1["mode"]), ("manual_poll", "enforce"))
+
+        for cmd in (
+            'python3 /x/jump_session.py exec --session gpu6-n017 --command "while true; do sleep 5; nvidia-smi; done"',
+            "python3 /x/jump_session.py exec --session gpu6-n017 --command 'while true; do sleep 5; nvidia-smi; done'",
+            "bash -c 'while true; do sleep 5; nvidia-smi; done'",
+        ):
+            with self.subTest(cmd=cmd):
+                obj_q, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                               "transcript_path": str(self.transcript), "tool_input": {"command": cmd}}, env=self.env)
+                self.assertEqual(outcome(obj_q)[0], "deny")
+                rec_q = self.tel_records()[-1]
+                self.assertEqual((rec_q["pattern"], rec_q["mode"]), ("manual_poll", "enforce"))
+
+        self.write_tool_uses(
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "~/Workspace/performance/.claude/skills/serving-performance/SKILL.md"}},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "~/Workspace/performance/.claude/skills/local-debug-helper/SKILL.md"}},
+        )
+        obj2, _ = run_hook(pbg_hook, poll_payload, env=self.env)
+        kind2, reason2 = outcome(obj2)
+        self.assertEqual(kind2, "deny")
+        self.assertNotIn("实操前先 Read", reason2)
+
+        generic = "for i in 1 2 3; do sleep 2; tail -n 20 build.log; done"
+        obj3, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                      "transcript_path": str(self.transcript), "tool_input": {"command": generic}}, env=self.env)
+        self.assertEqual(outcome(obj3)[0], "rewrite")
+        self.assertNotIn("additionalContext", obj3["hookSpecificOutput"])
+        for session in ("--session=mlurelay-host", "--session mlurelay-host"):
+            for cmd in (
+                f'python3 /x/jump_session.py exec {session} --command "while true; do sleep 5; nvidia-smi; done"',
+                f"python3 /x/jump_session.py exec {session} --command 'while true; do sleep 5; nvidia-smi; done'",
+            ):
+                with self.subTest(cmd=cmd):
+                    obj4, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                                  "transcript_path": str(self.transcript), "tool_input": {"command": cmd}}, env=self.env)
+                    self.assertEqual(outcome(obj4)[0], "rewrite")
+                    self.assertNotIn("additionalContext", obj4["hookSpecificOutput"])
+
+    def test_channel_c_read_and_native_skill_allow_unread_jump_enforce(self):
+        pcp_hook = str(HOOK_DIR / "post_compact_pointer.py")
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        self.set_guard("ENFORCE")
+        jump = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "transcript_path": str(self.transcript),
+                "tool_input": {"command": "python3 /x/jump_session.py exec --session gpu6-n017 --command 'bench --qps --nsys'"}}
+
+        self.write_tool_uses({"type": "tool_use", "name": "Read",
+                              "input": {"file_path": "~/Workspace/performance/.claude/skills/serving-performance/SKILL.md"}})
+        obj, _ = run_hook(pbg_hook, jump, env=self.env)
+        self.assertEqual(outcome(obj)[0], "rewrite")
+        self.assertNotIn("additionalContext", obj["hookSpecificOutput"])
+
+        for skill, prompt in (("serving-performance", "GPU6 ABBA 实机压测"),
+                              ("performance:local-debug-helper", "请用 local-debug-helper 开发机起服")):
+            self.write_tool_uses({"type": "tool_use", "name": "Skill", "input": {"skill": skill}})
+            obj_c, _ = run_hook(pbg_hook, jump, env=self.env)
+            self.assertEqual(outcome(obj_c)[0], "rewrite", skill)
+            self.assertNotIn("additionalContext", obj_c["hookSpecificOutput"])
+            obj_b, _ = run_hook(pcp_hook, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
+                                           "prompt": prompt}, env=self.env)
+            self.assertEqual(obj_b, {}, skill)
+
+    def test_channel_c_any_one_stops_after_first_hit(self):
+        mod = load_module("pcp_anyone", str(HOOK_DIR / "post_compact_pointer.py"))
+        self.write_tool_uses(
+            {"type": "tool_use", "name": "Skill", "input": {"skill": "serving-performance"}},
+            {"type": "tool_use", "name": "Skill", "input": {"skill": "local-debug-helper"}},
+        )
+        names = ("serving-performance", "local-debug-helper")
+        self.assertEqual(mod._read_skills(str(self.transcript), names, any_one=True), {"serving-performance"})
+        self.assertEqual(mod._read_skills(str(self.transcript), names), set(names))
+
+    def test_channel_c_unread_jump_shadow_enforce_and_override(self):
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "transcript_path": str(self.transcript),
+                   "tool_input": {"command": "python3 /x/jump_session.py exec --session gpu6-n017 --command 'bench --qps --nsys'"}}
+        obj, _ = run_hook(pbg_hook, payload, env=self.env)
+        hso = obj["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", hso)
+        self.assertIn("serving-performance/SKILL.md", hso["additionalContext"])
+        rec = [r for r in self.tel_records() if r["action"] == "skill_route_bash_shadow"][-1]
+        self.assertEqual((rec["pattern"], rec["mode"]), ("unread_perf_jump", "shadow"))
+
+        self.set_guard("ENFORCE")
+        obj_e, _ = run_hook(pbg_hook, payload, env=self.env)
+        kind, reason = outcome(obj_e)
+        self.assertEqual(kind, "deny")
+        self.assertIn("serving-performance/SKILL.md", reason)
+        self.assertIn("local-debug-helper/SKILL.md", reason)
+        rec_e = self.tel_records()[-1]
+        self.assertEqual((rec_e["action"], rec_e["rule"], rec_e["pattern"], rec_e["mode"]),
+                         ("deny", "perf_skill_bash_gate", "unread_perf_jump", "enforce"))
+
+        before = len(self.tel_records())
+        env_override = dict(self.env, ORCA_OWNER_OVERRIDE="1")
+        obj_o, _ = run_hook(pbg_hook, payload, env=env_override)
+        self.assertNotIn("permissionDecision", obj_o.get("hookSpecificOutput", {}))
+        self.assertNotIn("additionalContext", obj_o.get("hookSpecificOutput", {}))
+        self.assertEqual(len(self.tel_records()), before)
 
 
 if __name__ == "__main__":

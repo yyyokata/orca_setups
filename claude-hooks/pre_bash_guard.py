@@ -224,6 +224,42 @@ def _load_json(path: str) -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError): return {}
 
+_PERF_SKILLS = ("serving-performance", "local-debug-helper")
+_INLINE_CODE_RE = re.compile(r"^\s*(?:cd\s+[^;&|\n]+&&\s*)?(?:python3?|node)\s+(?:-\S*\s+)*(?:<<|-c\b|-e\b)", re.I)
+_ECHO_RE = re.compile(r"\b(?:echo|printf)\b[^\n;|&]*", re.I)
+_POLL_SLEEP_RE = re.compile(r"\bsleep\b", re.I)
+_POLL_TOKEN_RE = re.compile(r"""(?P<do>(?:;|\n|\s)do(?=$|[;&|\s]))|(?P<done>(?:^|[;&|\n])\s*done(?=$|[;&|\s)'"]))|(?P<start>(?<![A-Za-z0-9_.-])(?:while|for)(?![A-Za-z0-9_.-]))""")
+_POLL_TARGET_RE = re.compile(r"nvidia-smi|\bcnmon\b", re.I); _POLL_GENERIC_RE = re.compile(r"\bps\b|\btail\b", re.I); _PERF_JUMP_RE = re.compile(r"bench|qps|nsys|docker\s+run|(?<![A-Za-z0-9_])component-a(?![A-Za-z0-9_])", re.I)
+_JS_PATH = r"""(?:"[^"\n]*/|'[^'\n]*/|[^\s;&|()"']*/)jump_session\.py["']?"""
+_JS_CALL_RE = re.compile(r"""(?:^|[;&|(\n])\s*(?:(?:[^\s;&|()]*python[0-9.]*|bash|sh|env)\s+(?:-\S*\s+)*""" + _JS_PATH + r"""|""" + _JS_PATH + r""")""")
+_JS_VAR_RE = re.compile(r"""(?:^|[;&|\n])\s*[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\n]*/jump_session\.py[^"\n]*"|'[^'\n]*/jump_session\.py[^'\n]*'|[^\s;&|]*/jump_session\.py)(?=[\s;&|]|$)""")
+_MLUrelay-host_RE = re.compile(r"(?:--session(?:\s+|=)['\"]?|SESSION=['\"]?)mlurelay-host(?:['\"]|\b)")
+_PERF_HINT = "[perf-skill-route] 检测到压测/起服类 Bash 操作，实操前先 Read：\n- serving-performance: {root}/serving-performance/SKILL.md\n- local-debug-helper: {root}/local-debug-helper/SKILL.md"
+_POLL_HINT = "[perf-skill-route] 禁止在 Bash 中用 while/for + sleep 手动轮询压测/起服任务；请改用压测/起服 Skill 内置工具或单次采样：\n- serving-performance: {root}/serving-performance/SKILL.md\n- local-debug-helper: {root}/local-debug-helper/SKILL.md\n紧急跳过：仅 Owner 明确授权时设置 ORCA_OWNER_OVERRIDE=1。"
+def _poll_loops(cmd: str) -> list[str]:
+    clean = _ECHO_RE.sub("", cmd); pending = []; active = []; out = []
+    for m in _POLL_TOKEN_RE.finditer(clean):
+        if m.lastgroup == "start": pending.append(m.start())
+        elif m.lastgroup == "do":
+            if pending: active.append(pending.pop())
+        elif active:
+            start = active.pop()
+            if not active: out.append(clean[start:m.end()]); pending.clear()
+    return out
+def _perf_bash_pattern(cmd: str) -> str | None:
+    if _MLUrelay-host_RE.search(cmd): return None
+    if "sleep" in cmd.lower() and not _INLINE_CODE_RE.match(cmd):
+        scoped = "jump_session.py" in cmd or bool(_PERF_JUMP_RE.search(cmd))
+        for frag in _poll_loops(cmd):
+            if _POLL_SLEEP_RE.search(frag) and (_POLL_TARGET_RE.search(frag) or (scoped and _POLL_GENERIC_RE.search(frag))): return "manual_poll"
+    if "jump_session.py" in cmd and _PERF_JUMP_RE.search(cmd) and (_JS_CALL_RE.search(cmd) or _JS_VAR_RE.search(cmd)): return "unread_perf_jump"
+    return None
+def _perf_bash_mode() -> str:
+    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1": return "OFF"
+    path = os.environ.get("ORCA_GUARD_ENFORCE_PATH") or os.environ.get("ORCA_GUARD_ENFORCE_CONFIG") or os.path.expanduser("~/.orca/state/guard_enforce.json")
+    mode = str(_load_json(path).get("perf_skill_bash_gate") or "SHADOW").strip().upper()
+    return mode if mode in ("SHADOW", "ENFORCE", "OFF") else "SHADOW"
+
 def _flags(seg: list[str], name: str) -> list[str]: return [seg[i + 1] for i, t in enumerate(seg) if t == name and i + 1 < len(seg)] + [t.split("=", 1)[1] for t in seg if t.startswith(name + "=")]
 
 def _read_head(path: str, limit: int) -> str:
@@ -463,8 +499,19 @@ def main() -> int:
             if hit := _shadow_gates(cmd, payload):
                 tel_done = True
                 return _deny(hit[0], hit[1])
+        pat = _perf_bash_pattern(cmd) if isinstance(cmd, str) else None
+        mode = ("OFF" if _OWNER.search(cmd) else _perf_bash_mode()) if pat else "OFF"
+        if pat and mode != "OFF":
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import post_compact_pointer as pcp
+            if pat == "unread_perf_jump" and pcp._read_skills(str(payload.get("transcript_path") or ""), _PERF_SKILLS, any_one=True): pat = None
+        if pat and mode == "ENFORCE":
+            tel_done = True
+            return _deny((_POLL_HINT if pat == "manual_poll" else _PERF_HINT).format(root=pcp.SKILL_ROOT), {"rule": "perf_skill_bash_gate", "pattern": pat, "mode": "enforce"})
+        hint = (_POLL_HINT if pat == "manual_poll" else _PERF_HINT).format(root=pcp.SKILL_ROOT) if pat and mode != "OFF" else None
+        if hint: _tel("skill_route_bash_shadow", pattern=pat, mode="shadow")
         if tool_input.get("run_in_background") or not isinstance(cmd, str) or not should_wrap(cmd):
-            print("{}")
+            if hint: print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hint}}, ensure_ascii=False)); tel_done = True
+            else: print("{}")
             return 0
         updated = dict(tool_input)
         updated["command"] = build_wrapped_command(cmd)
@@ -474,6 +521,8 @@ def main() -> int:
                 "updatedInput": updated,
             }
         }
+        if hint:
+            out["hookSpecificOutput"]["additionalContext"] = hint
         print(json.dumps(out, ensure_ascii=False))
         tel_done = True
         return 0

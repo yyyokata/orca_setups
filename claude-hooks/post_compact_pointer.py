@@ -28,14 +28,33 @@ HOME_COMPACT_MIN = 1
 WORKER_COMPACT_MIN = 2
 HANDOFF_SCRIPT = "~/.orca/bots/shared-rules/extract_handoff_card.py"
 COMPACT_NEEDLE = b'"compact_boundary"'
+SKILL_ROOT = "~/Workspace/performance/.claude/skills"
+SKILL_RULES = (
+    ("local-debug-helper", r"local-debug-helper|开发机起服|nova_serving_toolbox|构建\s*Snapshot"), ("serving-performance", r"serving-performance|实机压测|对称压测|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])(?:GPU[467]|n017)(?![A-Za-z0-9_])"),
+    ("metrics-guide", r"metrics-guide|指标前缀|线上指标|打点口径"), ("vendor-pilot-diff", r"pilot[\s_-]*diff|Pilot\s+job|test_platform|pass\s+rule|score\s+diff"),
+    ("perf-platform-cli", r"(?<![A-Za-z0-9_-])perf-platform-cli(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])PilotBench(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Perf\s+(?:Dataset|Task)(?![A-Za-z0-9_])"), ("snapshot-optimization-selector", r"snapshot-optimization|Snapshot\s*优化|Snapshot\s*开关|MLU\s+Snapshot\s+bitmap"),
+    ("tune-component-a-serving", r"tune-component-a|component-a\s*调优|serving\s+tuning|maximum\s+stable\s+QPS|(?<![A-Za-z0-9_])infcli(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Pareto(?![A-Za-z0-9_])"),
+)
+SKILL_RES = [(n, re.compile(p, re.I)) for n, p in SKILL_RULES]; _perf-platformPERF_RE = re.compile(r"(?<![A-Za-z0-9_])perf-platformperf(?![A-Za-z0-9_])", re.I)
+ALL_SKILLS = tuple(n for n, _ in SKILL_RULES); SKILL_REAL = {n: os.path.realpath(f"{SKILL_ROOT}/{n}/SKILL.md") for n in ALL_SKILLS}
 
 
-def _tel(action: str, detail: str = "") -> None:
+def _tel(action: str, detail: str = "", **extra) -> None:
     try:
+        if os.environ.get("ORCA_TELEMETRY_DISABLE") == "1":
+            return
+        path = os.environ.get("OPS_TELEMETRY_PATH")
+        if not path:
+            if (
+                os.environ.get("PYTEST_CURRENT_TEST")
+                or os.environ.get("UNITTEST")
+                or os.environ.get("ORCA_TEST_MODE")
+                or "pytest" in sys.modules
+                or "unittest" in sys.modules
+            ):
+                return
+            path = os.path.expanduser("~/.orca/state/ops_telemetry.jsonl")
         ts = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        path = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser(
-            "~/.orca/state/ops_telemetry.jsonl"
-        )
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         rec = {
             "ts": ts[:-2] + ":" + ts[-2:],
@@ -46,11 +65,42 @@ def _tel(action: str, detail: str = "") -> None:
         }
         if detail:
             rec["detail"] = detail
+        rec.update(extra)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
+
+def _match_skills(prompt: str) -> list[str]:
+    low = prompt.lower(); extra = {
+        "local-debug-helper": "mps" in low and "numa" in low and "component-a" in low, "serving-performance": "压测" in prompt and any(k in low for k in ("qps", "p99", "吞吐", "nsys", "profiler")),
+        "metrics-guide": re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", low) and "模型" in prompt}
+    return [n for n, rx in SKILL_RES if (extra.get(n) or rx.search(prompt)) and (n != "perf-platform-cli" or not _perf-platformPERF_RE.search(prompt))]
+
+def _scan_read_line(line: bytes, found: set[str], names: tuple[str, ...] = ALL_SKILLS) -> None:
+    if b'"tool_use"' not in line: return
+    if not ((b'"Read"' in line and b"skill.md" in line.lower()) or b'"Skill"' in line): return
+    try: obj = json.loads(line)
+    except Exception: return
+    msg = obj.get("message") if isinstance(obj, dict) else None; blocks = (msg.get("content") if isinstance(msg, dict) else None) or (obj.get("content") if isinstance(obj, dict) else None)
+    for b in blocks if isinstance(blocks, list) else ():
+        if not isinstance(b, dict) or b.get("type") != "tool_use": continue
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+        if b.get("name") == "Read" and isinstance(fp := inp.get("file_path"), str) and fp:
+            rp = os.path.realpath(fp); found.update(n for n in names if rp == SKILL_REAL.get(n) or f"/{n}/skill.md" in fp.lower())
+        elif b.get("name") == "Skill" and isinstance(s := inp.get("skill"), str) and (n := s.rsplit(":", 1)[-1].strip()) in names: found.add(n)
+
+def _read_skills(transcript_path: str, names: tuple[str, ...] = ALL_SKILLS, *, any_one: bool = False) -> set[str]:
+    found: set[str] = set()
+    if not names: return found
+    try:
+        with open(transcript_path, "rb") as fh:
+            for line in fh:
+                _scan_read_line(line, found, names)
+                if found and (any_one or len(found) >= len(names)): break
+    except OSError: pass
+    return found
 
 def _orca_root() -> str:
     return os.path.realpath(
@@ -256,6 +306,13 @@ def main() -> int:
                 msg = f"{msg}\n\n{tail_msg}" if msg else tail_msg
             if tail_detail:
                 detail = f"{detail}|{tail_detail}" if detail else tail_detail
+        prompt = payload.get("prompt")
+        if event == "UserPromptSubmit" and isinstance(prompt, str) and prompt.strip() and (cands := _match_skills(prompt)):
+            read = _read_skills(transcript_path, tuple(cands))
+            hits = [n for n in cands if n not in read][:3]
+            if hits:
+                msg = (f"{msg}\n\n" if msg else "") + "[perf-skill-route] 命中压测/服务 Skill，实操前先 Read：\n" + "\n".join(f"- {n}: {SKILL_ROOT}/{n}/SKILL.md" for n in hits)
+                _tel("skill_route_inject", ",".join(hits), skills=hits)
         if not msg:
             print("{}")
             return 0
@@ -267,7 +324,7 @@ def main() -> int:
             }
         }
         print(json.dumps(out, ensure_ascii=False))
-        action = "inject"
+        action = "inject" if detail else action
         return 0
     except Exception:
         print("{}")
