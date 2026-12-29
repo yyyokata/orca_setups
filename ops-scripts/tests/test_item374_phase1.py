@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -638,6 +639,69 @@ class TestPublishGates(Base):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for p in self.archive_dir.glob("*"):
             p.unlink()
+        # Python sqlite3 fast path unchanged; normal not-found remains msg_not_found without fallback
+        fast_env = {"ORCA_ORCHESTRATION_DB": str(self.orch_db)}
+        with mock.patch.object(CRON_MOD, "_check_msg_credential_node", side_effect=AssertionError("node fallback must not run on Python success")):
+            self.assertEqual(CRON_MOD.check_msg_credential("msg_abc123", fast_env), (True, "ok"))
+            self.assertEqual(CRON_MOD.check_msg_credential("msg_000000000000", fast_env), (False, "msg_not_found:msg_000000000000"))
+        # Synthetic DB with 3.38+ JSON -> trigger reproduces malformed schema on Python 3.10 SQLite 3.37; Node fallback must answer truthfully
+        arrow_db = self.tmp / "arrow_schema.db"
+        node = shutil.which("node") or os.path.expanduser("~/.local/bin/node")
+        self.assertTrue(node and os.path.isfile(node), node)
+        arrow_js = """const {DatabaseSync}=require("node:sqlite");
+const db=new DatabaseSync(process.argv[1]);
+db.exec("CREATE TABLE messages(id TEXT, payload TEXT)");
+db.prepare("INSERT INTO messages VALUES (?,?)").run("msg_deadbeef","{}");
+db.exec("CREATE TRIGGER trg_json_arrow AFTER INSERT ON messages BEGIN SELECT NEW.payload -> '$.ok'; END");
+db.close();"""
+        mk = subprocess.run([node, "--no-warnings", "-e", arrow_js, str(arrow_db)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(mk.returncode, 0, mk.stderr)
+        if sqlite3.sqlite_version_info < (3, 38, 0):
+            with self.assertRaises(sqlite3.DatabaseError):
+                CRON_MOD._sqlite_rows_readonly(str(arrow_db), "SELECT id FROM messages WHERE id=? LIMIT 1", ("msg_deadbeef",))
+        arrow_env = {"ORCA_ORCHESTRATION_DB": str(arrow_db)}
+        self.assertEqual(CRON_MOD.check_msg_credential("msg_deadbeef", arrow_env), (True, "ok"))
+        self.assertEqual(CRON_MOD.check_msg_credential("msg_000000000000", arrow_env), (False, "msg_not_found:msg_000000000000"))
+        # Real G3 public publish gate through fallback: minimal positive and negative rows
+        rows_arrow_ok = ["| 🔴 重复消息 2 条 | 无幂等标记 | 加幂等标记，目标 B 侧重复 0 | A类 msg_deadbeef |"]
+        proc, data = self.publish(self.build_brief(YESTERDAY, red_rows=rows_arrow_ok), self.build_full(YESTERDAY), env_over={"ORCA_ORCHESTRATION_DB": str(arrow_db)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for p in self.archive_dir.glob("*"):
+            p.unlink()
+        rows_arrow_bad = ["| 🔴 重复消息 2 条 | 无幂等标记 | 加幂等标记，目标 B 侧重复 0 | A类 msg_000000000000 |"]
+        proc, data = self.publish(self.build_brief(YESTERDAY, red_rows=rows_arrow_bad), self.build_full(YESTERDAY), env_over={"ORCA_ORCHESTRATION_DB": str(arrow_db)})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertTrue(any("invalid_credential:msg_not_found:msg_000000000000" in e for e in data["errors"]), data["errors"])
+        # Node failure/missing/timeout stay diagnosable rejects, never valid credentials
+        missing_node = str(self.tmp / "missing-node")
+        with mock.patch.object(CRON_MOD.shutil, "which", return_value=None), mock.patch.object(CRON_MOD.os.path, "expanduser", return_value=missing_node):
+            ok, detail = CRON_MOD.check_msg_credential("msg_deadbeef", arrow_env)
+            self.assertFalse(ok); self.assertIn("node_not_found", detail)
+        fail_node = self.tmp / "fail-node.sh"
+        fail_node.write_text("#!/bin/sh\necho node-boom >&2\nexit 7\n", encoding="utf-8"); fail_node.chmod(0o755)
+        with mock.patch.object(CRON_MOD.shutil, "which", return_value=str(fail_node)), mock.patch.object(CRON_MOD.os.path, "expanduser", return_value=str(fail_node)):
+            ok, detail = CRON_MOD.check_msg_credential("msg_deadbeef", arrow_env)
+            self.assertFalse(ok); self.assertIn("node_rc=7", detail); self.assertIn("node-boom", detail)
+        slow_node = self.tmp / "slow-node.sh"
+        slow_node.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8"); slow_node.chmod(0o755)
+        old_timeout = CRON_MOD.NODE_MSG_LOOKUP_TIMEOUT_S
+        CRON_MOD.NODE_MSG_LOOKUP_TIMEOUT_S = 0.05
+        try:
+            with mock.patch.object(CRON_MOD.shutil, "which", return_value=str(slow_node)), mock.patch.object(CRON_MOD.os.path, "expanduser", return_value=str(slow_node)):
+                ok, detail = CRON_MOD.check_msg_credential("msg_deadbeef", arrow_env)
+                self.assertFalse(ok); self.assertIn("node_timeout", detail)
+        finally:
+            CRON_MOD.NODE_MSG_LOOKUP_TIMEOUT_S = old_timeout
+        # Minimal Cron env (PATH without ~/.local/bin) still finds Node via ~/.local/bin fallback
+        env_min = {"HOME": os.environ.get("HOME", os.path.expanduser("~")), "PATH": "/usr/bin:/bin", "ORCA_LOCAL_PROFILE": str(self.tmp / "no-profile.json"), "ORCA_ORCHESTRATION_DB": str(arrow_db), "CRON_PATH": str(CRON)}
+        code = "import importlib.util, os, shutil; spec=importlib.util.spec_from_file_location('c', os.environ['CRON_PATH']); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(shutil.which('node')); print(m._node_bin_path()); print(m.check_msg_credential('msg_deadbeef')); print(m.check_msg_credential('msg_000000000000'))"
+        proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, env=env_min, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(lines[0], "None", proc.stdout)
+        self.assertTrue(os.path.isfile(lines[1]), proc.stdout)
+        self.assertEqual(lines[2], "(True, 'ok')", proc.stdout)
+        self.assertEqual(lines[3], "(False, 'msg_not_found:msg_000000000000')", proc.stdout)
         # negative cases
         bad_rows = {
             "missing_digit": "| 🔴 成本超红线：Total USD 未知 | 协调层占比高 | 收窄入口，B侧$10.00/日 | A类 当场已闭环(已收紧) |",

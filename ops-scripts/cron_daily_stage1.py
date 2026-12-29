@@ -367,10 +367,50 @@ def check_item_credential(num: int, env: dict[str, str] | None=None) -> tuple[bo
         return (False, f'item_not_found:#{num}')
     return (False, f'item_canceled:#{num}') if str(rows[0][1] or '').strip().lower() == 'canceled' else (True, 'ok')
 
+NODE_MSG_LOOKUP_TIMEOUT_S = 5
+_NODE_MSG_LOOKUP_JS = r'''
+const { DatabaseSync } = require("node:sqlite");
+let db;
+try {
+  db = new DatabaseSync(process.argv[1], { readOnly: true });
+  const row = db.prepare("SELECT id FROM messages WHERE id = ? LIMIT 1").get(process.argv[2]);
+  process.stdout.write(row ? "FOUND\n" : "NOT_FOUND\n");
+} catch (err) {
+  process.stderr.write(String((err && err.message) || err));
+  process.exitCode = 2;
+} finally {
+  if (db) { try { db.close(); } catch (_) {} }
+}
+'''
+
+def _node_bin_path() -> str:
+    return shutil.which('node') or os.path.expanduser('~/.local/bin/node')
+
+def _check_msg_credential_node(db: str, msg_id: str, py_error: str='') -> tuple[bool, str]:
+    node = _node_bin_path()
+    prefix = f'msg_node_db_unavailable:{db}:python={py_error[:100]}'
+    if not node or not os.path.isfile(node) or not os.access(node, os.X_OK):
+        return (False, f'{prefix}:node_not_found:{node}')
+    try:
+        proc = subprocess.run([node, '--no-warnings', '-e', _NODE_MSG_LOOKUP_JS, db, msg_id], capture_output=True, text=True, timeout=NODE_MSG_LOOKUP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return (False, f'{prefix}:node_timeout:{NODE_MSG_LOOKUP_TIMEOUT_S}s')
+    except Exception as exc:
+        return (False, f'{prefix}:node_failed:{str(exc)[:120]}')
+    out = (proc.stdout or '').strip()
+    if proc.returncode == 0 and out == 'FOUND':
+        return (True, 'ok')
+    if proc.returncode == 0 and out == 'NOT_FOUND':
+        return (False, f'msg_not_found:{msg_id}')
+    detail = ((proc.stderr or '') + ' ' + (proc.stdout or '')).strip().replace('\n', ' ')[:160]
+    return (False, f'{prefix}:node_rc={proc.returncode}:{detail}')
+
 def check_msg_credential(msg_id: str, env: dict[str, str] | None=None) -> tuple[bool, str]:
     db = _resolve_cfg_path('orch_db', env)
     try:
         rows = _sqlite_rows_readonly(db, 'SELECT id FROM messages WHERE id=? LIMIT 1', (str(msg_id),))
+    except sqlite3.DatabaseError as exc:
+        return _check_msg_credential_node(db, str(msg_id), str(exc))
     except Exception as exc:
         return (False, f'msg_db_unavailable:{db}:{str(exc)[:120]}')
     return (True, 'ok') if rows else (False, f'msg_not_found:{msg_id}')
