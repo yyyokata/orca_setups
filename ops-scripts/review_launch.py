@@ -7,11 +7,16 @@ ORCA_BIN = os.environ.get("ORCA_CLI_COMMAND", "orca")
 REASONING_MODEL = "provider-secondary/reasoning-model[1m]"
 FRONTIER_MODEL = "auto/frontier-model[1m]"
 FAST_MODEL = "provider-primary/fast-model[1m]"
-A1_LINES_THRESH = 500; A1_FILES_THRESH = 8; A1_BUNDLE_THRESH = 65536; A1_TIMEOUT_SEC = 45
+A1_LINES_THRESH = 500; A1_FILES_THRESH = 8; A1_BUNDLE_THRESH = 65536; A1_TIMEOUT_SEC = 90  # Item 284: sync before worker launch; keep prep+A1 < caller 120s Bash timeout; 27KB prompt measured 43-86s on r7/r8
+A1_PROMPT_BYTES = 30 * 1024; A1_DIFF_BYTES = 16 * 1024; A1_FACTS_BYTES = 10 * 1024
+A1_MPRE_BYTES = 4 * 1024; A1_FACTS_TAIL_BYTES = 3 * 1024
+A1_PROMPT_HEAD = "你是 A1 预整理助手，仅做客观事实整理，不做主观裁决。仅输出四节 Markdown：1) 文件/模块改动地图；2) 关键改动符号与 1 跳调用影响面；3) 高风险优先核查点；4) 未验证边界。严禁输出 P0/P1 评级、阻断或放行结论、修复建议。\n\n"
 VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "..."}'
 BLOCKING_RULE = "blocking = (p0 > 0 or p1 > 0 or ESCALATE_TO_L2 or REJECT_DESIGN)"
 SPEC_GUARD = ("纯只读审查；严禁调用内置 `Skill`（`code-review`/`enhance`/`simplify` 等）或 `Agent` 隐式扇出子代理；请先用 `Read` 读取下方 Review pack 再直接核查源码，严禁修改源码或执行外部写操作。"
-              "已提供 `review_bundle.md`（含完整 diff、改动函数体与 1 跳调用方）与可选 `a1-brief.md`，请先 Read 上述文件；严禁无故全量重跑 `git diff`、`git show <rev>:<path>` 或用 `sed/head/cat` 绕过 Read 读大文件；严禁读取 `evidence.json`/`fact-card.json`/`name_events.jsonl` 等原始静态大 JSON；仅在 bundle 标明省略处按需做局部 `Read(offset, limit)` 或单文件 pathspec 核验。")
+              "已提供 `review_bundle.md`（含完整 diff、改动函数体与 1 跳调用方），请先 Read；严禁无故全量重跑 `git diff`、`git show <rev>:<path>` 或用 `sed/head/cat` 绕过 Read 读大文件；严禁读取 `evidence.json`/`fact-card.json`/`name_events.jsonl` 等原始静态大 JSON；仅在 bundle 标明省略处按需做局部 `Read(offset, limit)` 或单文件 pathspec 核验。")
+def _spec_guard(a1_inject=False):
+    return SPEC_GUARD + ("另已提供 `a1-brief.md`（A1 预整理 brief），请一并 Read。" if a1_inject else "")
 def _tel(action, status="ok", reason="", exit_code=0, **fields):
     try:
         p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
@@ -27,11 +32,20 @@ def _pack_inputs(out, a1_inject):
     ps = _bundle_parts(out); res = ([f"Review bundle: {ps[0]}"] + [f"Review bundle shard: {p}" for p in ps[1:]]) if ps else []
     if a1_inject and os.path.isfile(os.path.join(out, "a1-brief.md")): res.append(f"A1 brief: {os.path.join(out, 'a1-brief.md')}")
     return res
+def _cut_utf8(s, n):
+    return s.encode("utf-8")[:max(0, n)].decode("utf-8", "ignore")
+def _a1_facts(facts, cap):
+    m3 = facts.find("\n## 3. "); m4 = facts.find("\n## 4. ", max(0, m3))
+    if m3 < 0 or m4 < 0: return _cut_utf8(facts, cap)
+    tail3 = _cut_utf8(facts[m3:m4], min(A1_FACTS_TAIL_BYTES, cap))
+    tail4 = _cut_utf8(facts[m4:], min(A1_FACTS_TAIL_BYTES, max(0, cap - len(tail3.encode("utf-8")))))
+    head2 = _cut_utf8(facts[:m3], max(0, cap - len(tail3.encode("utf-8")) - len(tail4.encode("utf-8"))))
+    return head2 + tail3 + tail4
 def _a1_prep(args, m, mode):
     cf = m.get("changed_files") or []
     changed_files = len(cf); changed_lines = sum(int(r.get("added") or 0) + int(r.get("deleted") or 0) for r in cf); bundle_bytes = int(m.get("bundle_bytes") or 0)
     stats_ = {"changed_lines": changed_lines, "changed_files": changed_files, "bundle_bytes": bundle_bytes}
-    if mode not in ("auto", "on", "shadow", "off"): mode = "auto"
+    if mode not in ("auto", "on", "shadow", "off"): mode = "off"
     ok = args.round == 1 and m.get("gate") == "PASS" and m.get("effective_level") != "no_code_diff"
     reason = f"gate={m.get('gate')}/level={m.get('effective_level')}/round={args.round}" if not ok else ("mode=off" if mode == "off" else f"below threshold (lines={changed_lines}/{A1_LINES_THRESH}, files={changed_files}/{A1_FILES_THRESH}, bundle={bundle_bytes}/{A1_BUNDLE_THRESH})")
     triggered = ok and mode != "off" and (mode == "on" or changed_lines >= A1_LINES_THRESH or changed_files >= A1_FILES_THRESH or bundle_bytes > A1_BUNDLE_THRESH)
@@ -43,20 +57,28 @@ def _a1_prep(args, m, mode):
         print(f"DRY-RUN A1: would call claude -p --model {FAST_MODEL} --effort max --no-session-persistence --tools '' timeout={A1_TIMEOUT_SEC}s mode={mode} out={os.path.join(args.out, 'a1-brief.md')} {stats_}")
         return {"status": "dry-run", "inject": False}
     msum = {k: m.get(k) for k in ("base_sha", "head_sha", "mode", "scope", "gate", "effective_level", "stats")}
-    msum["changed_files"] = [{"path": r.get("path"), "status": r.get("status"), "added": r.get("added"), "deleted": r.get("deleted")} for r in cf]
-    mpre = "MANIFEST SUMMARY:\n" + json.dumps(msum, ensure_ascii=False) + "\n\nREVIEW BUNDLE (shards; diff≤55KB, facts≥45KB):\n"
+    cfs = sorted(cf, key=lambda r: int(r.get("added") or 0) + int(r.get("deleted") or 0), reverse=True)
+    msum["changed_files"] = [{"path": r.get("path"), "status": r.get("status"), "added": r.get("added"), "deleted": r.get("deleted")} for r in cfs[:12]]
+    if len(cfs) > 12: msum["changed_files_truncated"] = len(cfs) - 12
+    msuf = f"\n\nREVIEW BUNDLE (truncated; diff≤{A1_DIFF_BYTES // 1024}KB, facts≤{A1_FACTS_BYTES // 1024}KB):\n"
+    mpre = "MANIFEST SUMMARY:\n" + json.dumps(msum, ensure_ascii=False) + msuf
+    if len(mpre.encode("utf-8")) > A1_MPRE_BYTES:
+        msum.pop("changed_files", None); msum["changed_files_truncated"] = changed_files
+        mpre = "MANIFEST SUMMARY:\n" + json.dumps(msum, ensure_ascii=False) + msuf
     raw = ""
     for p in _bundle_parts(args.out, m):
         with open(p, "rb") as f: raw += f.read().decode("utf-8", "replace")
     cut = raw.find("\n## 2. "); cut = raw.find("## 2. ") if cut < 0 else cut
     diff_part, facts_part = (raw[:cut], raw[cut:]) if cut >= 0 else (raw, "")
-    bb = min(100 * 1024, max(0, 110 * 1024 - len(mpre.encode("utf-8")))); dcap = min(55 * 1024, max(0, bb - 45 * 1024))
-    diff_txt = diff_part.encode("utf-8")[:dcap].decode("utf-8", "ignore"); facts_txt = facts_part.encode("utf-8")[:max(0, bb - len(diff_txt.encode("utf-8")))].decode("utf-8", "ignore")
-    mat = (mpre + diff_txt + facts_txt).encode("utf-8")[:110 * 1024].decode("utf-8", "ignore")
-    prompt = "你是 A1 预整理助手，仅做客观事实整理，不做主观裁决。仅输出四节 Markdown：1) 文件/模块改动地图；2) 关键改动符号与 1 跳调用影响面；3) 高风险优先核查点；4) 未验证边界。严禁输出 P0/P1 评级、阻断或放行结论、修复建议。\n\n" + mat
+    rem = max(0, A1_PROMPT_BYTES - len(A1_PROMPT_HEAD.encode("utf-8")) - len(mpre.encode("utf-8")))
+    diff_cap = min(A1_DIFF_BYTES, max(0, rem - A1_FACTS_BYTES))
+    facts_cap = min(A1_FACTS_BYTES, max(0, rem - diff_cap))
+    prompt = A1_PROMPT_HEAD + mpre + _cut_utf8(diff_part, diff_cap) + _a1_facts(facts_part, facts_cap)
+    prompt_bytes = len(prompt.encode("utf-8"))
     t0 = time.monotonic(); rc = -1; out_text = ""; err = ""
     try:
-        p = subprocess.run(["claude", "-p", "--model", FAST_MODEL, "--effort", "max", "--no-session-persistence", "--tools", ""], input=prompt, text=True, capture_output=True, timeout=A1_TIMEOUT_SEC)
+        env = dict(os.environ, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")  # skip generate_session_title call
+        p = subprocess.run(["claude", "-p", "--model", FAST_MODEL, "--effort", "max", "--no-session-persistence", "--tools", ""], input=prompt, text=True, capture_output=True, timeout=A1_TIMEOUT_SEC, env=env)
         rc = p.returncode; out_text = (p.stdout or "").strip()
     except subprocess.TimeoutExpired: err = f"timeout>{A1_TIMEOUT_SEC}s"
     except OSError as exc: err = f"{type(exc).__name__}: {exc}"
@@ -66,10 +88,10 @@ def _a1_prep(args, m, mode):
         brief = out_text.encode("utf-8")[:16383].decode("utf-8", "ignore")
         with open(os.path.join(args.out, "a1-brief.md"), "w", encoding="utf-8") as f: f.write(brief + "\n")
         status = "shadow" if mode == "shadow" else "ok"
-        _tel("a1_fast_prep", status=status, reason="", exit_code=rc, output_bytes=len(brief.encode("utf-8")), duration_sec=dur, **stats_)
+        _tel("a1_fast_prep", status=status, reason="", exit_code=rc, output_bytes=len(brief.encode("utf-8")), duration_sec=dur, prompt_bytes=prompt_bytes, **stats_)
         return {"status": status, "inject": status == "ok"}
     reason = (err or f"rc={rc} output_bytes={len(out_text.encode('utf-8'))} (min=80)")[:300]
-    _tel("a1_fast_prep", status="fallback", reason=reason, exit_code=rc, duration_sec=dur, **stats_)
+    _tel("a1_fast_prep", status="fallback", reason=reason, exit_code=rc, duration_sec=dur, prompt_bytes=prompt_bytes, **stats_)
     return {"status": "fallback", "inject": False}
 def _triage(scope):
     if scope == "small": return "直接筛掉全部 P2/P3（不输出、不展开、不修、不进 R2/R3）"
@@ -82,14 +104,14 @@ def _render_a4(pack):
     return os.path.join(pack, "review-pack-a4.md")
 def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
     out = os.path.dirname(pack_path)
-    lines = [SPEC_GUARD, f"Review pack: {pack_path}", f"Round: R{round_}; role: {role}; scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(out, a1_inject)
+    lines = [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: {role}; scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(out, a1_inject)
     if role == "a4":
         lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     else:
         lines.append(f"结束必须写发现报告到 {os.path.join(out, f'findings-{idx}.md')}。")
     return "\n".join(lines) + "\n"
 def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inject=False):
-    lines = [SPEC_GUARD, f"Review pack: {pack_path}", f"Round: R{round_}; role: a4 (verify); scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(pack, a1_inject)
+    lines = [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: a4 (verify); scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(pack, a1_inject)
     lines += [f"Findings: {p}" for p in findings]
     if escalate_from: lines.append(f"Escalate from: {escalate_from}")
     lines.append(f"结束必须写 {os.path.join(pack, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
@@ -154,7 +176,7 @@ def _cmd_start(args):
     if m.get("scope") != args.scope:
         print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
     level, gate = m.get("effective_level"), m.get("gate")
-    a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "auto")
+    a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "off")  # Item 284: default off until real ok rate >=80%; enable via --a1-prep/ORCA_A1_PREP_MODE
     if a1.get("status") not in ("skip", "dry-run"):
         m["a1_prep"] = a1["status"]
         with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f: json.dump(m, f, ensure_ascii=False, indent=2)
