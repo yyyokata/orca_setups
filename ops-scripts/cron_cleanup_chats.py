@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -118,6 +119,7 @@ LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 HOME_AUTO_RESET_BYTES = 4 * 1024 * 1024
 HOME_AUTO_RESET_COMPACTS = 1
 HOME_AUTO_RESET_IDLE_MS = 15 * 60 * 1000
+OVERLIMIT_SUBCHAT_BYTES, OVERLIMIT_SUBCHAT_COMPACTS, OVERLIMIT_SUBCHAT_IDLE_MS = 5 * 1024 * 1024, 2, 30 * 60 * 1000
 ZOMBIE_SETTLE_BODY = "超24h无活动且无在途Worker，自动归档销账"
 CLOSE_BATCH_SIZE = 100
 TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
@@ -1735,17 +1737,59 @@ def _send_home_pointer_status(orca_bin: str, new_home_id: str, card_path: str, *
     return True, out.strip()[:200]
 
 
-def _is_home_carryover_only(script_path: str, jsonl_path: str) -> bool:
+def _load_handoff_card_module(script_path: str = HANDOFF_CARD_SCRIPT):
     try:
         spec = importlib.util.spec_from_file_location("_cron_handoff_card", script_path)
-        if spec is None or spec.loader is None:
-            return False
+        if spec is None or spec.loader is None: return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        fn = getattr(mod, "is_home_carryover_only", None)
-        return bool(fn(jsonl_path)) if callable(fn) else False
-    except Exception:
-        return False
+        return mod
+    except Exception: return None
+
+
+def _is_home_carryover_only(script_path: str, jsonl_path: str) -> bool:
+    mod = _load_handoff_card_module(script_path)
+    fn = getattr(mod, "is_home_carryover_only", None) if mod is not None else None
+    return bool(fn(jsonl_path)) if callable(fn) else False
+
+
+def _write_subchat_card(card_path: str, path: str, cid: str, size: int, mtime_ns: int) -> None:
+    mod = _load_handoff_card_module()
+    body = mod.render_card(mod.parse_transcript(Path(path)), Path(path), scene="rollover", goal_override="", max_lines=40)
+    lines = [f"<!-- jsonl:{path} | sz:{size} | mt:{mtime_ns} -->", body.rstrip("\n")]
+    scratch = os.path.join(CHAT_SCRATCH, hashlib.sha256(cid.encode()).hexdigest()[:32])
+    if os.path.isdir(scratch): lines.append(f"- **Scratch 目录**：{scratch}")
+    os.makedirs(os.path.dirname(card_path), exist_ok=True)
+    mod._atomic_write(card_path, ("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def _snapshot_gate_maps(snapshot: dict[str, Any] | None):
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    r2c, launch_dirs = snap.get("runToCoord") or {}, snap.get("launchDirs") or {}
+    unread: dict[str, int] = {}
+    for row in snap.get("unread") or []:
+        if isinstance(row, dict) and (sid := _handle_to_sid(str(row.get("th") or ""), r2c)): unread[sid] = unread.get(sid, 0) + int(row.get("n") or 0)
+    active_dc = {str(r.get("c") or "").lower(): int(r.get("n") or 0) for r in (snap.get("activeDc") or []) if r.get("c")}
+    return r2c, launch_dirs, snap.get("openTurnSessions") or {}, unread, active_dc
+
+
+def _chat_meta_stats(bot: str, chat: dict[str, Any], resolver: Callable[[str, str], dict[str, Any] | None], now_ms: int) -> tuple[str, int, int, int] | None:
+    cid = str(chat.get("id") or "").strip()
+    try: meta = resolver(bot, cid) if cid else None
+    except Exception: meta = None
+    if not isinstance(meta, dict): return None
+    path, size = str(meta.get("path") or ""), meta.get("sizeBytes")
+    if size is None and path and os.path.isfile(path):
+        try: size = os.path.getsize(path)
+        except OSError: size = None
+    if not isinstance(size, (int, float)) or isinstance(size, bool): return None
+    compacts = int(meta.get("compacts") if meta.get("compacts") is not None else (_count_jsonl_compacts(path) if path else 0))
+    act = chat.get("lastActivityAt")
+    idles = [max(0, int(now_ms) - int(act))] if isinstance(act, (int, float)) and not isinstance(act, bool) and act > 0 else []
+    if path and os.path.isfile(path):
+        try: idles.append(max(0, int(now_ms - os.path.getmtime(path) * 1000.0)))
+        except OSError: pass
+    return path, int(size), compacts, min(idles) if idles else 0
 
 
 def plan_and_execute_home_auto_resets(
@@ -1759,13 +1803,8 @@ def plan_and_execute_home_auto_resets(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Auto-rollover idle over-limit Bot Home chats (>=4MB or >=1 compact, idle >=15m)."""
     resolver, results, errors = session_meta_resolver or _default_session_meta_resolver(session_db_path), [], []
-    r2c, launch_dirs = (snapshot or {}).get("runToCoord") or {}, (snapshot or {}).get("launchDirs") or {}
-    open_turn_sids = (snapshot or {}).get("openTurnSessions") or {}
+    r2c, launch_dirs, open_turn_sids, unread_by_sid, active_dc_by_sid = _snapshot_gate_maps(snapshot)
     nh_ids = {s.lower() for s in (needs_human_ids or set())}
-    unread_by_sid: dict[str, int] = {}
-    for row in (snapshot or {}).get("unread") or []:
-        if sid := _handle_to_sid(str(row.get("th") or ""), r2c): unread_by_sid[sid] = unread_by_sid.get(sid, 0) + int(row.get("n") or 0)
-    active_dc_by_sid = {str(r.get("c") or "").lower(): int(r.get("n") or 0) for r in ((snapshot or {}).get("activeDc") or []) if r.get("c")}
     stamp = dt.datetime.fromtimestamp(now_ms / 1000.0, tz=CST).strftime("%Y%m%d-%H%M%S")
 
     for bot in bots:
@@ -1773,25 +1812,10 @@ def plan_and_execute_home_auto_resets(
         if not home: continue
         cid = str(home.get("id") or "").strip()
         if not cid or cid == self_session_id or home.get("self") is True: continue
-        try: meta = resolver(bot, cid)
-        except Exception: meta = None
-        if not isinstance(meta, dict): continue
-        path, size_bytes = str(meta.get("path") or ""), meta.get("sizeBytes")
-        if size_bytes is None and path and os.path.isfile(path):
-            try: size_bytes = os.path.getsize(path)
-            except OSError: size_bytes = None
-        if not isinstance(size_bytes, (int, float)) or isinstance(size_bytes, bool): continue
-        size_bytes = int(size_bytes)
-        compacts = int(meta.get("compacts") if meta.get("compacts") is not None else (_count_jsonl_compacts(path) if path else 0))
+        stats = _chat_meta_stats(bot, home, resolver, now_ms)
+        if stats is None: continue
+        path, size_bytes, compacts, idle_ms = stats
         if size_bytes < HOME_AUTO_RESET_BYTES and compacts < HOME_AUTO_RESET_COMPACTS: continue
-        raw_act = home.get("lastActivityAt")
-        idles: list[int] = []
-        if isinstance(raw_act, (int, float)) and not isinstance(raw_act, bool) and raw_act > 0:
-            idles.append(max(0, int(now_ms) - int(raw_act)))
-        if path and os.path.isfile(path):
-            try: idles.append(max(0, int(now_ms - os.path.getmtime(path) * 1000.0)))
-            except OSError: pass
-        idle_ms = min(idles) if idles else 0
         cid_l = cid.lower()
         entry: dict[str, Any] = {"bot": bot, "chatId": cid, "sizeMB": round(size_bytes / (1024.0 * 1024.0), 2), "compacts": compacts, "idleMin": round(idle_ms / 60000.0, 1), "jsonlPath": path, "status": "candidate"}
         home_state = str(home.get("state") or home.get("status") or "").lower()
@@ -2042,6 +2066,73 @@ def cleanup_chat_scratch_once(*, live: bool, snapshot: dict[str, Any] | None, bo
     out["ok"] = not out["errors"]; return out
 
 
+def scan_overlimit_subchats(
+    bots: list[str], bot_chats_map: dict[str, list[dict[str, Any]]], *,
+    now_ms: int, live: bool, snapshot: dict[str, Any] | None,
+    working_ids: set[str], needs_human_ids: set[str], person_ids: set[str] | None = None, automation_ids: set[str] | None = None,
+    owner_entries: Any = None, session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None, session_db_path: str | None = None,
+    closed_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Stage 1: 0-Token pre-dump + bucketed telemetry for idle over-limit subchats; never closes chats."""
+    resolver, results = session_meta_resolver or _default_session_meta_resolver(session_db_path), []
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    r2c, launch_dirs, open_turn, unread_by_sid, active_dc = _snapshot_gate_maps(snapshot)
+    open_req_sids = {sid for q in (snap.get("openReqs") or []) if isinstance(q, dict) for k in ("rf", "mf", "mt") if (sid := _handle_to_sid(str(q.get(k) or ""), r2c))}
+    item_chat_ids = {str(x).lower() for x in (snap.get("itemChatIds") or [])}
+    w_ids, nh_ids = {str(s).lower() for s in working_ids or set()}, {str(s).lower() for s in needs_human_ids or set()}
+    closed_l = {str(s).strip().lower() for s in (closed_ids or ()) if str(s).strip()}
+    for bot in bots:
+        chats = bot_chats_map.get(bot) or []
+        bot_person_ids = _merge_open_owner_person_ids(bot, chats, person_ids or set(), owner_entries)
+        for chat in chats:
+            if not isinstance(chat, dict) or chat.get("home") is True or chat.get("closed"): continue
+            cid = str(chat.get("id") or "").strip()
+            cid_l = cid.lower()
+            if cid_l in closed_l: continue
+            stats = _chat_meta_stats(bot, chat, resolver, now_ms)
+            if stats is None: continue
+            path, size_bytes, compacts, idle_ms = stats
+            if (size_bytes < OVERLIMIT_SUBCHAT_BYTES and compacts < OVERLIMIT_SUBCHAT_COMPACTS) or idle_ms < OVERLIMIT_SUBCHAT_IDLE_MS: continue
+            bucket = "owner_participated" if is_owner_participated_chat(bot, chat, bot_person_ids, automation_ids or set()) else ("open_item_idle" if cid_l in item_chat_ids else "active_subchat")
+            entry: dict[str, Any] = {"bot": bot, "chatId": cid[:8], "bucket": bucket, "sizeMB": round(size_bytes / 1048576.0, 2), "compacts": compacts, "idleMin": round(idle_ms / 60000.0, 1)}
+            state = str(chat.get("state") or chat.get("status") or "").lower()
+            gates = [
+                (not isinstance(snapshot, dict) or snapshot.get("ok") is False, "skipped:db_unavailable"),
+                (cid_l in w_ids or active_dc.get(cid_l, 0) > 0, "skipped:running_workers"),
+                (cid_l in nh_ids or state in ("blocked", "waiting") or cid_l in open_turn, "skipped:needs_human_or_open_turn"),
+                (unread_by_sid.get(cid_l, 0) > 0, "skipped:unread_mail"),
+                (cid_l in open_req_sids, "skipped:open_requests"),
+                (not live, "would_dump"),
+            ]
+            status = next((s for cond, s in gates if cond), "")
+            if not status:
+                bot_dir = str(launch_dirs.get(cid_l) or "")
+                card_path = os.path.join(bot_dir, "memory", "handoff-cards", f"subchat-{cid_l[:8]}.md")
+                if not bot_dir or not os.path.isdir(bot_dir) or not path or not os.path.isfile(path):
+                    status = "skipped:missing_bot_dir_or_transcript"
+                else:
+                    try:
+                        st = os.stat(path)
+                        prev = None
+                        try:
+                            with open(card_path, encoding="utf-8", errors="replace") as fh:
+                                m = re.match(r"^<!--\s*jsonl:(.*?)\s*\|\s*sz:(\d+)\s*\|\s*mt:(\d+)\s*-->$", fh.readline().strip())
+                            if m: prev = (m.group(1), int(m.group(2)), int(m.group(3)))
+                        except OSError: pass
+                        if prev == (path, st.st_size, st.st_mtime_ns):
+                            status = "up_to_date"
+                        else:
+                            _write_subchat_card(card_path, path, cid, st.st_size, st.st_mtime_ns)
+                            entry["cardPath"] = card_path
+                            status = "dumped"
+                    except Exception:
+                        status = "skipped:write_failed"
+            entry["status"] = status
+            results.append(entry)
+            _tel("overlimit_subchat", bucket=bucket, bot=bot, chatId=entry["chatId"], sizeMB=entry["sizeMB"], compacts=compacts, idleMin=entry["idleMin"], status=status)
+    return results
+
+
 def execute_cleanup(
     *,
     bots: list[str],
@@ -2089,6 +2180,7 @@ def execute_cleanup(
         "zombieDiagnostics": [],
         "zombieSettled": 0,
         "homeAutoResets": [],
+        "overlimitSubchats": [],
     }
 
     # 1. Fetch worktree ps --since 24h --json (fail-safe: abort cleanup if failed)
@@ -2350,6 +2442,16 @@ def execute_cleanup(
         summary["ok"] = False
         summary["errors"].append(herr)
 
+    # 4c2. Over-limit subchat 0-Token pre-dump + bucketed telemetry (never closes chats)
+    summary["overlimitSubchats"] = scan_overlimit_subchats(
+        [b for b in bots if b not in failed_bots], bot_chats_map,
+        now_ms=now_ts_ms, live=live, snapshot=blocker_snapshot,
+        working_ids=working_ids, needs_human_ids=needs_human_ids,
+        person_ids=person_ids, automation_ids=automation_ids,
+        owner_entries=state_obj.get("owner_participated_chats"),
+        session_meta_resolver=session_meta_resolver, session_db_path=session_db_path, closed_ids=parsed_close[0],
+    )
+
     # 4d. Idle worker safe release (retained/user_requested >=30m; overdue reclaimable >=2m; fail-closed gates)
     worker_env = {k: v for k, v in run_env.items() if k not in WORKER_STRIP_ENV}
     bot_chats_all, bot_chats_err = None, ""
@@ -2516,6 +2618,11 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                 f"size={float(hr.get('sizeMB') or 0):.2f}MB compacts={hr.get('compacts')} idle={hr.get('idleMin')}m{extra_h}"
             )
     if isinstance(summary.get("workerReap"), dict): wr = summary["workerReap"]; parts.append(f"  - worker_reap: mode={wr.get('mode')} ok={wr.get('ok')} candidates={wr.get('total_candidates')} planned={len(wr.get('reap_planned') or [])} deferred={len(wr.get('deferred_max_reap') or [])} reasons={json.dumps(wr.get('reason_counts') or {}, ensure_ascii=False, sort_keys=True)}")
+    if "overlimitSubchats" in summary:
+        over_rows = summary.get("overlimitSubchats") or []
+        parts.append(f"  - overlimit_subchats: count={len(over_rows)}")
+        for row in over_rows:
+            parts.append(f"      SUBCHAT [{row.get('bucket')}:{row.get('status')}] bot={row.get('bot')} chat={row.get('chatId')} size={float(row.get('sizeMB') or 0):.2f}MB compacts={row.get('compacts')} idle={row.get('idleMin')}m")
     if isinstance(summary.get("chatScratch"), dict): cs = summary["chatScratch"]; parts.append(f"  - chat_scratch: mode={cs.get('mode')} ok={cs.get('ok')} scanned={cs.get('scanned')} planned={cs.get('planned_count')} bytes={cs.get('planned_bytes')} deleted={len(cs.get('deleted') or [])} deferred={cs.get('deferred_count')} reasons={json.dumps(cs.get('reason_counts') or {}, ensure_ascii=False, sort_keys=True)}")
     if "automationsScanned" in summary:
         removed_ids = {
@@ -2564,10 +2671,12 @@ def write_log_if_needed(text: str, log_file: str) -> None:
         f.write(text)
 
 
-def _tel(action: str, code: int = 0) -> None:
+def _tel(action: str, code: int = 0, **extra) -> None:
     try:
         ts = dt.datetime.now().astimezone().isoformat(timespec="seconds"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts, "component": "cron_cleanup_chats", "action": action, "bytes_saved": 0, "exit": int(code)}, ensure_ascii=False) + "\n")
+        rec = {"ts": ts, "component": "cron_cleanup_chats", "action": action, "bytes_saved": 0, "exit": int(code)}
+        rec.update(extra)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
 
 

@@ -5,9 +5,8 @@ Injects additionalContext:
   - Home Chat (compacts >= 1 or .jsonl >= 4MB): gentle reminder to finish the current
     turn and answer Owner normally; never run `orca bot new-chat` in the same turn as
     an Owner reply (idle >= 15m cron auto-rollover handles it safely, showing last 3 lines).
-  - Sub-chat / Worker (compacts >= 2 or .jsonl >= 15MB): strong convergence directive
-    to produce a handoff card via `extract_handoff_card.py --jsonl ...` and hand off
-    to a fresh `--chat new` or worker.
+  - Sub-chat / Worker (compacts >= 2 or .jsonl >= 5MB): role-specific convergence directive
+    with an isolated handoff card written directly; Repo Worker converges to a fresh Worker.
   - Otherwise on SessionStart(compact): lightweight compact pointer to the .jsonl path.
 
 Pure Python stdlib, fail-open (exit 0 with `{}`).
@@ -15,6 +14,7 @@ Pure Python stdlib, fail-open (exit 0 with `{}`).
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -23,11 +23,17 @@ import sqlite3
 import stat
 import sys
 import time
+from pathlib import Path
 
 HOME_SIZE_BYTES = 4 * 1024 * 1024
-WORKER_SIZE_BYTES = 15 * 1024 * 1024
+WORKER_SIZE_BYTES = 5 * 1024 * 1024
+try:
+    WORKER_SIZE_BYTES = int(os.environ.get("ORCA_SUBCHAT_SIZE_BYTES") or WORKER_SIZE_BYTES)
+except ValueError:
+    pass
 HOME_COMPACT_MIN = 1
 WORKER_COMPACT_MIN = 2
+WORKER_CARD_DIR = "/tmp/claude-out"
 HOME_TAIL_MARKER = "<!-- home-tail-carryover -->"
 HANDOFF_SCRIPT = "~/.orca/bots/shared-rules/extract_handoff_card.py"
 COMPACT_NEEDLE = b'"compact_boundary"'
@@ -132,37 +138,63 @@ def _orca_root() -> str:
     )
 
 
-def _home_bot_dir() -> str:
-    """Return the Orca Bot Home bot dir via agent-session-domain.db PK lookup, or ""."""
+_IDENTITY_CACHE: dict = {}
+
+
+def _session_identity() -> tuple[bool, str, str]:
+    """Return (is_home, bot_dir, role) via one agent_session_records PK lookup."""
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
-    if not sid:
-        return ""
-    db_path = os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(
-        _orca_root(), "agent-session-domain.db"
-    )
-    if not db_path or not os.path.isfile(db_path):
-        return ""
-    bots_prefix = os.path.join(_orca_root(), "bots") + os.sep
+    db = os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(_orca_root(), "agent-session-domain.db")
+    if not sid or not os.path.isfile(db): return False, "", "repo_worker"
+    key = (sid, db)
+    if key in _IDENTITY_CACHE: return _IDENTITY_CACHE[key]
+    result: tuple[bool, str, str] = (False, "", "repo_worker")
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
         try:
             row = conn.execute(
-                "SELECT json_extract(record_json, '$.conversationName'), "
-                "json_extract(record_json, '$.launchDirectory') "
-                "FROM agent_session_records WHERE session_id IN (?, ?) LIMIT 1",
-                (sid, sid.lower()),
+                "SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.launchDirectory') "
+                "FROM agent_session_records WHERE session_id IN (?, ?) LIMIT 1", (sid, sid.lower()),
             ).fetchone()
-        finally:
-            conn.close()
-        if not row:
-            return ""
-        conv_name, launch_dir = str(row[0] or ""), str(row[1] or "")
-        if conv_name != "Home" or not launch_dir:
-            return ""
-        real_dir = os.path.realpath(launch_dir)
-        return real_dir if real_dir.startswith(bots_prefix) else ""
-    except Exception:
-        return ""
+        finally: conn.close()
+        real_dir = os.path.realpath(str(row[1])) if row and row[1] else ""
+        if real_dir.startswith(os.path.join(_orca_root(), "bots") + os.sep):
+            if str(row[0] or "") == "Home": result = (True, real_dir, "home")
+            elif os.path.isfile(os.path.join(real_dir, "bot.json")): result = (False, real_dir, "bot_subchat")
+    except Exception: pass
+    _IDENTITY_CACHE[key] = result
+    return result
+
+
+def _home_bot_dir() -> str:
+    is_home, bot_dir, _ = _session_identity()
+    return bot_dir if is_home else ""
+
+
+def _ensure_subchat_card(bot_dir: str, transcript_path: str, event: str) -> str:
+    """Write an isolated rollover card directly via parse_transcript/render_card (throttled), or reuse it."""
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
+    stem = (sid or Path(transcript_path).stem)[:8].lower()
+    card_path = os.path.join(bot_dir, "memory", "handoff-cards", f"subchat-{stem}.md") if bot_dir else os.path.join(WORKER_CARD_DIR, f"handoff-worker-{stem}.md")
+    try: st = os.stat(transcript_path)
+    except OSError: return card_path
+    if event != "SessionStart":
+        try:
+            with open(card_path, encoding="utf-8", errors="replace") as fh:
+                m = re.match(r"^<!--\s*jsonl:(.*?)\s*\|\s*sz:(\d+)\s*\|\s*mt:(\d+)\s*-->$", fh.readline().strip())
+            if m and os.path.realpath(m.group(1)) == os.path.realpath(transcript_path) and time.time() - os.path.getmtime(card_path) < 600 and st.st_size - int(m.group(2)) < 1048576: return card_path
+        except OSError: pass
+    try:
+        mod = _load_handoff_module()
+        body = mod.render_card(mod.parse_transcript(Path(transcript_path)), Path(transcript_path), scene="rollover", goal_override="", max_lines=40)
+        lines = [f"<!-- jsonl:{transcript_path} | sz:{st.st_size} | mt:{st.st_mtime_ns} -->", body.rstrip("\n")]
+        if bot_dir and sid:
+            scratch = os.path.join(_orca_root(), "chat-scratch", hashlib.sha256(sid.encode()).hexdigest()[:32])
+            if os.path.isdir(scratch): lines.append(f"- **Scratch 目录**：{scratch}")
+        os.makedirs(os.path.dirname(card_path), exist_ok=True)
+        mod._atomic_write(card_path, ("\n".join(lines) + "\n").encode("utf-8"))
+    except Exception: pass
+    return card_path
 
 
 def _transcript_stats(transcript_path: str, *, skip_scan_above: int | None = None) -> tuple[int, int]:
@@ -213,11 +245,10 @@ def _build_message(
     size_bytes: int,
     compacts: int,
     is_compact_start: bool = False,
+    bot_dir: str = "",
 ) -> tuple[str | None, str]:
     size_mb = size_bytes / (1024.0 * 1024.0)
     effective_compacts = max(compacts, 1) if is_compact_start else compacts
-    jsonl_arg = transcript_path or "<transcript.jsonl>"
-    handoff_cmd = f"python3 {HANDOFF_SCRIPT} --jsonl {jsonl_arg} --scene rollover"
 
     if is_home and (effective_compacts >= HOME_COMPACT_MIN or size_bytes >= HOME_SIZE_BYTES):
         carryover_skip = size_bytes < HOME_SIZE_BYTES and _is_home_carryover_only(transcript_path)
@@ -233,12 +264,22 @@ def _build_message(
                 msg = f"[post_compact_pointer] Compaction #{effective_compacts} (`{transcript_path}`).\n" + msg
             return msg, f"home_soft:{size_mb:.1f}MB:c{effective_compacts}"
 
-    if (not is_home) and (effective_compacts >= WORKER_COMPACT_MIN or size_bytes >= WORKER_SIZE_BYTES):
-        msg = (
-            f"⚠️ [强收敛交割指令] 当前子对话/Worker 上下文已严重膨胀（{size_mb:.2f}MB / 压缩 {effective_compacts} 次，"
-            "阈值 >=15MB 或 >=2 次压缩）。请在本轮收敛当前子步骤，立即运行 "
-            f"`{handoff_cmd}` 输出精简交接卡并交割至新 `--chat new` 或新 Worker，禁止继续在超长历史中追加探索！"
-        )
+    limit_bytes = WORKER_SIZE_BYTES
+    if (not is_home) and (effective_compacts >= WORKER_COMPACT_MIN or size_bytes >= limit_bytes):
+        card_path = _ensure_subchat_card(bot_dir, transcript_path, event)
+        limit_mb = limit_bytes / (1024.0 * 1024.0)
+        if bot_dir:
+            msg = (
+                f"⚠️ [子对话轻量换新指令] 当前 Bot 子对话上下文已达换新阈值（{size_mb:.2f}MB / 压缩 {effective_compacts} 次，阈值 >={limit_mb:g}MB 或 >={WORKER_COMPACT_MIN} 次压缩）。交接卡已落盘：`{card_path}`。请严格遵守 3 条硬规则：\n"
+                f"1. 先执行 `orca bot item comment <n> --file {card_path}`，固化卡片与 Scratch 路径（如存在）。\n"
+                "2. **入站先销再交割 + 两步握手防 `open_bot_requests` 锁死**：先执行 `orca orchestration reply --id <msg>` 销账全部入站请求；若为 Bot 自主子对话向自己发 `--chat new --type handoff` 接力，须在 handoff 正文首行要求新会话先 `orca orchestration reply --id <msg>` 销账再续做，旧会话本轮不自关（待接棒回执后再静默关闭）；仅当无活跃 Worker 且无绑定该 `chat_id` 的启用中 `--once` wait/automation 时才可自关。\n"
+                f"3. **Owner 参与子对话**：严禁自关，答完后在文末附 1 行轻提示：`本子对话已达 {size_mb:.2f} MB / {effective_compacts} 次压缩，交接卡已落盘 {card_path}，建议新开子对话衔接`。"
+            )
+        else:
+            msg = (
+                f"⚠️ [Worker 强收敛交割指令] 当前 Repo Worker 上下文已膨胀（{size_mb:.2f}MB / 压缩 {effective_compacts} 次，阈值 >={limit_mb:g}MB 或 >={WORKER_COMPACT_MIN} 次压缩）。交接卡已落盘：`{card_path}`。"
+                "请在本轮收敛当前子步骤，基于该交接卡交割至新 Worker，禁止继续在超长历史中追加探索！"
+            )
         if event == "SessionStart" and transcript_path:
             msg = f"[post_compact_pointer] Compaction #{effective_compacts} (`{transcript_path}`).\n" + msg
         return msg, f"worker_converge:{size_mb:.1f}MB:c{effective_compacts}"
@@ -341,6 +382,8 @@ def main() -> int:
         transcript_path = str(payload.get("transcript_path") or "").strip()
         bot_dir = _home_bot_dir()
         is_home = bool(bot_dir)
+        if not is_home:
+            _, bot_dir, _ = _session_identity()
         skip_above = (0 if is_compact_start else HOME_SIZE_BYTES) if is_home else (WORKER_SIZE_BYTES if event == "UserPromptSubmit" else None)
         size_bytes, compacts = _transcript_stats(transcript_path, skip_scan_above=skip_above)
 
@@ -351,8 +394,9 @@ def main() -> int:
             size_bytes=size_bytes,
             compacts=compacts,
             is_compact_start=is_compact_start,
+            bot_dir=bot_dir,
         )
-        if event == "UserPromptSubmit" and bot_dir:
+        if event == "UserPromptSubmit" and is_home and bot_dir:
             tail_msg, tail_detail = _consume_home_tail(bot_dir, transcript_path, str(payload.get("prompt") or ""))
             if tail_msg:
                 msg = f"{msg}\n\n{tail_msg}" if msg else tail_msg
