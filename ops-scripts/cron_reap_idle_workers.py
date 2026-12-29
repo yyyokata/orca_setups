@@ -185,7 +185,7 @@ def evaluate_candidates(workers, snap, now_ms, idle_minutes, overdue_grace_minut
             (sid in working_sessions, "protected:worktree_working"), (rec.get("state") == "open", "protected:open_turn"),
             (str(merged.get("waitingOnHuman")).lower() in ("true", "yes"), "protected:waiting_on_human"),
             (not isinstance(res, dict) or res.get("ownership_state") != "owned", "protected:not_owned"),
-            (isinstance(res, dict) and res.get("retained_reason") in ("user_kept", "user_requested"), "protected:user_kept"),
+            (isinstance(res, dict) and res.get("retained_reason") == "user_kept", "protected:user_kept"),
             (sid in bot_chats, "protected:bot_chat"), (sid in open_items, "protected:open_item_chat"),
             (sid in automations, "protected:active_automation"),
             (("dispatch:" + did) in handles or ("orca_session_id:" + sid) in handles, "protected:unread_or_open_request"),
