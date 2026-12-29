@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse(Read) hook: block unsliced full-file reads of large text files (>16KB)
-and same-session re-reads of unchanged large files (>6KB).
+and same-session re-reads of unchanged smaller files (>1KB), including subrange
+re-reads already covered by a same-window full-text read.
 
 Design constraints:
 - Pure Python stdlib, target full-process latency < 30ms.
@@ -14,13 +15,17 @@ Design constraints:
   whose first line alone exceeds 16KB is denied with a `limit=1` suggestion
   instead of exempting the whole slice. Unsliced full reads are denied when
   raw size or rendered estimate exceeds 16KB. Still subject to same-session
-  duplicate-read detection for unchanged files > 6KB.
+  duplicate-read detection for unchanged files > 1KB.
+- Full-text coverage: a same-window full read (unsliced or covering all lines)
+  stores (mtime_ns, size, lines); later sub-ranges deny only if mtime/size unchanged.
+- Compact awareness: transcript_path is tracked incrementally (bounded <=2MB/call
+  reads); a new top-level type=system/subtype=compact_boundary clears the read table.
 - Allows binary/media/PDF/ipynb files and core agent doc filenames
   (SKILL.md, SOUL.md, MEMORY.md, AGENTS.md, CLAUDE.md).
-- Duplicate-read state: /tmp/claude-read-guard-<session_id>.json keyed by
-  (resolved_path, offset, limit) -> (mtime_ns, size), capped at 200 entries,
-  written atomically under flock with 0600 permissions; missing/invalid
-  session_id or corrupt/unreadable state skips only the duplicate check.
+- Duplicate-read state: /tmp/claude-read-guard-<session_id>.json (override dir via
+  ORCA_READ_GUARD_STATE_DIR) keyed by (resolved_path, offset, limit) -> (mtime_ns,
+  size) plus reserved full/meta records, capped at 200 read entries, atomic under
+  flock with 0600 permissions; invalid session_id or corrupt state skips only dedup.
 """
 
 from __future__ import annotations
@@ -77,15 +82,20 @@ def _classify_budget(file_path: str, resolved_path: str) -> tuple[str, int]:
             or (resolved_path.startswith(SHARED_RULES_DIR + os.sep) and ext == ".md")):
         return ("artifact", ARTIFACT_LIMIT_BYTES)
     return ("regular", REGULAR_LIMIT_BYTES)
-DUP_MIN_BYTES = 6144  # 6 KB
+DUP_MIN_BYTES = 1024  # 1 KB
 FAST_LINECOUNT_CAP = 10 * 1024 * 1024  # 10 MB
 STATE_MAX_ENTRIES = 200
 STATE_MAX_BYTES = 512 * 1024  # guard against pathological state files
 STATE_DIR = "/tmp"
+META_KEY = "__meta__"
+FULL_KEY_PREFIX = "__full__:"
+COMPACT_SCAN_CAP = 2 * 1024 * 1024  # bounded incremental transcript scan per call
+COMPACT_RESCAN_CAP = 2 * 1024 * 1024  # bounded one-time rescan after truncation/replacement
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 DUP_DENY_HINT = (
     "本会话已读取该未变更区间，请直接复用已有上下文或改用 rg/局部 offset+limit"
 )
+DUP_DENY_CORE = "文件未改且同窗已读过，请直接复用上下文内容"
 
 WHITELIST_BASENAMES = {
     "SKILL.md",
@@ -242,7 +252,17 @@ def _safe_session_id(payload: dict) -> str | None:
 
 
 def _state_path(session_id: str) -> str:
-    return os.path.join(STATE_DIR, f"claude-read-guard-{session_id}.json")
+    state_dir = os.environ.get("ORCA_READ_GUARD_STATE_DIR") or STATE_DIR
+    return os.path.join(state_dir, f"claude-read-guard-{session_id}.json")
+
+
+def _trim_state(state: dict) -> dict:
+    """Keep reserved meta out of the 200-entry read-table cap."""
+    meta = state.get(META_KEY)
+    out = dict([(k, v) for k, v in state.items() if k != META_KEY][-STATE_MAX_ENTRIES:])
+    if meta is not None:
+        out[META_KEY] = meta
+    return out
 
 
 def _read_state_fd(fd: int) -> dict:
@@ -264,19 +284,14 @@ def _read_state_fd(fd: int) -> dict:
         data = json.loads(raw.decode("utf-8", errors="replace"))
         if not isinstance(data, dict):
             return {}
-        # Keep insertion order and cap silently to the newest 200 entries.
-        if len(data) > STATE_MAX_ENTRIES:
-            items = list(data.items())[-STATE_MAX_ENTRIES:]
-            data = dict(items)
-        return data
+        # Keep insertion order and cap silently to the newest 200 read entries.
+        return _trim_state(data)
     except Exception:
         return {}
 
 
 def _write_state_fd(fd: int, state: dict) -> None:
-    if len(state) > STATE_MAX_ENTRIES:
-        items = list(state.items())[-STATE_MAX_ENTRIES:]
-        state = dict(items)
+    state = _trim_state(state)
     raw = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     os.lseek(fd, 0, os.SEEK_SET)
     os.ftruncate(fd, 0)
@@ -301,6 +316,93 @@ def _dup_key(resolved_path: str, offset, limit) -> str:
     return json.dumps([resolved_path, norm(offset), norm(limit)], ensure_ascii=False)
 
 
+def _count_compact_markers(data: bytes) -> int:
+    """Count real top-level transcript compact_boundary markers in complete lines."""
+    count = 0
+    for line in data.split(b"\n"):
+        if b"compact_boundary" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
+            count += 1
+    return count
+
+
+def _clear_reads(state: dict) -> None:
+    for k in list(state):
+        if k != META_KEY:
+            state.pop(k, None)
+
+
+def _scan_compact_range(path: str, off: int, end: int) -> tuple[int, int]:
+    """Scan [off,end) in bounded chunks; return (markers, safe_end before incomplete tail)."""
+    found, carry, remaining = 0, b"", end - off
+    with open(path, "rb") as f:
+        f.seek(off)
+        while remaining > 0:
+            chunk = f.read(min(remaining, COMPACT_SCAN_CAP))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            data = carry + chunk
+            if b"compact_boundary" in data:
+                parts = data.split(b"\n")
+                carry = parts.pop()
+                for line in parts:
+                    found += _count_compact_markers(line)
+            else:
+                nl = data.rfind(b"\n")
+                carry = data[nl + 1:] if nl >= 0 else data
+    return found, end - remaining - len(carry)
+
+
+def _sync_compact_state(state: dict, transcript_path):
+    """Track compact boundaries incrementally in bounded chunks; clear reads on a new one."""
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return (False, False)
+    try:
+        st = os.stat(transcript_path)
+        if not stat.S_ISREG(st.st_mode):
+            return (False, False)
+        meta = state.get(META_KEY) if isinstance(state.get(META_KEY), dict) else {}
+        tx = meta.get("tx") if isinstance(meta.get("tx"), dict) else {}
+        same = tx.get("p") == transcript_path and tx.get("d") == st.st_dev and tx.get("i") == st.st_ino
+        off = tx.get("o") if same and type(tx.get("o")) is int and tx.get("o") >= 0 else None
+        cnt = tx.get("c") if same and type(tx.get("c")) is int and tx.get("c") >= 0 else 0
+        cleared, new_off, new_cnt = False, off, cnt
+        if off is None:
+            new_off = st.st_size
+            if tx and st.st_size <= COMPACT_RESCAN_CAP:
+                found, _ = _scan_compact_range(transcript_path, 0, st.st_size)
+                if found:
+                    _clear_reads(state); cleared = True
+                new_cnt = found
+        elif st.st_size < off:
+            new_off = st.st_size
+            if st.st_size <= COMPACT_RESCAN_CAP:
+                found, _ = _scan_compact_range(transcript_path, 0, st.st_size)
+                if found > cnt:
+                    _clear_reads(state); cleared = True
+                new_cnt = max(cnt, found)
+        elif st.st_size > off:
+            found, new_off = _scan_compact_range(transcript_path, off, st.st_size)
+            if found:
+                _clear_reads(state); cleared = True
+            new_cnt = cnt + found
+        new_tx = {"p": transcript_path, "d": st.st_dev, "i": st.st_ino, "o": new_off, "c": new_cnt}
+        meta["tx"] = new_tx; state[META_KEY] = meta
+        return (cleared, new_tx != tx)
+    except Exception:
+        return None
+
+
+def _same_stat(rec, mtime_ns: int, size: int) -> bool:
+    return isinstance(rec, (list, tuple)) and len(rec) >= 2 and type(rec[0]) is int and rec[0] == mtime_ns and type(rec[1]) is int and rec[1] == size
+
+
 def check_duplicate_read(
     session_id: str | None,
     resolved_path: str,
@@ -308,11 +410,12 @@ def check_duplicate_read(
     limit,
     mtime_ns: int,
     size: int,
+    transcript_path=None,
+    full_read: bool = False,
+    full_lines=None,
+    slice_start=None,
 ) -> bool:
-    """Return True iff this session already read this unchanged (path, slice).
-
-    Fail-open: any state/lock/IO error returns False (allow) and never raises.
-    """
+    """Return True iff this session already read this unchanged slice/full coverage."""
     if not session_id:
         return False
     path = _state_path(session_id)
@@ -331,27 +434,35 @@ def check_duplicate_read(
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, OSError):
-            # Concurrent writer: fail-open rather than stall the hook.
             return False
         state = _read_state_fd(fd)
+        sync = _sync_compact_state(state, transcript_path)
+        if sync is None:
+            return False
+        _, meta_changed = sync
         key = _dup_key(resolved_path, offset, limit)
         rec = state.get(key)
-        unchanged = (
-            isinstance(rec, (list, tuple))
-            and len(rec) == 2
-            and isinstance(rec[0], int)
-            and not isinstance(rec[0], bool)
-            and rec[0] == mtime_ns
-            and isinstance(rec[1], int)
-            and not isinstance(rec[1], bool)
-            and rec[1] == size
-        )
-        if unchanged:
+        unchanged = isinstance(rec, (list, tuple)) and len(rec) == 2 and _same_stat(rec, mtime_ns, size)
+        full_key = FULL_KEY_PREFIX + resolved_path
+        full_rec = state.get(full_key)
+        full_ok = _same_stat(full_rec, mtime_ns, size) and len(full_rec) >= 3
+        covered = full_ok
+        if full_ok and (offset is not None or limit is not None):
+            fl = full_rec[2]
+            start = slice_start if type(slice_start) is int else (offset if type(offset) is int else 1)
+            covered = type(fl) is not int or fl <= 0 or max(1, start) <= fl
+        if unchanged or covered:
+            if meta_changed:
+                try:
+                    _write_state_fd(fd, state)
+                except Exception:
+                    pass
             return True
-        # Refresh insertion order and persist the new stat snapshot.
-        if key in state:
-            state.pop(key, None)
+        state.pop(key, None)
         state[key] = [mtime_ns, size]
+        if full_read:
+            fl = full_lines if type(full_lines) is int and full_lines >= 0 else 0
+            state[full_key] = [mtime_ns, size, fl]
         _write_state_fd(fd, state)
         return False
     except Exception:
@@ -438,6 +549,9 @@ def main() -> int:
         has_slice = offset is not None or limit is not None or pages is not None
         slice_total_bytes = None
         effective = 0
+        full_read = False
+        full_lines = None
+        slice_start = None
 
         # Size rule: unsliced full reads whose raw size or rendered cat -n
         # estimate exceeds the tier budget are denied and must never be recorded as read
@@ -471,6 +585,9 @@ def main() -> int:
                     )
                     action, saved = "block", max(0, rendered_est - limit_bytes)
                     return _deny(reason)
+                if not is_est and lines <= READ_DEFAULT_LIMIT:
+                    full_read = True
+                    full_lines = lines
 
         # Slice rule: stream the target line range and deny only when the real
         # byte size exceeds the threshold and a smaller limit can make progress.
@@ -482,12 +599,19 @@ def main() -> int:
             )
             if valid_slice:
                 max_lines = READ_DEFAULT_LIMIT if lim_val is None else lim_val
+                slice_start = off_val if off_val is not None and off_val > 1 else 1
                 if max_lines > 1:
-                    start_line = off_val if off_val is not None and off_val > 1 else 1
+                    start_line = slice_start
                     status, lines_read, total_bytes, max_fit = measure_slice(
                         resolved_path, start_line, max_lines, limit_bytes
                     )
                     slice_total_bytes = total_bytes; effective = total_bytes
+                    if status == "allow" and start_line == 1 and not is_binary_file(resolved_path):
+                        if lines_read < max_lines:
+                            full_read, full_lines = True, lines_read
+                        elif st_size <= 256 * 1024:
+                            tl, tl_est = count_lines_fast(resolved_path, st_size)
+                            full_read, full_lines = not tl_est and tl <= lines_read, tl
                     if status == "deny" and not is_binary_file(resolved_path):
                         avg_width = max(1, total_bytes // max(1, lines_read))
                         suggested = max(1, min(max_fit, max_lines - 1))
@@ -506,21 +630,24 @@ def main() -> int:
                         action, saved = "bound", max(0, est_slice_bytes - limit_bytes)
                         return _deny(reason)
 
-        # Duplicate-read rule: unchanged files > 6KB read again in the same
-        # session with the same (path, offset, limit) are denied.
+        # Duplicate-read rule: unchanged files > 1KB read again in the same
+        # window/session (same slice key, or any subrange already covered by a
+        # full-text read) are denied while mtime/size stay unchanged.
         if st_size > DUP_MIN_BYTES and pages is None:
             session_id = _safe_session_id(payload)
-            if session_id:
-                if not is_binary_file(resolved_path):
-                    if check_duplicate_read(
-                        session_id, resolved_path, offset, limit, mtime_ns, st_size
-                    ):
-                        reason = (
-                            f"[pre_read_guard] 拦截同会话重复读取：`{base}` 大小 {st_size:,} B，"
-                            f"{DUP_DENY_HINT}。"
-                        )
-                        action, saved = "block", (slice_total_bytes if has_slice and slice_total_bytes is not None else st_size)
-                        return _deny(reason)
+            if session_id and not is_binary_file(resolved_path):
+                ok = check_duplicate_read(
+                    session_id, resolved_path, offset, limit, mtime_ns, st_size,
+                    transcript_path=payload.get("transcript_path") or None,
+                    full_read=full_read, full_lines=full_lines, slice_start=slice_start,
+                )
+                if ok:
+                    reason = (
+                        f"[pre_read_guard] 拦截同会话重复读取：`{base}` 大小 {st_size:,} B，"
+                        f"{DUP_DENY_CORE}（{DUP_DENY_HINT}）。"
+                    )
+                    action, saved = "block", (slice_total_bytes if has_slice and slice_total_bytes is not None else st_size)
+                    return _deny(reason)
 
         if effective > SIZE_LIMIT_BYTES and limit_bytes > SIZE_LIMIT_BYTES:
             action, saved, extra = "pass_raised", 0, effective - SIZE_LIMIT_BYTES
