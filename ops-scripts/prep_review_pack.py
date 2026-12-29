@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only, zero-LLM BASE..HEAD review evidence and pre-entry gate (stdlib)."""
-import argparse, ast, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, ast, datetime, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 
@@ -1153,6 +1153,210 @@ def _shadow_log_isolated(repo):
     return any(re.match(r'^/(?:private/)?tmp/tmp[^/]+(?:/|$)', path) for path in paths)
 
 
+_V2_MODULE_CACHE = {}
+
+
+def _v2_enabled_scenarios():
+    if 'ORCA_PREP_V2_SCENARIOS' in os.environ:
+        value = (os.environ.get('ORCA_PREP_V2_SCENARIOS') or '').strip().lower()
+        if value in ('', '0', 'off', 'false', 'none'):
+            return set()
+        if value in ('all', '*'):
+            return {'*'}
+        return {item.strip() for item in value.split(',') if item.strip()}
+    configured = _CFG.get('v2_scenarios')
+    if isinstance(configured, list):
+        return {item.strip().lower() for item in configured if isinstance(item, str) and item.strip()}
+    return {'ops/bridge'}
+
+
+def _load_v2_module():
+    script = Path(os.environ.get('ORCA_PREP_SHADOW_SCRIPT') or Path(__file__).resolve().with_name('prep_review_pack_v2_shadow.py')).expanduser()
+    key = str(script)
+    if key in _V2_MODULE_CACHE:
+        return _V2_MODULE_CACHE[key]
+    try:
+        spec = importlib.util.spec_from_file_location('prep_review_pack_v2_shadow', script)
+        if spec is None or spec.loader is None:
+            raise ImportError(f'cannot load module spec from {script}')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _V2_MODULE_CACHE[key] = module
+        return module
+    except Exception as exc:
+        print(f'WARNING: prep_review_pack v2 unavailable ({type(exc).__name__}: {exc}); falling back to v1 routing', file=sys.stderr)
+        return None
+
+
+def _detect_scenario(v2, repo, rows=None):
+    if v2 is None:
+        return 'unknown'
+    try:
+        return v2.detect_scenario(repo, rows)
+    except Exception as exc:
+        print(f'WARNING: v2 scenario detection failed ({type(exc).__name__}: {exc}); falling back to v1 routing', file=sys.stderr)
+        return 'unknown'
+
+
+def _a_line_estimate(rows, stats, args, repo, patch, gate):
+    hint = level_hint(rows, stats or {}, args.mode)
+    a_level = hint['level'].split()[0] if args.level == 'auto' else args.level
+    if args.min_level:
+        ranks = {'L0': 0, 'L1': 1, 'L2': 2, 'L3': 3}
+        if a_level in ranks and ranks[args.min_level] > ranks[a_level]:
+            a_level = args.min_level
+    conflict = ((args.head == 'HEAD' and git(repo, 'ls-files', '-u')) or
+                re.search(rb'^[+ ]\s*(?:<<<<<<<|>>>>>>>)', patch, re.M))
+    if not rows:
+        a_gate = 'REJECT_EMPTY'
+    elif conflict:
+        a_gate = 'REJECT_CONFLICT'
+    elif gate == 'REJECT_STATIC_EXIT2':
+        a_gate = 'REJECT_STATIC_EXIT2'
+    else:
+        a_gate = 'PASS'
+    return a_gate, a_level
+
+
+def _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, patch):
+    try:
+        if _shadow_log_isolated(repo):
+            return
+        a_gate, a_level = _a_line_estimate(d['rows'], d['stats'], args, repo, patch, gate)
+        a_cost = v2._shadow_cost(v2._SHADOW_COST_A, a_gate, a_level)
+        b_cost = v2._shadow_cost(v2._SHADOW_COST_B, gate, final_level)
+        record = {
+            'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+            'repo': str(repo), 'base': base, 'head': head, 'routing_line': 'v2', 'scenario': d['scenario'],
+            'scope': args.scope, 'net_prod': d['net_prod'], 'effective_max_net': d['effective_max_net'],
+            'no_bloat_gate': bool(args.no_bloat_gate), 'a_gate': a_gate, 'a_level': a_level,
+            'b_gate': gate, 'b_level': final_level, 'b_net_prod': d['net_prod'],
+            'b_triage_fallback': bool(triage.get('triage_fallback')),
+            'code_floor': d['floor']['level'], 'dpsk_median_level': triage.get('dpsk_median_level'),
+            'skip_llm_review': bool(d['skip_llm_review']),
+            'est_cost_a': round(a_cost, 4), 'est_cost_b': round(b_cost, 4), 'est_delta': round(b_cost - a_cost, 4),
+        }
+        log_path = Path(os.environ.get('ORCA_PREP_SHADOW_LOG') or Path.home() / '.orca' / 'state' / 'prep_v2_shadow.jsonl').expanduser()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+
+
+def _row_stats(rows):
+    adds = sum(int(r.get('added', 0) or 0) for r in rows)
+    deletes = sum(int(r.get('deleted', 0) or 0) for r in rows)
+    stats = {k: sum(r.get('kind') == k for r in rows) for k in ('added', 'modified', 'renamed', 'deleted')}
+    stats.update(files=len(rows), added_lines=adds, deleted_lines=deletes,
+                 changed_lines=adds + deletes, net_lines=adds - deletes)
+    return stats
+
+
+def _run_v2_line(repo, out, base, head, args, v2, commits):
+    arch = topo = neighbors = ''
+    static = {'status': 'skipped', 'reason': 'pre-entry gate rejected'}
+    bundle = {}
+
+    def static_hook(root, base_sha, head_sha, rows):
+        nonlocal arch, topo, neighbors, static, bundle
+        out.mkdir(parents=True, exist_ok=True)
+        patch = git(root, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '-M',
+                    '--src-prefix=a/', '--dst-prefix=b/', base_sha, head_sha, '--')
+        stats = _row_stats(rows)
+        with tempfile.TemporaryDirectory(prefix='review-head-', dir=out) as tmp:
+            source = Path(tmp)
+            unsupported = snapshot(root, head_sha, source)
+            arch = architecture(source, rows)
+            topo = topology(source, rows)
+            neighbors = neighborhood(source, rows)
+            static = static_review(root, source, out, base_sha, head_sha, rows, args.skip_static, unsupported)
+            if static.get('exit_code') != 2:
+                try:
+                    bundle = build_review_bundle(source, out, rows, patch, {'base': base_sha, 'head': head_sha, 'stats': stats, 'commits': commits})
+                except Exception:
+                    bundle = {}
+        if static.get('exit_code') == 2:
+            return {'gate': 'REJECT_STATIC_EXIT2', 'reason': static['summary']}
+        return {}
+
+    d = v2.decide(repo, base, head, args, static_hook)
+    repo, base, head, merge = d['repo'], d['base'], d['head'], d['merge']
+    rows, stats, cls = d['rows'], d['stats'], d['cls']
+    gate, reason, floor = d['gate'], d['reason'], d['floor']
+    triage, final_level, scenario = d['triage'], d['final_level'], d['scenario']
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'diff.patch').write_bytes(d['patch'])
+    for name, content in [('architecture.md', arch), ('topology.md', topo), ('neighborhood.md', neighbors)]:
+        (out / name).write_text(content, encoding='utf-8')
+    level_escalation = None
+    if args.min_level:
+        auto_level = floor.get('level')
+        base_level = auto_level if args.level == 'auto' else args.level
+        rank = v2.LEVEL_RANK
+        escalated = rank.get(final_level, -1) > rank.get(base_level, -1)
+        level_escalation = {
+            'min_level': args.min_level, 'auto_level': auto_level, 'base_level': base_level,
+            'effective_level': final_level, 'escalated': escalated,
+            'reason': (f'--min-level {args.min_level} raised level {base_level} to {final_level} (one-way; never downgrades)'
+                       if escalated else f'--min-level {args.min_level} <= {final_level}; no downgrade'),
+        }
+    level_reasons = list(floor['reasons']) + [
+        f"keyword_hints={len(d['keyword_hints'])}" + (f": {d['keyword_hints']}" if d['keyword_hints'] else ''),
+        f"triage={triage.get('dpsk_median_level') or ('fallback' if triage.get('triage_fallback') else 'skipped')}: {triage['dpsk_reason']}",
+        *([f"min_level={d['min_level']}"] if d['min_level'] else []), f'final={final_level}']
+    protocol_full = load_protocol(args.role, PROTOCOL_FILE)
+    profile_full = load_reality_profile(REALITY_PROFILE_FILE, args.role, args.profile, repo)
+    manifest = {
+        'repo': str(repo),
+        'base_sha': base, 'head_sha': head, 'merge_base': merge, 'mode': args.mode,
+        'scope': args.scope,
+        'gate': gate, 'gate_reason': reason,
+        'effective_level': final_level,
+        'role': args.role,
+        'profile': profile_full.get('profile', 'none'),
+        'prod_files_count': cls['prod_files_count'],
+        'prod_added': cls['prod_added'],
+        'prod_deleted': cls['prod_deleted'],
+        'test_files_count': cls['test_files_count'],
+        'doc_files_count': cls['doc_files_count'],
+        'test_only': cls['test_only'],
+        'doc_only': cls['doc_only'],
+        'pure_delete': cls['pure_delete'],
+        'level_hint': floor,
+        'level_escalation': level_escalation,
+        'stats': stats,
+        'changed_files': rows,
+        'static_review': static,
+        'bundle_bytes': bundle.get('bundle_bytes', 0),
+        'bundle_parts': bundle.get('bundle_parts', []),
+        'protocol': _anchors_meta(protocol_full),
+        'reality_profile': _profile_meta(profile_full),
+        'artifacts': {n: str(out / n) for n in ('manifest.json', 'review-pack.md', 'diff.patch',
+                                             'architecture.md', 'topology.md', 'neighborhood.md') + (('review_bundle.md',) if bundle.get('bundle_parts') else ())},
+        'routing_line': 'v2', 'scenario': scenario,
+        'net_prod': d['net_prod'], 'max_net': args.max_net,
+        'effective_max_net': d['effective_max_net'], 'no_bloat_gate': bool(args.no_bloat_gate),
+        'final_level': final_level, 'level': final_level,
+        'skip_llm_review': bool(d['skip_llm_review']), 'code_floor': floor['level'],
+        'keyword_hints': d['keyword_hints'], 'keyword_hints_count': len(d['keyword_hints']),
+        'dpsk_votes': triage['dpsk_votes'], 'dpsk_level': triage['dpsk_median_level'],
+        'dpsk_median_level': triage['dpsk_median_level'], 'dpsk_triggers': triage['dpsk_triggers'],
+        'dpsk_reason': triage['dpsk_reason'], 'diff_truncated': triage['diff_truncated'],
+        'triage_context': triage['triage_context'],
+        'triage_fallback': triage['triage_fallback'], 'fallback_floor': triage['fallback_floor'],
+        'disagreement': d['disagreement'], 'min_level': d['min_level'],
+        'seat_plan': v2.SEAT_PLAN.get(final_level, '') if final_level else '',
+        'level_reasons': level_reasons,
+    }
+    (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    (out / 'review-pack.md').write_text(
+        render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full), encoding='utf-8')
+    print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
+    _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, d['patch'])
+    return 0 if gate == 'PASS' else 2
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path)
@@ -1162,7 +1366,10 @@ def main(argv=None):
     parser.add_argument('--mode', choices=['full', 'incremental'], default='full')
     parser.add_argument('--skip-static', action='store_true')
     parser.add_argument('--json', action='store_true')
-    parser.add_argument('--level', choices=['auto', 'L1', 'L2', 'L3'], default='auto')
+    parser.add_argument('--level', choices=['auto', 'L0', 'L1', 'L2', 'L3'], default='auto')
+    parser.add_argument('--no-llm-triage', action='store_true')
+    parser.add_argument('--triage-timeout', type=float, default=60.0)
+    parser.add_argument('--triage-model', default=None)
     parser.add_argument('--min-level', type=_min_level_arg, default=None,
                         help='One-way floor (L1/L2/L3): effective level = max(auto level, min-level); never downgrades')
     parser.add_argument('--scope', choices=['small', 'medium', 'large'], default=None)
@@ -1225,6 +1432,11 @@ def main(argv=None):
             if more_c: commits += _more
         except Exception: commits = ''
         rows, stats = changed_files(repo, base, head)
+        v2 = _load_v2_module()
+        scenario = _detect_scenario(v2, repo, rows)
+        enabled = _v2_enabled_scenarios()
+        if v2 is not None and (scenario in enabled or '*' in enabled):
+            return _run_v2_line(repo, out, base, head, args, v2, commits)
         patch = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '-M', base, head, '--')
         gate, reason = 'PASS', 'snapshot accepted; semantic review still required'
         if not rows:
@@ -1257,7 +1469,7 @@ def main(argv=None):
         effective_level = base_level
         level_escalation = None
         if args.min_level:
-            ranks = {'L1': 1, 'L2': 2, 'L3': 3}
+            ranks = {'L0': 0, 'L1': 1, 'L2': 2, 'L3': 3}
             escalated = ranks[args.min_level] > ranks[effective_level]
             if escalated:
                 effective_level = args.min_level
@@ -1299,6 +1511,8 @@ def main(argv=None):
             'reality_profile': _profile_meta(profile_full),
             'artifacts': {n: str(out / n) for n in ('manifest.json', 'review-pack.md', 'diff.patch',
                                                  'architecture.md', 'topology.md', 'neighborhood.md') + (('review_bundle.md',) if bundle.get('bundle_parts') else ())},
+            'routing_line': 'v1',
+            'scenario': scenario,
         }
         (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         (out / 'review-pack.md').write_text(

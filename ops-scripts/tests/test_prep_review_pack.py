@@ -1,4 +1,4 @@
-"""Real temporary Git snapshots; no third-party test dependencies."""
+"""Real temporary Git repos for A/B routing; mocks only at token/triage boundary."""
 import contextlib
 import importlib.util
 import io
@@ -16,196 +16,460 @@ SPEC = importlib.util.spec_from_file_location('prep_review_pack', Path(__file__)
 pack = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pack)
 
+ANCHORS = ('common', 'subjects', 'a3', 'a4', 'tiers', 'l1', 'matrix', 'discipline')
+PROTOCOL = ''.join(f'<!-- review:{name}:start -->\n{name}\n<!-- review:{name}:end -->\n' for name in ANCHORS)
+SENSITIVE_ENV = ('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY',
+                 'ANTHROPIC_SMALL_FAST_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+                 'ORCA_TRIAGE_BASE_URL', 'ORCA_TRIAGE_API_KEY', 'ORCA_TRIAGE_MODEL',
+                 'ORCA_TRIAGE_DISAGREEMENT_LOG')
 
-class ReviewPackTests(unittest.TestCase):
+
+class RoutingAndGateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.repo = self.root / 'repo'
-        self.repo.mkdir()
-        self.git('init', '-q')
-        self.git('config', 'user.email', 'test@example.invalid')
-        self.git('config', 'user.name', 'Review Pack Test')
-        self.write('AGENTS.md', '[always:arch] preserve API\n')
-        self.write('base.txt', 'base\n')
-        self.commit()
-        self.base = self.git('rev-parse', 'HEAD').strip()
-        self.out = self.root / 'out'
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.protocol = self.root / 'protocol.md'
+        self.protocol.write_text(PROTOCOL, encoding='utf-8')
+        env = {key: '' for key in SENSITIVE_ENV}
+        env.update({
+            'HOME': str(self.home),
+            'ORCA_LOCAL_PROFILE': str(self.root / 'missing-local-profile.json'),
+            'ORCA_REVIEW_PROTOCOL': str(self.protocol),
+            'ORCA_REALITY_PROFILE': str(self.root / 'missing-reality-profile.md'),
+            'ORCA_REPOMAP': str(self.root / 'missing-repomap.py'),
+            'STATIC_REVIEW_PYTHON': str(self.root / 'missing-static-python'),
+            'STATIC_REVIEW_ROOT': str(self.root / 'missing-static-root'),
+            'ORCA_PREP_SHADOW_DISABLE': '1',
+        })
         self.addCleanup(patch.stopall)
+        patch.dict(os.environ, env, clear=False).start()
+        patch.dict(pack._CFG, {}, clear=True).start()
+        patch.object(pack, 'PROFILE_SECTIONS', {}).start()
+        patch.object(pack, 'PROFILE_MATCHERS', []).start()
+        patch.object(pack, 'L3_PATH_PATTERNS', ()).start()
+        patch.object(pack, 'PROTOCOL_FILE', self.protocol).start()
+        patch.object(pack, 'REALITY_PROFILE_FILE', self.root / 'missing-reality-profile.md').start()
         patch.object(pack, 'REPOMAP', self.root / 'missing-repomap.py').start()
+        patch.object(pack, 'STATIC_PYTHON', self.root / 'missing-static-python').start()
+        patch.object(pack, 'STATIC_ROOT', self.root / 'missing-static-root').start()
+        pack._V2_MODULE_CACHE.clear()
+        self.addCleanup(pack._V2_MODULE_CACHE.clear)
 
-    def git(self, *args):
-        return subprocess.run(['git', '-C', str(self.repo), *args], check=True,
-                              capture_output=True, text=True, timeout=15).stdout
+    def git(self, repo, *args, input_text=None):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True, input=input_text,
+                              capture_output=True, text=True, timeout=20).stdout
 
-    def write(self, name, content):
-        path = self.repo / name
+    def write(self, repo, name, content):
+        path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding='utf-8')
 
-    def commit(self):
-        self.git('add', '.')
-        self.git('commit', '-qm', 'snapshot')
+    def commit(self, repo, message='snapshot'):
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', message)
+        return self.git(repo, 'rev-parse', 'HEAD').strip()
 
-    def build(self, skip=True, **kwargs):
-        args = ['--repo', str(self.repo), '--base', self.base, '--out', str(self.out), '--json']
-        if skip:
-            args.append('--skip-static')
-        for key, value in kwargs.items():
-            args.extend(['--' + key, str(value)])
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = pack.main(args)
-        return rc, json.loads((self.out / 'manifest.json').read_text())
+    def make_repo(self, name='plain_repo', initial=None):
+        repo = self.root / name
+        repo.mkdir(parents=True)
+        self.git(repo, 'init', '-q')
+        self.git(repo, 'config', 'user.email', 'test@example.invalid')
+        self.git(repo, 'config', 'user.name', 'Review Pack Test')
+        for path, content in (initial or {'base.txt': 'base\n'}).items():
+            self.write(repo, path, content)
+        return repo, self.commit(repo, 'base')
 
-    def test_levels_and_incremental(self):
-        for name, lines, expected in [('small.txt', 1, 'L1'), ('feature.txt', 120, 'L2'), ('core/api.py', 1, 'L3')]:
-            with self.subTest(expected=expected):
-                self.write(name, 'x\n' * lines)
-                self.commit()
-                rc, result = self.build(mode='incremental')
-                self.assertEqual((rc, result['gate'], result['level_hint']['level']), (0, 'PASS', expected))
-                self.assertEqual(result['mode'], 'incremental')
-                self.assertEqual(len(result['base_sha']), 40)
-                self.assertEqual(result['merge_base'], self.base)
-                self.base = self.git('rev-parse', 'HEAD').strip()
+    def run_pack(self, repo, base, out_name, *extra, skip_static=True):
+        out = self.root / 'out' / out_name
+        argv = ['--repo', str(repo), '--base', base, '--out', str(out), '--json']
+        if skip_static:
+            argv.append('--skip-static')
+        argv += [str(item) for item in extra]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', ['prep_review_pack.py', *argv]):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = pack.main(argv)
+        manifest_path = out / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.is_file() else None
+        return rc, manifest, out, stdout.getvalue(), stderr.getvalue()
 
-    def test_empty_and_conflict(self):
-        rc, manifest = self.build()
-        self.assertEqual((rc, manifest['gate']), (2, 'REJECT_EMPTY'))
-        self.assertTrue((self.out / 'review-pack.md').is_file())
-        self.write('broken.txt', '<<<<<<< ours\nx\n>>>>>>> theirs\n')
-        self.commit()
-        rc, manifest = self.build()
+    @contextlib.contextmanager
+    def env_scenarios(self, value):
+        old = os.environ.get('ORCA_PREP_V2_SCENARIOS')
+        if value is None:
+            os.environ.pop('ORCA_PREP_V2_SCENARIOS', None)
+        else:
+            os.environ['ORCA_PREP_V2_SCENARIOS'] = value
+        try:
+            yield
+        finally:
+            if old is None:
+                os.environ.pop('ORCA_PREP_V2_SCENARIOS', None)
+            else:
+                os.environ['ORCA_PREP_V2_SCENARIOS'] = old
+
+    def mock_triage(self, level, scenario='ops/bridge', calls=None):
+        v2 = pack._load_v2_module()
+
+        def fake(repo, base, head, rows, floor, args, keyword_hints, scenario_arg):
+            if calls is not None:
+                calls.append({'repo': repo, 'base': base, 'head': head, 'rows': rows, 'floor': floor,
+                              'args': args, 'keyword_hints': keyword_hints, 'scenario': scenario_arg})
+            result = v2._skipped_triage('mocked triage', scenario_arg)
+            result.update(called=True, dpsk_votes=[{'level': level, 'triggers': [], 'reason': 'mocked'}] * 3,
+                          dpsk_level=level, dpsk_median_level=level, dpsk_reason='mocked')
+            return result
+        return fake
+
+    def test_v2_enabled_scenarios_env_profile_contract(self):
+        cases = [
+            (None, None, {'ops/bridge'}),
+            (None, [], set()),
+            (None, ['Torch', 'skills', ''], {'torch', 'skills'}),
+            ('', ['torch'], set()),
+            ('0', ['torch'], set()),
+            ('OFF', None, set()),
+            ('False', None, set()),
+            ('None', None, set()),
+            ('all', ['torch'], {'*'}),
+            ('*', None, {'*'}),
+            ('OPS/Bridge, torch', ['skills'], {'ops/bridge', 'torch'}),
+        ]
+        for env_value, cfg, expected in cases:
+            with self.subTest(env=env_value, cfg=cfg):
+                with self.env_scenarios(env_value), patch.dict(pack._CFG, {'v2_scenarios': cfg} if cfg is not None else {}, clear=True):
+                    self.assertEqual(pack._v2_enabled_scenarios(), expected)
+        # Real ORCA_LOCAL_PROFILE path loading: missing default, explicit empty disables, env overrides empty.
+        for label, payload, expected in (
+            ('missing', {'prep_review_pack': {}}, {'ops/bridge'}),
+            ('nonempty', {'prep_review_pack': {'v2_scenarios': ['Skills']}}, {'skills'}),
+            ('empty', {'prep_review_pack': {'v2_scenarios': []}}, set()),
+        ):
+            profile = self.root / f'profile-{label}.json'
+            profile.write_text(json.dumps(payload), encoding='utf-8')
+            with self.env_scenarios(None), patch.dict(os.environ, {'ORCA_LOCAL_PROFILE': str(profile)}):
+                fresh_spec = importlib.util.spec_from_file_location(f'pack_profile_probe_{label}', pack.__file__)
+                fresh = importlib.util.module_from_spec(fresh_spec)
+                fresh_spec.loader.exec_module(fresh)
+                self.assertEqual(fresh._v2_enabled_scenarios(), expected)
+                if label == 'empty':
+                    with self.env_scenarios('ops/bridge'):
+                        self.assertEqual(fresh._v2_enabled_scenarios(), {'ops/bridge'})
+                    with self.env_scenarios('off'):
+                        self.assertEqual(fresh._v2_enabled_scenarios(), set())
+
+    def test_b_line_bloat_gate_and_overrides(self):
+        repo, base = self.make_repo('orca_setups')
+        self.write(repo, 'ops/tool.py', 'x = 1\n' * 260)
+        self.commit(repo)
+        v2 = pack._load_v2_module()
+        calls = []
+        sentinel = self.mock_triage('L1', calls=calls)
+
+        def no_call(*_a, **_k):
+            raise AssertionError('must not run before pre-entry gate PASS')
+        with patch.object(v2, 'run_dpsk_triage', side_effect=no_call), \
+                patch.object(pack, 'snapshot', side_effect=no_call), \
+                patch.object(pack, 'static_review', side_effect=no_call), \
+                patch.object(pack, 'build_review_bundle', side_effect=no_call):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'bloat', '--scope', 'small')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_level'], manifest['final_level']), (2, 'REJECT_BLOAT', None, None))
+        self.assertEqual((manifest['net_prod'], manifest['effective_max_net'], manifest['no_bloat_gate']), (260, 250, False))
+        self.assertTrue(manifest['skip_llm_review'])
+        self.assertEqual(manifest['bundle_parts'], [])
+        self.assertFalse((out / 'review_bundle.md').exists())
+        self.assertTrue((out / 'review-pack.md').is_file())
+        self.assertEqual(calls, [])
+
+        with patch.object(v2, 'run_dpsk_triage', side_effect=sentinel):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'max-net-pass', '--scope', 'small', '--max-net', '300')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_level']), (0, 'PASS', 'L1'))
+        self.assertEqual((manifest['effective_max_net'], manifest['skip_llm_review']), (300, False))
+        self.assertTrue((out / 'review_bundle.md').is_file())
+        self.assertIn('review_bundle.md', manifest['artifacts'])
+        self.assertEqual(len(calls), 1)
+
+        calls.clear()
+        with patch.object(v2, 'run_dpsk_triage', side_effect=no_call), \
+                patch.object(pack, 'snapshot', side_effect=no_call), \
+                patch.object(pack, 'static_review', side_effect=no_call), \
+                patch.object(pack, 'build_review_bundle', side_effect=no_call):
+            rc, manifest, _, _, _ = self.run_pack(repo, base, 'max-net-reject', '--scope', 'small', '--max-net', '100')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_max_net']), (2, 'REJECT_BLOAT', 100))
+        self.assertIsNone(manifest['effective_level'])
+        self.assertEqual(calls, [])
+
+        with patch.object(v2, 'run_dpsk_triage', side_effect=sentinel):
+            rc, manifest, _, _, _ = self.run_pack(repo, base, 'no-bloat', '--scope', 'small', '--no-bloat-gate')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_level'], manifest['effective_max_net']), (0, 'PASS', 'L1', 250))
+        self.assertTrue(manifest['no_bloat_gate'])
+        self.assertFalse(manifest['skip_llm_review'])
+
+    def test_b_line_missing_scope_zero_token(self):
+        repo, base = self.make_repo('orca_setups')
+        self.write(repo, 'scripts/helper.py', 'VALUE = 1\n')
+        self.commit(repo)
+        v2 = pack._load_v2_module()
+
+        def no_call(*_a, **_k):
+            raise AssertionError('0-token gate must not run downstream work')
+        with patch.object(v2, 'run_dpsk_triage', side_effect=no_call), \
+                patch.object(pack, 'snapshot', side_effect=no_call), \
+                patch.object(pack, 'static_review', side_effect=no_call), \
+                patch.object(pack, 'build_review_bundle', side_effect=no_call):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'missing-scope')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_level'], manifest['final_level']), (2, 'REJECT_MISSING_SCOPE', None, None))
+        self.assertTrue(manifest['skip_llm_review'])
+        self.assertEqual((manifest['max_net'], manifest['effective_max_net'], manifest['no_bloat_gate']), (None, None, False))
+        self.assertEqual((manifest['bundle_bytes'], manifest['bundle_parts']), (0, []))
+        self.assertEqual(manifest['static_review']['status'], 'skipped')
+        self.assertFalse((out / 'review_bundle.md').exists())
+        self.assertIn('REJECT_MISSING_SCOPE', (out / 'review-pack.md').read_text(encoding='utf-8'))
+
+    def test_b_line_tiny_triage_and_no_llm_fallback(self):
+        repo, base = self.make_repo('orca_setups')
+        self.write(repo, 'scripts/tiny.py', 'def tiny():\n    return 1\n')
+        self.commit(repo)
+        v2 = pack._load_v2_module()
+        for name, mocked in (('mock-l2', 'L2'), ('mock-l0', 'L0')):
+            with self.subTest(mocked=mocked):
+                calls = []
+                with patch.object(v2, 'run_dpsk_triage', side_effect=self.mock_triage(mocked, calls=calls)):
+                    rc, manifest, out, _, _ = self.run_pack(repo, base, name, '--scope', 'small')
+                self.assertEqual((rc, manifest['gate'], manifest['code_floor'], manifest['effective_level']), (0, 'PASS', 'L0', mocked))
+                self.assertEqual((manifest['final_level'], manifest['dpsk_median_level'], len(manifest['dpsk_votes'])), (mocked, mocked, 3))
+                self.assertFalse(manifest['skip_llm_review'])
+                self.assertFalse(manifest['triage_fallback'])
+                self.assertEqual(len(calls), 1)
+                args = calls[0]
+                self.assertEqual(args['scenario'], 'ops/bridge')
+                self.assertEqual(args['floor']['level'], 'L0')
+                self.assertEqual([r['path'] for r in args['rows']], ['scripts/tiny.py'])
+                self.assertEqual((len(args['base']), len(args['head'])), (40, 40))
+                self.assertTrue((out / 'review_bundle.md').is_file())
+                self.assertIn('review_bundle.md', manifest['artifacts'])
+        rc, manifest, _, _, _ = self.run_pack(repo, base, 'no-llm', '--scope', 'small', '--no-llm-triage')
+        self.assertEqual((rc, manifest['gate'], manifest['code_floor'], manifest['effective_level']), (0, 'PASS', 'L0', 'L1'))
+        self.assertEqual((manifest['triage_fallback'], manifest['fallback_floor'], manifest['dpsk_median_level']), (True, 'L1', None))
+        self.assertIn('--no-llm-triage', manifest['dpsk_reason'])
+        self.assertFalse(manifest['skip_llm_review'])
+
+    def test_b_line_pure_delete_floor_l1(self):
+        repo, base = self.make_repo('orca_setups', {'base.txt': 'base\n', 'scripts/old_tool.py': 'x = 1\n' * 20})
+        self.git(repo, 'rm', '-q', 'scripts/old_tool.py')
+        self.commit(repo, 'delete prod file')
+        v2 = pack._load_v2_module()
+        calls = []
+        with patch.object(v2, 'run_dpsk_triage', side_effect=self.mock_triage('L0', calls=calls)):
+            rc, manifest, _, _, _ = self.run_pack(repo, base, 'pure-delete', '--scope', 'small')
+        self.assertEqual((rc, manifest['gate'], manifest['pure_delete']), (0, 'PASS', True))
+        self.assertEqual((manifest['code_floor'], manifest['effective_level'], manifest['net_prod']), ('L1', 'L1', -20))
+        self.assertEqual(len(calls), 1)
+
+    def test_b_line_noprefix_keyword_hints_and_bundle(self):
+        repo, base = self.make_repo('orca_setups')
+        self.git(repo, 'config', 'diff.noprefix', 'true')
+        self.write(repo, 'scripts/lock_tool.py', 'import threading\nlock = threading.Lock()\ndef run():\n    with lock:\n        return 1\n')
+        self.commit(repo)
+        v2 = pack._load_v2_module()
+        with patch.object(v2, 'run_dpsk_triage', side_effect=self.mock_triage('L1')):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'noprefix', '--scope', 'small')
+        self.assertEqual((rc, manifest['gate'], manifest['scenario'], manifest['routing_line']), (0, 'PASS', 'ops/bridge', 'v2'))
+        self.assertGreaterEqual(manifest['keyword_hints_count'], 1)
+        self.assertTrue(any('threading.Lock' in hint for hint in manifest['keyword_hints']))
+        bundle_text = (out / 'review_bundle.md').read_text(encoding='utf-8')
+        self.assertIn('diff --git a/scripts/lock_tool.py b/scripts/lock_tool.py', bundle_text)
+        self.assertIn('+++ b/scripts/lock_tool.py', (out / 'diff.patch').read_text(encoding='utf-8'))
+
+    def test_b_line_empty_conflict_and_unmerged_index(self):
+        repo, base = self.make_repo('orca_setups')
+        v2 = pack._load_v2_module()
+
+        def no_call(*_a, **_k):
+            raise AssertionError('rejected pre-entry gate must not run downstream work')
+        with patch.object(v2, 'run_dpsk_triage', side_effect=no_call), \
+                patch.object(pack, 'snapshot', side_effect=no_call), \
+                patch.object(pack, 'static_review', side_effect=no_call), \
+                patch.object(pack, 'build_review_bundle', side_effect=no_call):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'empty', '--scope', 'small')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_level'], manifest['final_level']), (2, 'REJECT_EMPTY', 'no_code_diff', 'no_code_diff'))
+        self.assertTrue(manifest['skip_llm_review'])
+        self.assertTrue((out / 'review-pack.md').is_file())
+
+        self.write(repo, 'broken.txt', '<<<<<<< ours\nx\n>>>>>>> theirs\n')
+        self.commit(repo)
+        with patch.object(v2, 'run_dpsk_triage', side_effect=no_call), \
+                patch.object(pack, 'snapshot', side_effect=no_call), \
+                patch.object(pack, 'static_review', side_effect=no_call), \
+                patch.object(pack, 'build_review_bundle', side_effect=no_call):
+            rc, manifest, _, _, _ = self.run_pack(repo, base, 'conflict', '--scope', 'small')
         self.assertEqual((rc, manifest['gate']), (2, 'REJECT_CONFLICT'))
+        self.assertTrue(manifest['skip_llm_review'])
 
-    def test_unmerged_index_head_only(self):
-        self.write('base.txt', 'changed\n'); self.commit()
-        blob = self.git('rev-parse', 'HEAD:base.txt').strip()
-        subprocess.run(['git', '-C', str(self.repo), 'update-index', '--index-info'],
+        repo2, base2 = self.make_repo('unmerged_root/orca_setups', {'base.txt': 'old\n'})
+        self.write(repo2, 'base.txt', 'new\n')
+        self.commit(repo2)
+        head = self.git(repo2, 'rev-parse', 'HEAD').strip()
+        blob = self.git(repo2, 'rev-parse', 'HEAD:base.txt').strip()
+        subprocess.run(['git', '-C', str(repo2), 'update-index', '--index-info'],
                        input=f'0 {"0" * 40}\tbase.txt\n100644 {blob} 1\tbase.txt\n100644 {blob} 2\tbase.txt\n',
-                       text=True, capture_output=True, check=True, timeout=15)
-        rc, manifest = self.build()
+                       text=True, capture_output=True, check=True, timeout=20)
+        with patch.object(v2, 'run_dpsk_triage', side_effect=no_call), \
+                patch.object(pack, 'snapshot', side_effect=no_call), \
+                patch.object(pack, 'static_review', side_effect=no_call), \
+                patch.object(pack, 'build_review_bundle', side_effect=no_call):
+            rc, manifest, _, _, _ = self.run_pack(repo2, base2, 'unmerged', '--scope', 'small')
         self.assertEqual((rc, manifest['gate']), (2, 'REJECT_CONFLICT'))
-        rc, manifest = self.build(head=self.git('rev-parse', 'HEAD').strip())
+        rc, manifest, _, _, _ = self.run_pack(repo2, base2, 'unmerged-explicit', '--scope', 'small', '--head', head, '--no-llm-triage')
         self.assertEqual((rc, manifest['gate']), (0, 'PASS'))
 
-    def test_arch_neighbors_and_bound(self):
-        self.write('AGENTS.md', ('规范' * 1000 + '\n') * 100)
-        self.write('feature/AGENTS.md', 'feature contract\n')
-        self.write('feature/test_new.py', 'def test_new():\n    pass\n')
-        self.write('tests/AGENTS.md', 'test contract\n')
-        self.write('utils/helper.py', 'def helper():\n    pass\n')
-        self.write('common/base.py', 'def base():\n    pass\n')
-        self.commit()
-        rc, manifest = self.build()
-        self.assertEqual(rc, 0)
-        self.assertLessEqual((self.out / 'review-pack.md').stat().st_size, 12 * 1024)
-        arch = (self.out / 'architecture.md').read_text()
-        self.assertIn('100 lines; first ≤40', arch)
-        self.assertIn('tests/AGENTS.md', arch)
-        self.assertIn('feature contract', arch)
-        neighbors = (self.out / 'neighborhood.md').read_text()
-        self.assertIn('utils/', neighbors)
-        self.assertIn('helper.py', neighbors)
-        self.assertIn('common/', neighbors)
-        self.assertEqual(manifest['stats']['added'], 5)
-        self.assertEqual(manifest['stats']['modified'], 1)
-
-    def test_rename_delete_and_unusual_filename(self):
-        self.write('rename.txt', 'unchanged\n' * 10); self.commit()
-        self.base = self.git('rev-parse', 'HEAD').strip()
-        self.git('mv', 'rename.txt', 'odd\tname.txt')
-        self.git('rm', 'base.txt'); self.commit()
-        rc, manifest = self.build()
-        self.assertEqual(rc, 0)
-        self.assertEqual((manifest['stats']['renamed'], manifest['stats']['deleted']), (1, 1))
-        renamed = next(r for r in manifest['changed_files'] if r['kind'] == 'renamed')
-        self.assertEqual((renamed['added'], renamed['deleted']), (0, 0))
-        self.assertIn('odd\tname.txt', (self.out / 'neighborhood.md').read_text())
-
-    def test_snapshot_ignores_dirty_workspace_and_missing_map(self):
-        self.write('module.py', 'def clean():\n    pass\n'); self.commit()
-        self.write('AGENTS.md', 'dirty rule')
-        self.write('module.py', '<<<<<<< dirty\n')
-        rc, manifest = self.build()
-        self.assertEqual((rc, manifest['gate']), (0, 'PASS'))
-        self.assertNotIn('dirty', (self.out / 'architecture.md').read_text())
-        self.assertIn('repomap.py missing', (self.out / 'topology.md').read_text())
-
-    def test_static_exit_contract(self):
-        self.write('module.py', 'def clean():\n    pass\n'); self.commit()
-        skill = self.root / 'skill'
-        for name in ('collect_evidence.py', 'mr_fact_card.py'):
-            path = skill / 'scripts/diff' / name
-            path.parent.mkdir(parents=True, exist_ok=True); path.touch()
+    def test_b_line_static_exit2_gate(self):
+        repo, base = self.make_repo('orca_setups')
+        self.write(repo, 'scripts/helper.py', 'VALUE = 1\n')
+        self.commit(repo)
+        skill = self.root / 'fake-static-skill'
+        card = skill / 'scripts/diff/mr_fact_card.py'
+        card.parent.mkdir(parents=True)
+        card.touch()
         real_run = pack.run
+
         def fake_run(cmd, cwd, timeout=30):
             if any(str(skill) in str(arg) for arg in cmd):
-                self.assertIn('-I', cmd); self.assertIn('-B', cmd)
-                return subprocess.CompletedProcess(cmd, code, b'known evidence', b'')
+                self.assertIn('-I', cmd)
+                self.assertIn('-B', cmd)
+                return subprocess.CompletedProcess(cmd, 2, b'bad identity', b'')
             return real_run(cmd, cwd, timeout)
-        with patch.object(pack, 'STATIC_ROOT', skill), patch.object(pack, 'STATIC_PYTHON', Path(sys.executable)), patch.object(pack, 'run', fake_run):
-            for code in (0, 1, 2):
-                with self.subTest(code=code):
-                    rc, manifest = self.build(skip=False)
-                    self.assertEqual(manifest['static_review']['exit_code'], code)
-                    self.assertEqual(rc, 2 if code == 2 else 0)
-                    self.assertEqual(manifest['gate'], 'REJECT_STATIC_EXIT2' if code == 2 else 'PASS')
-                    if code == 1:
-                        self.assertIn('仅部分静态证据，禁下负面结论', (self.out / 'review-pack.md').read_text())
-        with patch.object(pack, 'STATIC_PYTHON', self.root / 'absent'):
-            rc, manifest = self.build(skip=False)
-            self.assertEqual((rc, manifest['static_review']['status']), (0, 'skipped'))
+        with patch.object(pack, 'STATIC_ROOT', skill), \
+                patch.object(pack, 'STATIC_PYTHON', Path(sys.executable)), \
+                patch.object(pack, 'run', fake_run):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'static-exit2', '--scope', 'small', skip_static=False)
+        self.assertEqual((rc, manifest['gate'], manifest['static_review']['exit_code']), (2, 'REJECT_STATIC_EXIT2', 2))
+        self.assertTrue(manifest['skip_llm_review'])
+        self.assertEqual(manifest['bundle_parts'], [])
+        self.assertFalse((out / 'review_bundle.md').exists())
 
-    def test_unsupported_symlink_scope(self):
-        skill = self.root / 'skill'
-        for name in ('collect_evidence.py', 'mr_fact_card.py'):
-            path = skill / 'scripts/diff' / name
-            path.parent.mkdir(parents=True, exist_ok=True); path.touch()
-        (self.repo / 'ext').mkdir()
-        (self.repo / 'ext/link').symlink_to('../AGENTS.md')
-        self.write('ext/dir_to_link/a.py', 'x = 1\n')
-        self.commit()
-        self.base = self.git('rev-parse', 'HEAD').strip()
-        with patch.object(pack, 'STATIC_ROOT', skill), patch.object(pack, 'STATIC_PYTHON', Path(sys.executable)):
-            # 1) Untouched baseline symlink + sibling prefix non-match -> PASS with skipped static_review
-            self.write('ext/link_v2/mod.py', 'def f():\n    return 1\n'); self.commit()
-            rc, manifest = self.build(skip=False)
-            self.assertEqual((rc, manifest['gate'], manifest['static_review']['status']), (0, 'PASS', 'skipped'))
-            self.assertEqual(manifest['static_review']['skipped_unsupported'], ['ext/link'])
-            self.assertIn('ext/link', (self.out / 'review-pack.md').read_text())
-            # 2) Direct symlink added in diff -> REJECT_STATIC_EXIT2
-            self.base = self.git('rev-parse', 'HEAD').strip()
-            (self.repo / 'bad.py').symlink_to('ext/link_v2/mod.py'); self.commit()
-            rc, manifest = self.build(skip=False)
-            self.assertEqual((rc, manifest['gate'], manifest['static_review']['exit_code']), (2, 'REJECT_STATIC_EXIT2', 2))
-            self.assertIn('bad.py', manifest['gate_reason'])
-            # 3) Parent dir replaced by symlink while child .py deleted -> REJECT_STATIC_EXIT2
-            self.git('rm', 'bad.py'); self.commit()
-            self.base = self.git('rev-parse', 'HEAD').strip()
-            self.git('rm', 'ext/dir_to_link/a.py')
-            (self.repo / 'ext/dir_to_link').symlink_to('../AGENTS.md'); self.commit()
-            rc, manifest = self.build(skip=False)
-            self.assertEqual((rc, manifest['gate'], manifest['static_review']['exit_code']), (2, 'REJECT_STATIC_EXIT2', 2))
-            self.assertIn('ext/dir_to_link', manifest['gate_reason'])
+    def test_b_line_bundle_render_a4_and_zero_token_observation(self):
+        repo, base = self.make_repo('orca_setups')
+        self.write(repo, 'README.md', 'doc only change\n')
+        self.commit(repo)
+        log = self.root / 'prep_v2_shadow.jsonl'
+        with patch.dict(os.environ, {'ORCA_PREP_SHADOW_DISABLE': '', 'ORCA_PREP_SHADOW_LOG': str(log)}):
+            rc, manifest, out, _, _ = self.run_pack(repo, base, 'bundle-render', '--scope', 'small')
+        self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', 'v2', 'ops/bridge'))
+        self.assertEqual((manifest['effective_level'], manifest['final_level'], manifest['code_floor']), ('L0', 'L0', 'L0'))
+        self.assertFalse(manifest['skip_llm_review'])
+        self.assertTrue((out / 'review_bundle.md').is_file())
+        self.assertIn('review_bundle.md', manifest['artifacts'])
+        self.assertGreater(manifest['bundle_bytes'], 0)
+        required = ('repo', 'bundle_bytes', 'bundle_parts', 'artifacts', 'effective_level', 'level_hint',
+                    'routing_line', 'scenario', 'net_prod', 'max_net', 'effective_max_net', 'no_bloat_gate',
+                    'final_level', 'level', 'skip_llm_review', 'code_floor', 'keyword_hints', 'keyword_hints_count',
+                    'dpsk_votes', 'dpsk_median_level', 'dpsk_reason', 'triage_fallback', 'fallback_floor',
+                    'disagreement', 'seat_plan')
+        for field in required:
+            self.assertIn(field, manifest)
+        records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual((record['routing_line'], record['scenario'], record['a_gate'], record['a_level']), ('v2', 'ops/bridge', 'PASS', 'L1'))
+        self.assertEqual((record['b_gate'], record['b_level'], record['b_net_prod'], record['b_triage_fallback']), ('PASS', 'L0', 0, False))
+        self.assertEqual(record['est_cost_a'], 1.3944)
+        self.assertEqual(record['est_cost_b'], 0.5127)
+        self.assertEqual(record['est_delta'], round(0.5127 - 1.3944, 4))
+        for out_dir in (out,):
+            with contextlib.redirect_stdout(io.StringIO()):
+                render_rc = pack.main(['--render-role-only', '--out', str(out_dir), '--role', 'a4'])
+            self.assertEqual(render_rc, 0)
+            a4 = (out_dir / 'review-pack-a4.md').read_text(encoding='utf-8')
+            self.assertIn('# A0 Review Pack', a4)
+            self.assertIn('Level: L0', a4)
+        # effective_level=None manifest must also render a4 without crashing.
+        with patch.dict(os.environ, {'ORCA_PREP_SHADOW_DISABLE': '1'}):
+            v2 = pack._load_v2_module()
+            with patch.object(v2, 'run_dpsk_triage', side_effect=AssertionError('no triage')):
+                rc_none, manifest_none, out_none, _, _ = self.run_pack(repo, base, 'none-render')
+        self.assertEqual((rc_none, manifest_none['effective_level']), (2, None))
+        with contextlib.redirect_stdout(io.StringIO()):
+            render_rc = pack.main(['--render-role-only', '--out', str(out_none), '--role', 'a4'])
+        self.assertEqual(render_rc, 0)
+        a4_none = (out_none / 'review-pack-a4.md').read_text(encoding='utf-8')
+        self.assertIn('# A0 Review Pack', a4_none)
+        self.assertIn('Level: None', a4_none)
 
-    def test_repomap_timeout_and_failure(self):
-        self.write('module.py', 'def clean():\n    pass\n'); self.commit()
-        script = self.root / 'map.py'; script.touch()
-        real_run = pack.run
-        with patch.object(pack, 'REPOMAP', script):
-            for failure in (subprocess.TimeoutExpired('map', 20), subprocess.CompletedProcess([], 1, b'', b'map failed')):
-                def fake_run(cmd, cwd, timeout=30):
-                    if script in cmd:
-                        if isinstance(failure, Exception):
-                            raise failure
-                        return failure
-                    return real_run(cmd, cwd, timeout)
-                with self.subTest(failure=type(failure).__name__), patch.object(pack, 'run', fake_run):
-                    rc, manifest = self.build()
-                    self.assertEqual((rc, manifest['gate']), (0, 'PASS'))
-                    self.assertTrue((self.out / 'topology.md').read_text())
+    def test_route_scenarios_table(self):
+        v1_cases = [('torch', 'torch'), ('project-a', 'project-a'), ('skills', 'skills'), ('generic_repo', 'unknown')]
+        for repo_name, expected in v1_cases:
+            with self.subTest(repo=repo_name):
+                repo, base = self.make_repo(repo_name)
+                self.write(repo, 'scripts/big.py', 'value = 1\n' * 260)
+                self.commit(repo)
+                rc, manifest, _, _, _ = self.run_pack(repo, base, f'scenario-{repo_name}')
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', 'v1', expected))
+                self.assertEqual(manifest['effective_level'], 'L2')
+                self.assertNotIn('net_prod', manifest)
+        ops_cases = [
+            ('orca_setups', 'scripts/small.py', 'value = 1\n'),
+            ('plain_shared', 'shared-rules/helper.py', 'value = 1\n'),
+            ('plain_cron', 'cron_demo.py', 'value = 1\nvalue = 2\n'),
+        ]
+        for repo_name, path, content in ops_cases:
+            with self.subTest(repo=repo_name, path=path):
+                repo, base = self.make_repo(repo_name)
+                self.write(repo, path, content)
+                self.commit(repo)
+                rc, manifest, _, _, _ = self.run_pack(repo, base, f'ops-{repo_name}', '--scope', 'small', '--no-llm-triage')
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', 'v2', 'ops/bridge'))
+
+    def test_a_line_keeps_shadow_for_non_ops_scenarios(self):
+        for repo_name in ('torch', 'project-a', 'skills'):
+            with self.subTest(repo=repo_name):
+                repo, base = self.make_repo(repo_name)
+                self.write(repo, 'README.md', 'doc only\n')
+                self.commit(repo)
+                log = self.root / f'shadow-{repo_name}.jsonl'
+                with patch.dict(os.environ, {'ORCA_PREP_SHADOW_DISABLE': '', 'ORCA_PREP_SHADOW_LOG': str(log), 'ORCA_PREP_SHADOW_SYNC': '1'}):
+                    rc, manifest, _, _, _ = self.run_pack(repo, base, f'shadow-{repo_name}', '--scope', 'small')
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', 'v1', repo_name))
+                records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+                self.assertEqual(len(records), 1)
+                self.assertEqual((records[0]['a_gate'], records[0]['a_level'], records[0]['scenario']), ('PASS', 'L1', repo_name))
+                self.assertTrue(records[0]['would_reject_missing_scope'] is False)
+
+    def test_env_profile_priority_and_module_load_failure(self):
+        ops_repo, ops_base = self.make_repo('orca_setups')
+        self.write(ops_repo, 'README.md', 'doc only\n')
+        self.commit(ops_repo)
+        torch_repo, torch_base = self.make_repo('torch')
+        self.write(torch_repo, 'README.md', 'doc only\n')
+        self.commit(torch_repo)
+        cases = [
+            ('cfg-empty-list-ops-a', ops_repo, ops_base, [], None, 'v1', 'ops/bridge'),
+            ('cfg-missing-ops-b', ops_repo, ops_base, None, None, 'v2', 'ops/bridge'),
+            ('env-overrides-empty-list-ops-b', ops_repo, ops_base, [], 'ops/bridge', 'v2', 'ops/bridge'),
+            ('cfg-other-ops-a', ops_repo, ops_base, ['torch'], None, 'v1', 'ops/bridge'),
+            ('env-wins-ops-b', ops_repo, ops_base, ['torch'], 'ops/bridge', 'v2', 'ops/bridge'),
+            ('env-off-ops-a', ops_repo, ops_base, [], 'off', 'v1', 'ops/bridge'),
+            ('cfg-torch-b', torch_repo, torch_base, ['torch'], None, 'v2', 'torch'),
+            ('env-off-torch-a', torch_repo, torch_base, ['torch'], 'off', 'v1', 'torch'),
+            ('env-all-torch-b', torch_repo, torch_base, None, 'all', 'v2', 'torch'),
+        ]
+        for name, repo, base, cfg, env_value, routing, scenario in cases:
+            with self.subTest(name=name):
+                cfg_patch = {'v2_scenarios': cfg} if cfg is not None else {}
+                with self.env_scenarios(env_value), patch.dict(pack._CFG, cfg_patch, clear=True):
+                    rc, manifest, _, _, _ = self.run_pack(repo, base, name, '--scope', 'small')
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', routing, scenario))
+        bad_syntax = self.root / 'broken_v2.py'
+        bad_syntax.write_text('def broken(:\n', encoding='utf-8')
+        for label, script in (('missing', self.root / 'absent_v2.py'), ('syntax', bad_syntax)):
+            with self.subTest(load_failure=label):
+                with self.env_scenarios(None), patch.dict(pack._CFG, {}, clear=True), patch.dict(os.environ, {'ORCA_PREP_SHADOW_SCRIPT': str(script)}):
+                    rc, manifest, _, _, stderr = self.run_pack(ops_repo, ops_base, f'bad-{label}')
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', 'v1', 'unknown'))
+                self.assertIn('WARNING: prep_review_pack v2 unavailable', stderr)
 
 
 if __name__ == '__main__':

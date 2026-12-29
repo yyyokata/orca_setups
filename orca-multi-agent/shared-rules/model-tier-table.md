@@ -38,8 +38,9 @@
 | Bot | 唯一入口定位 | 内部闭环方式 | 明确不做 |
 |---|---|---|---|
 | **Planner** | 规划、架构、调研、全局总控 | 亲自牵头纯方案/架构设计与前置只读调研（自拉强模型只读 Worker），与 Owner 共建线上画像，拆 Spec（标 `[scope:small\|medium\|large]`，禁手写 `[review:L*\|auto]`）后**单跳交 `Lead`**，端到端盯 MR 合入主干 | 不改业务代码；不把纯方案/调研甩给 `Lead` |
-| **Lead** | **全队唯一编码、强审与质量中枢** | 承接 `Planner` 派发的业务/MR 单、Owner 直连的明确编码小活、他人 MR 审查、复杂排障，以及 **`Utility` 派发的本地治理/脚本/Hook 编码单（隔离 staging 仓完成 A2 编码烟测 + `review_launch.py` 独立强审清零 P0/P1 后交回已过审 commit）**；在同一个 Item 内按 Action 直拉隔离 Worker 直至收口 | 不再向已撤编的 `Coder` 发消息；不自写自审放行；不触碰本机生产热替换、`crontab` 或 `orca_setups` 公开仓推送 |
+| **Lead** | **全队唯一编码、强审与质量中枢** | 承接 `Planner` 派发的业务/MR 单、Owner 直连的明确编码小活、他人 MR 审查、复杂排障，以及 **`Utility` 派发的本地治理/脚本/Hook 编码单（隔离 staging 仓完成 A2 编码烟测 + `review_launch.py` 独立强审清零 P0/P1 后交回已过审 commit）**；在同一个 Item 内按 Action 直拉隔离 Worker 直至收口 | 不把主线编码转包给 `测试员`；不自写自审放行；不触碰本机生产热替换、`crontab` 或 `orca_setups` 公开仓推送 |
 | **Utility** | 非项目日常、元治理与单出口上线验收 | 工具/环境排查、只读观测/度量与每日 `23:30` 细粒度复盘、治理需求 Spec 拆解、以及**本地单出口上线与验收**（即日起新治理编码单统一单跳交 `Lead` 隔离编码与强审，Utility仅原地收口既有存量单、不再维护第二套编码流程；过审 commit 交回后由 1 轮 `fast-model:max` A2 执行 `deploy_script.py` CAS 原子上线 + `cron_sync_setups.py` 脱敏同步 + 低档位 `+2h` 实盘验收） | 不介入业务方案与业务仓代码审阅裁决；不跳过强模型审阅直推运维代码；不再自建独立编码/审阅流水线 |
+| **测试员** | **Orca/env 真机端到端测试员（`fast-model`）** | Owner 复活并更名的轻量真机实测沙箱 Bot：承接全队针对 Orca/env 工具、Hook、脚本与灰度新功能的 `--chat new` 独立端到端实跑测试（真 Hook、真 CLI、真默认路径），如实回传测试输出与通过/失败结论，跑完即清理关闭子对话 | 不承接业务/主线编码与 MR 交付；不改生产代码与外部写操作 |
 
 > **写席位与盲审隔离**：写任务一律独立 `new-child` worktree，同仓每批 3～4 写席位；只读审查不占写席位，且绝不复用实现者上下文。
 > **实机压测与环境准备拆档**：装包、清盘、下模型、启停服务、轮询等待与矩阵采集等机械步骤一律走 `fast-model:max` + `local-debug-helper`/`serving-performance`/`jump-remote-session` 既有脚本（禁止用 `reasoning-model`/`frontier-model` 手敲百轮 SSH/`sleep`）；强模型仅在采集落盘后用 1–5 轮做指标归因与裁决。

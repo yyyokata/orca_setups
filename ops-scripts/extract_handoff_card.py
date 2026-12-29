@@ -30,7 +30,7 @@ COMMIT_SHA_RE = re.compile(r"\[([A-Za-z0-9_./-]+)\s+([0-9a-f]{7,40})\]")
 FAIL_HINT_RE = re.compile(r"(Exit code [1-9]|FAILED|AssertionError|Traceback|ERROR:|exit=[1-9])")
 NOISE_PREFIXES = ("──── From:", "---- From:", "[Orca:", "[Orca sent ", "This session is being continued", "You are working inside Orca")
 PREAMBLE_PREFIXES = ("[Orca:", "[Orca rules update]", "[Your memory/", "[Your MEMORY.md", "[Your SOUL.md",
-                     "[The skills from your linked projects")
+                     "[The skills from your linked projects", "[Since your last message:")
 
 
 def _clean_one_line(text: str, limit: int = 110) -> str:
@@ -87,8 +87,19 @@ def _strip_orca_preambles(text: str) -> str:
         skills = head.startswith("[The skills from your linked projects")
         soul = head.startswith("[Your SOUL.md")
         mem = head.startswith(("[Your memory/", "[Your MEMORY.md"))
+        since = head.startswith("[Since your last message:")
         i += 1
-        if skills:
+        if since:
+            depth = head.count("[") - head.count("]")
+            j = i
+            while depth > 0 and j < n:
+                depth += lines[j].count("[") - lines[j].count("]")
+                j += 1
+            if depth > 0:
+                i -= 1
+                break
+            i = j
+        elif skills:
             while i < n and not lines[i].strip(): i += 1
             if i < n and lines[i].strip() == "## Skills from linked projects": i += 1
             while i < n and not lines[i].strip(): i += 1
@@ -110,7 +121,7 @@ def _strip_orca_preambles(text: str) -> str:
         elif mem:
             while i < n:
                 cur = lines[i].strip()
-                if not cur or cur.startswith(("Changed:", "Added:", "Removed:")):
+                if not cur or cur.startswith(("Changed:", "Added:", "Removed:", "New:", "Deleted:")):
                     i += 1
                 elif cur.startswith("<<<"):
                     i = skip_fence(i)
@@ -295,7 +306,7 @@ def parse_transcript(jsonl_path: Path) -> dict:
 
             if not obj.get("isSidechain") and obj.get("type") in ("user", "assistant"):
                 hhmm = _turn_hhmm(obj.get("timestamp"))
-                if role == "user":
+                if role == "user" and not (obj.get("isCompactSummary") or obj.get("isMeta")):
                     keep = []
                     for t in _text_blocks(content):
                         c = _strip_system_reminders(t)
