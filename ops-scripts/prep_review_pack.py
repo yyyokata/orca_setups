@@ -207,6 +207,10 @@ def _is_prod_path(path):
     return not is_doc(path) and not is_test(path)
 
 
+def _bundle_prio(path):
+    return (2 if is_doc(path) else (1 if is_test(path) else 0), path)
+
+
 def classify_row(row):
     path = row.get('path') or ''
     old = row.get('old_path')
@@ -990,17 +994,28 @@ def _bundle_split(doc, limit):
     return chunks + ([data] if data else [])
 def build_review_bundle(source, out, rows, patch_bytes, meta):
     patch = text(patch_bytes); stats = meta.get('stats') or {}; diff_ptr = out / 'diff.patch'
-    doc = [f"# Review bundle ({meta.get('base', '')[:12]}..{meta.get('head', '')[:12]})", f"- BASE..HEAD: {meta.get('base')} .. {meta.get('head')}；{stats.get('files', len(rows))} files, +{stats.get('added_lines', 0)}/-{stats.get('deleted_lines', 0)} lines", "- 本 bundle 已含改动 diff、改动符号完整函数体与 1 跳调用方位置，禁止无故重跑全量 `git diff` / `git show`；bundle 标明省略处请局部 `Read(offset, limit)` 或单文件 pathspec 核验。", '', '## 1. Diff']
+    doc = [f"# Review bundle ({meta.get('base', '')[:12]}..{meta.get('head', '')[:12]})", f"- BASE..HEAD: {meta.get('base')} .. {meta.get('head')}；{stats.get('files', len(rows))} files, +{stats.get('added_lines', 0)}/-{stats.get('deleted_lines', 0)} lines", "- 本 bundle 已含改动 diff、改动符号完整函数体与 1 跳调用方位置，禁止无故重跑全量 `git diff` / `git show`；bundle 标明省略处请局部 `Read(offset, limit)` 或单文件 pathspec 核验。", '']
+    commits = (meta.get('commits') or '').strip()
+    if commits: doc += ['## 0. Commits (BASE..HEAD)', commits, '']
+    doc.append('## 1. Diff')
     if _utf8_len(patch) <= 49152: doc.append(patch)
     else:
-        budget, parts = 120000 - 128, []
+        budget, parts, cut_files, blocks = 120000 - 128 - 4600, [], [], []
         for block in filter(str.strip, re.split(r'(?m)^(?=diff --git )', patch)):
-            m = re.search(r'^diff --git a/.*? b/(.*?)$', block, re.M); name = m.group(1) if m else '?'
-            piece = _utf8_prefix(block, min(max(0, budget), 32768)) if budget > 0 else f'- [diff 预算耗尽；完整原文：{diff_ptr}] {name}'
-            miss = [l for l in block.splitlines() if l.startswith('@@') and l not in piece] if budget > 0 else []
+            m = re.search(r'^diff --git a/.*? b/(.*?)$', block, re.M); blocks.append((m.group(1) if m else '?', block))
+        for name, block in sorted(blocks, key=lambda x: _bundle_prio(x[0])):
+            if budget <= 0: cut_files.append(f'- [omitted] {name}'); continue
+            cap = min(budget, 32768); truncated = _utf8_len(block) > cap; piece = _utf8_prefix(block, cap)
+            miss = [l for l in block.splitlines() if l.startswith('@@') and l not in piece]
             if miss: piece += '\n[hunk headers]\n' + '\n'.join(miss[:40])
+            if truncated: cut_files.append(f'- [truncated] {name}')
             parts.append(piece); budget -= _utf8_len(piece)
-        tail = f'\n[diff 已按文件截断；完整原文：{diff_ptr}]'; doc.append(_utf8_prefix('\n'.join(parts), 120000 - _utf8_len(tail) - 16) + tail)
+        tail = f'\n[diff 已按文件截断；完整原文：{diff_ptr}]'
+        if cut_files:
+            cut_txt = '\n'.join(cut_files)
+            if _utf8_len(cut_txt) > 4096: cut_txt = _utf8_prefix(cut_txt, 3998) + '\n- ... (more files omitted)'
+            tail += '\n' + cut_txt
+        doc.append(_utf8_prefix('\n'.join(parts), max(0, 120000 - _utf8_len(tail) - 16)) + tail)
     ranges, hunks, cur, n, h, oldp, syms, missed = {}, {}, None, 0, None, None, [], []
     for line in patch.splitlines():
         if line.startswith('diff --git '): cur = None; h = None; m = re.search(r'^diff --git a/.*? b/(.*?)$', line); oldp = m.group(1) if m else None
@@ -1025,14 +1040,17 @@ def build_review_bundle(source, out, rows, patch_bytes, meta):
             if b'\x00' in raw: missed.append(path); continue
             lines_ = fp.read_text(encoding='utf-8', errors='replace').splitlines()
             for hh in hunks.get(path, []):
-                lns_ = [max(1, min(len(lines_), x)) for x in hh[2]] or [max(1, min(len(lines_), hh[0]))]; a, b = max(1, min(lns_) - 20), max(1, min(len(lines_), max(lns_) + 20)); m = re.search(r'(?:def|class|func|function|fn|struct)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})', hh[1]) or re.search(r'(?:[A-Za-z_]\w*::)*([A-Za-z_]\w{3,})\s*\(', hh[1]); name = m.group(1) if m else ''; tag = ' [heuristic ±20L window]' + ('' if name else ' [no symbol extracted]'); (missed.append(path) if not name else None); syms.append((path, name, a, b, '\n'.join(lines_[a - 1:b]), tag))
+                lns_ = [max(1, min(len(lines_), x)) for x in hh[2]] or [max(1, min(len(lines_), hh[0]))]; a, b = max(1, min(lns_) - 20), max(1, min(len(lines_), max(lns_) + 20)); m = re.search(r'(?:def|class|func|function|fn|struct)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})', hh[1]) or re.search(r'(?:[A-Za-z_]\w*::)*([A-Za-z_]\w{3,})\s*\(', hh[1]); name = m.group(1) if m else ''; tag = ' [heuristic ±20L window]' + ('' if name else ' [no symbol extracted]'); syms.append((path, name, a, b, '\n'.join(lines_[a - 1:b]), tag))
     missed += [r['path'] for r in rows if r.get('kind') == 'deleted' and all(x[0] != r['path'] for x in syms)]; hdr2 = '\n## 2. 改动符号完整函数/类体'; doc.append(hdr2); used = _utf8_len(hdr2) + 1
-    for path, name, a, b, code, tag in sorted(syms):
-        if used >= 24576: doc.append(f'- [符号预算耗尽；其余见 diff.patch/源文件] {path}'); break
-        lim = min(6144, 24576 - used - 1); head = f'### {path}:{a}-{b}' + (f' `{name}`' if name else '') + tag + '\n'; full = head + '```\n' + code + '\n```\n'
+    ordered = sorted(syms, key=lambda s: (_bundle_prio(s[0]), s[2], s[3]))
+    for idx, (path, name, a, b, code, tag) in enumerate(ordered):
+        if used >= 24576:
+            doc.append(f'- [符号预算耗尽；其余见 diff.patch/源文件] ' + ', '.join(dict.fromkeys(s[0] for s in ordered[idx:]))); break
+        lim = min(12288, 24576 - used - 1); head = f'### {path}:{a}-{b}' + (f' `{name}`' if name else '') + tag + '\n'; full = head + '```\n' + code + '\n```\n'
         if _utf8_len(full) > lim:
             mkmax = f'\n[omitted: {path}:{b}-{b} (symbol {a}-{b}); 完整见 diff.patch/源文件]\n'; room = lim - _utf8_len(head) - 8 - _utf8_len(mkmax)
-            if room < 0: doc.append(f'- [符号预算耗尽；其余见 diff.patch/源文件] {path}'); break
+            if room < 0:
+                doc.append(f'- [符号预算耗尽；其余见 diff.patch/源文件] ' + ', '.join(dict.fromkeys(s[0] for s in ordered[idx:]))); break
             body = _utf8_prefix(code, room); cut = max(a, min(b, a + body.count('\n'))); full = head + '```\n' + body + f'\n[omitted: {path}:{cut}-{b} (symbol {a}-{b}); 完整见 diff.patch/源文件]\n' + '```\n'
         doc.append(full); used += _utf8_len(full) + 1
     for p in dict.fromkeys(missed): doc.append(f'- [omitted/no enclosing symbol: {p}]')
@@ -1114,6 +1132,14 @@ def main(argv=None):
         base = text(git(repo, 'rev-parse', '--verify', '--end-of-options', args.base + '^{commit}')).strip()
         head = text(git(repo, 'rev-parse', '--verify', '--end-of-options', args.head + '^{commit}')).strip()
         merge = text(git(repo, 'merge-base', base, head)).strip()
+        commits = ''
+        try:
+            _more = '\n- ... (more commits omitted)'
+            _cl = text(git(repo, 'log', '--no-decorate', '--format=- %h %s', f'{base}..{head}')).strip().splitlines()
+            commits = '\n'.join(_cl[:20]); more_c = len(_cl) > 20
+            if _utf8_len(commits) > 2048 - _utf8_len(_more): commits = _utf8_prefix(commits, 2048 - _utf8_len(_more)); more_c = True
+            if more_c: commits += _more
+        except Exception: commits = ''
         rows, stats = changed_files(repo, base, head)
         patch = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '-M', base, head, '--')
         gate, reason = 'PASS', 'snapshot accepted; semantic review still required'
@@ -1134,7 +1160,7 @@ def main(argv=None):
                 arch, topo, neighbors = architecture(source, rows), topology(source, rows), neighborhood(source, rows)
                 static = static_review(repo, source, out, base, head, rows, args.skip_static, unsupported)
                 if static.get('exit_code') != 2:
-                    try: bundle = build_review_bundle(source, out, rows, patch, {'base': base, 'head': head, 'stats': stats})
+                    try: bundle = build_review_bundle(source, out, rows, patch, {'base': base, 'head': head, 'stats': stats, 'commits': commits})
                     except Exception: bundle = {}
             if static.get('exit_code') == 2:
                 gate, reason = 'REJECT_STATIC_EXIT2', static['summary']
