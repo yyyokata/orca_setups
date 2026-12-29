@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -1525,28 +1526,27 @@ def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session
     node_bin = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.join(HOME, ".local", "lib", "node", "bin", "node")
     if not node_bin or (os.path.sep in node_bin and not os.path.isfile(node_bin)): return None
     js = (
-        "const {DatabaseSync}=require('node:sqlite');"
+        "const {DatabaseSync}=require('node:sqlite'),fs=require('fs');"
         "const adb=new DatabaseSync(process.argv[1],{readOnly:true}), odb=new DatabaseSync(process.argv[2],{readOnly:true});"
-        "try{adb.exec('PRAGMA busy_timeout=2000');odb.exec('PRAGMA busy_timeout=2000');"
-        "const liveSessions={}, launchDirs={}, openTurnSessions={}, globalOpenSessions={}, runToCoord={}, detachedRuns={};"
-        "for(const r of adb.prepare('SELECT session_id, record_json FROM agent_session_records').all()){"
-        "  const id=String(r.session_id||'').toLowerCase(); let rec={}; try{rec=JSON.parse(r.record_json||'{}');}catch{}"
-        "  liveSessions[id]=1; if(rec.launchDirectory) launchDirs[id]=String(rec.launchDirectory);"
-        "  if(rec.lastTurn && rec.lastTurn.state==='open') openTurnSessions[id]=1;}"
+        "try{adb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');odb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');"
+        "const liveSessions={}, launchDirs={}, openTurnSessions={}, globalOpenSessions={}, runToCoord={}, detachedRuns={}, sessions={};"
+        "for(const r of adb.prepare('SELECT r.session_id, r.record_json, c.last_activity_at la FROM agent_session_records r LEFT JOIN journal_chat_state c ON c.session_id=r.session_id').all()){"
+        "  const raw=String(r.session_id||''), id=raw.toLowerCase(); let rec={}; try{rec=JSON.parse(r.record_json||'{}');}catch{}"
+        "  const lt=rec.lastTurn&&typeof rec.lastTurn==='object'?rec.lastTurn:{}, loc=rec.location&&typeof rec.location==='object'?rec.location:{}; liveSessions[id]=1; if(rec.launchDirectory) launchDirs[id]=String(rec.launchDirectory);"
+        "  if(lt.state==='open') openTurnSessions[id]=1; sessions[raw]={at:lt.at??null, state:lt.state==null?null:String(lt.state), createdAt:rec.createdAt??null, leaseLive:Boolean(rec.lease&&(rec.lease.live===true||rec.lease.claimStatus==='live')), hasBotCtx:Boolean(rec.botContextKeys||rec.botContext), wsKind:loc.workspaceKind??null, wsPath:loc.workspacePath??loc.workspaceId??null, launchDir:rec.launchDirectory?String(rec.launchDirectory):'', conv:rec.conversationName?String(rec.conversationName):'', chatStateAt:r.la??null};}"
         "for(const r of adb.prepare('SELECT lower(session_id) s FROM agent_session_tabs UNION SELECT lower(session_id) s FROM agent_session_background').all()){"
         "  if(r.s) globalOpenSessions[String(r.s)]=1;}"
         "for(const r of odb.prepare('SELECT id, coordinator_orca_session_id c, coordinator_handle h FROM runs').all()){"
         "  if(r.c) runToCoord[String(r.id)]=String(r.c).toLowerCase();"
-        "  else if(!r.h) detachedRuns[String(r.id)]=1;}"
+        "  else if(!r.h) detachedRuns[String(r.id)]=1;}let ok=true,errs=[],resources={},contexts={},itemChatIds=[],itemLinks=[],textHashes=[],actorChatIds=[];try{for(const r of odb.prepare('SELECT owner_dispatch_id, ownership_state, release_state, retained_reason, auto_release_at, terminal_handle, updated_at FROM worker_terminal_resources').all()) resources[r.owner_dispatch_id]=r;for(const r of odb.prepare('SELECT id, status, assignee_orca_session_id, creator_orca_session_id, task_id, completed_at, progress_updated_at, last_heartbeat_at FROM dispatch_contexts').all()) contexts[r.id]=r;}catch(e){ok=false;errs.push('orchestration_ext:'+String(e&&e.message||e));}"
         "const openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, m.read mread, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
         "const openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
         "const activeDc=odb.prepare(\"SELECT r.coordinator_orca_session_id c, count(*) n FROM dispatch_contexts d JOIN runs r ON r.id=d.run_id WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id\").all();"
-        "const unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();"
-        "process.stdout.write(JSON.stringify({liveSessions,launchDirs,openTurnSessions,globalOpenSessions,runToCoord,detachedRuns,openReqs,openTasks,activeDc,unread}));}"
-        "finally{try{adb.close();}catch{}try{odb.close();}catch{}}"
+        "const unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();try{const bpath=process.argv[3];if(!bpath||!fs.existsSync(bpath))throw Error('missing bot-items');const bdb=new DatabaseSync(bpath,{readOnly:true});try{bdb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');itemChatIds=[...new Set(bdb.prepare(`SELECT DISTINCT chat_id c FROM items WHERE status NOT IN ('done','canceled') AND chat_id IS NOT NULL AND chat_id!=''`).all().map(r=>String(r.c)))];itemLinks=bdb.prepare(`SELECT l.kind k, l.ref ref FROM item_links l JOIN items i ON i.uid=l.item_uid WHERE i.status NOT IN ('done','canceled')`).all();const hs=new Set(),ac=new Set(),scan=t=>{if(!t)return;const re=new RegExp('chat-scratch/([0-9a-f]{32})','g');let m;while((m=re.exec(String(t))))hs.add(m[1]);};for(const r of bdb.prepare(`SELECT title, description FROM items WHERE status NOT IN ('done','canceled')`).all()){scan(r.title);scan(r.description);}for(const r of bdb.prepare(`SELECT e.data d, e.actor a FROM item_events e JOIN items i ON i.uid=e.item_uid WHERE i.status NOT IN ('done','canceled')`).all()){scan(r.d);try{const a=JSON.parse(r.a||'{}');if(a&&a.chatId)ac.add(String(a.chatId));}catch{}}textHashes=[...hs];actorChatIds=[...ac];}finally{try{bdb.close();}catch{}}}catch(e){ok=false;errs.push('bot_items:'+String(e&&e.message||e));}"
+        "process.stdout.write(JSON.stringify({ok,errors:errs,liveSessions,launchDirs,openTurnSessions,globalOpenSessions,runToCoord,detachedRuns,openReqs,openTasks,activeDc,unread,sessions,resources,contexts,itemChatIds,itemLinks,textHashes,actorChatIds}));}catch(e){process.stderr.write('snapshot:'+String(e&&e.message||e));process.exitCode=1;}finally{try{adb.close();}catch{}try{odb.close();}catch{}}"
     )
     try:
-        proc = subprocess.run([node_bin, "-e", js, adb, odb], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([node_bin, "-e", js, adb, odb, os.path.join(os.path.dirname(os.path.abspath(adb)), "bot-items.sqlite")], capture_output=True, text=True, timeout=15)
         data = json.loads(proc.stdout) if proc.returncode == 0 and (proc.stdout or "").strip() else None
         if isinstance(data, dict):
             active_bots: dict[str, str] = {}
@@ -1846,10 +1846,193 @@ def plan_and_execute_home_auto_resets(
     return results, errors
 
 
+WORKER_TERMINAL_STATES = {"succeeded", "failed", "stopped", "abandoned"}; WORKER_STRIP_ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_ID", "ORCA_STRUCTURED_SESSION")
+def _ts_ms(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool): return int(value) if value > 0 else None
+    try: stamp = dt.datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00")); return int((stamp if stamp.tzinfo else stamp.replace(tzinfo=dt.timezone.utc)).timestamp() * 1000) or None
+    except Exception: return None
+def _probe_workspace(workspace: Any, worktree_paths: dict[str, str], env: dict[str, str]) -> str:
+    ws = str(workspace or ""); path = worktree_paths.get(ws) or (ws.split("::", 1)[1] if "::" in ws else "")
+    if not ws or (not ws.startswith("folder:") and (not path or not os.path.exists(path))): return "missing_path"
+    if ws.startswith("folder:"): return "non_git"
+    gitenv = dict(env, GIT_OPTIONAL_LOCKS="0"); rc, out, _ = run_cmd_default(["git", "--no-optional-locks", "-C", path, "rev-parse", "--is-inside-work-tree"], timeout=10, env=gitenv)
+    if rc != 0 or out.strip().lower() != "true": return "non_git"
+    rc, out, _ = run_cmd_default(["git", "--no-optional-locks", "-C", path, "status", "--porcelain=v1", "--untracked-files=normal"], timeout=10, env=gitenv); return "dirty" if rc != 0 or out.strip() else "clean"
+
+
+def cleanup_idle_workers_once(orca_bin: str, *, live: bool, env: dict[str, str], snapshot: dict[str, Any] | None, bot_chat_ids: set[str], automation_ids: set[str], now_ms: int, cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "mode": "live" if live else "dry-run", "total_candidates": 0, "reason_counts": {}, "reap_planned": [], "deferred_max_reap": [], "decisions": [], "actions": [], "errors": []}
+    if not isinstance(snapshot, dict) or snapshot.get("ok") is False: out["errors"].append("blocker_snapshot_unavailable"); return out
+    try:
+        workers = []
+        for state in ("reclaimable", "retained"):
+            cursor = None
+            for _ in range(20):
+                res = parse_orca_json_output(*cmd_runner([orca_bin, "orchestration", "worker-list", "--terminal-state", state, "--limit", "100", "--json"] + (["--cursor", cursor] if cursor else []), timeout=60, env=env), "worker-list:" + state)
+                if not isinstance(res.get("workers"), list) or (res.get("scope") or {}).get("source") != "all": raise RuntimeError("worker-list:%s bad rows or scope" % state)
+                workers.extend(res["workers"]); cursor = res.get("nextCursor")
+                if not cursor: break
+            else: raise RuntimeError("worker-list:%s pages exceeded" % state)
+        for row in workers:
+            if isinstance(row, dict) and row.get("liveness") == "live" and row.get("state") in WORKER_TERMINAL_STATES and str(row.get("terminal") or "").strip():
+                did = str(row.get("dispatchId") or "").strip()
+                if not did: raise RuntimeError("worker-list row missing dispatchId")
+                row["show"] = parse_orca_json_output(*cmd_runner([orca_bin, "orchestration", "worker-show", "--dispatch", did, "--json"], timeout=60, env=env), "worker-show:" + did)
+        wt_res = parse_orca_json_output(*cmd_runner([orca_bin, "worktree", "ps", "--json", "--limit", "100000"], timeout=45, env=env), "worktree ps"); wts = wt_res.get("worktrees")
+        if not isinstance(wts, list) or wt_res.get("truncated") is True or (isinstance(wt_res.get("totalCount"), int) and wt_res["totalCount"] > len(wts)): raise RuntimeError("worktree ps invalid or truncated")
+        wt_paths = {str(w.get("worktreeId")): str(w.get("path") or "") for w in wts if isinstance(w, dict) and w.get("worktreeId")}; working_sessions = extract_worktree_sessions(wt_res)[0]
+    except Exception as exc: out["errors"].append(str(exc)); return out
+    resources, contexts, sessions = snapshot.get("resources") or {}, snapshot.get("contexts") or {}, snapshot.get("sessions") or {}
+    open_tasks = {str(t.get("id")) for t in (snapshot.get("openTasks") or []) if isinstance(t, dict) and t.get("id")}; open_items = {str(x) for x in (snapshot.get("itemChatIds") or [])}
+    active_sessions = {str(c.get("assignee_orca_session_id") or "").strip().lower() for c in contexts.values() if isinstance(c, dict) and c.get("status") in ("pending", "dispatched") and c.get("assignee_orca_session_id")}
+    handles = {str(x.get("th") or "") for x in (snapshot.get("unread") or []) if isinstance(x, dict)} | {str(q.get(k) or "") for q in (snapshot.get("openReqs") or []) if isinstance(q, dict) for k in ("rf", "mt")}; handles.discard(""); open_turn = snapshot.get("openTurnSessions") or {}
+    decisions = []
+    for row in workers:
+        if not isinstance(row, dict): continue
+        show = row.get("show"); merged = dict(row) | (show if isinstance(show, dict) else {})
+        did = str(merged.get("dispatchId") or row.get("dispatchId") or ""); ctx = contexts.get(did) or {}; sid = str(ctx.get("assignee_orca_session_id") or "").strip(); rec = sessions.get(sid) or sessions.get(sid.lower()) or {}; res = resources.get(did); state, liveness = merged.get("state"), merged.get("liveness"); ws = merged.get("workspace") or row.get("workspace")
+        reason = next((code for cond, code in (
+            (not isinstance(show, dict) and state not in WORKER_TERMINAL_STATES, "protected:not_settled"), (isinstance(show, dict) and (state not in WORKER_TERMINAL_STATES or show.get("stage") != "settled"), "protected:not_settled"), (liveness != "live", "skip:not_live"), (not isinstance(show, dict) and not str(merged.get("terminal") or "").strip(), "skip:missing_terminal"), (not isinstance(show, dict), "protected:show_missing"),
+            (merged.get("activity") == "working", "protected:activity_working"), (isinstance(show, dict) and bool(show.get("handedOnTo")), "protected:handed_on"), (merged.get("taskId") and str(merged.get("taskId")) in open_tasks, "protected:open_task"), (not sid, "protected:unknown_session"), (sid.lower() in active_sessions, "protected:session_reused_active"), (sid in working_sessions, "protected:worktree_working"), (sid.lower() in open_turn, "protected:open_turn"),
+            (str(merged.get("waitingOnHuman")).lower() in ("true", "yes"), "protected:waiting_on_human"), (not isinstance(res, dict) or res.get("ownership_state") != "owned", "protected:not_owned"), (isinstance(res, dict) and res.get("retained_reason") == "user_kept", "protected:user_kept"), (sid in bot_chat_ids, "protected:bot_chat"), (sid in open_items, "protected:open_item_chat"), (sid in automation_ids, "protected:active_automation"), (("dispatch:" + did) in handles or ("orca_session_id:" + sid) in handles, "protected:unread_or_open_request"),
+        ) if cond), None)
+        idle_min = workspace_check = None
+        if reason is None:
+            stamps = [s for s in [_ts_ms(rec.get("at"))] + [_ts_ms(ctx.get(k)) for k in ("completed_at", "progress_updated_at", "last_heartbeat_at")] if s]
+            if not stamps: reason = "protected:unknown_idle_time"
+            else:
+                idle_min = round(min((now_ms - s) / 60000.0 for s in stamps), 2); auto_ms = _ts_ms(merged.get("autoReleaseAt") or row.get("autoReleaseAt") or (res or {}).get("auto_release_at")); ts = str(merged.get("terminalState") or "")
+                reason = "reap:idle_settled" if ts == "retained" and (res or {}).get("retained_reason") == "user_requested" and idle_min >= 30.0 else ("reap:reclaimable_overdue" if ts == "reclaimable" and auto_ms is not None and now_ms >= auto_ms + 300000 and idle_min >= 2.0 else "skip:recent_idle")
+                workspace_check = _probe_workspace(ws, wt_paths, env) if reason.startswith("reap:") else None
+                if reason.startswith("reap:") and workspace_check not in ("non_git", "missing_path", "clean"): reason = "protected:dirty_worktree"
+        decisions.append({"dispatchId": did, "taskId": merged.get("taskId"), "terminalState": merged.get("terminalState"), "reason": reason, "idle_minutes": idle_min, "workspace_check": workspace_check})
+    reasons = {code: sum(1 for x in decisions if x["reason"] == code) for code in {x["reason"] for x in decisions}}; reaps = [x for x in decisions if x["reason"].startswith("reap:")]
+    out.update({"decisions": decisions, "total_candidates": len(decisions), "reason_counts": reasons, "reap_planned": reaps[:20], "deferred_max_reap": reaps[20:]})
+    for cand in out["reap_planned"] if live else []:
+        rc, stdout, stderr = cmd_runner([orca_bin, "orchestration", "worker-release", "--dispatch", cand["dispatchId"], "--json"], timeout=60, env=env)
+        try: doc = json.loads(stdout) if stdout.strip() else {}
+        except Exception: doc = {}
+        body = (doc.get("result") if isinstance(doc, dict) and isinstance(doc.get("result"), dict) else (doc if isinstance(doc, dict) else {})) or {}; st = str(body.get("state") or "").strip(); status = "released" if rc == 0 and st in ("released", "already_released", "retained") else ("retained" if st == "release_pending" else "error")
+        out["actions"].append({"dispatchId": cand["dispatchId"], "status": status, "detail": str(body.get("reason") or "")})
+        if status == "error": out["errors"].append("release_failed:%s:rc=%d %s" % (cand["dispatchId"], rc, (stderr or stdout).strip()[:120]))
+    out["ok"] = not out["errors"]; return out
+
+
+def collect_all_bot_chats(orca_bin: str, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]]) -> dict[str, Any]:
+    res = parse_orca_json_output(*cmd_runner([orca_bin, "bot", "list", "--json"], timeout=30, env=env), "bot list"); bots = res.get("bots")
+    if not isinstance(bots, list) or not bots or res.get("unreachable"): raise RuntimeError("bot list invalid or unreachable")
+    chat_map: dict[str, dict[str, Any]] = {}; home_ids: set[str] = set(); closed_ids: set[str] = set()
+    for bot in bots:
+        name = str(bot.get("name") or "").strip() if isinstance(bot, dict) else ""
+        if not name: continue
+        chats = parse_orca_json_output(*cmd_runner([orca_bin, "bot", "chats", "--all", "--bot", name, "--json"], timeout=30, env=env), "bot chats --all:" + name).get("chats")
+        if not isinstance(chats, list): raise RuntimeError("bot chats --all missing list: " + name)
+        for chat in chats:
+            if isinstance(chat, dict) and chat.get("id"):
+                cid = str(chat["id"]); chat_map[cid] = chat; home_ids.update([cid] if chat.get("home") is True else []); closed_ids.update([cid] if chat.get("home") is not True and chat.get("closed") is True else [])
+    return {"chat_map": chat_map, "home_ids": home_ids, "closed_ids": closed_ids}
+CHAT_SCRATCH = os.path.realpath(os.path.join(ORCA_ROOT, "chat-scratch")); SCRATCH_NAME_RE = re.compile(r"^[0-9a-f]{32}$")
+def _scan_scratch_tree(path: str, root_dev: int) -> tuple[bool, int, int]:
+    try:
+        st = os.lstat(path); max_mt = int(st.st_mtime * 1000); total = 0; stack = [path]
+        while stack:
+            with os.scandir(stack.pop()) as it:
+                for ent in it:
+                    est = ent.stat(follow_symlinks=False)
+                    if ent.is_symlink() or est.st_dev != root_dev: return False, max_mt, total
+                    max_mt = max(max_mt, int(est.st_mtime * 1000))
+                    if ent.is_dir(follow_symlinks=False): stack.append(ent.path)
+                    elif ent.is_file(follow_symlinks=False): total += int(est.st_size)
+        return True, max_mt, total
+    except OSError: return False, 0, 0
+def cleanup_chat_scratch_once(*, live: bool, snapshot: dict[str, Any] | None, bot_chats: dict[str, Any] | None, bot_chats_error: str = "", scratch_days: float = 7.0, now_ms: int, working_ids: set[str], person_ids: set[str], needs_human_ids: set[str], automation_ids: set[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "mode": "live" if live else "dry-run", "root": CHAT_SCRATCH, "thresholdDays": float(scratch_days), "scanned": 0, "planned_count": 0, "planned_bytes": 0, "planned": [], "deleted": [], "deferred_count": 0, "reason_counts": {}, "errors": [], "warnings": []}
+    if bot_chats_error or not isinstance(bot_chats, dict) or not isinstance(bot_chats.get("chat_map"), dict): out["errors"].append("skip:bot_chats_all:" + str(bot_chats_error or "unavailable")); return out
+    need = ("sessions", "contexts", "resources", "openTurnSessions", "globalOpenSessions", "openReqs", "unread", "openTasks", "itemChatIds", "itemLinks", "textHashes", "actorChatIds")
+    if not isinstance(snapshot, dict) or snapshot.get("ok") is not True or any(k not in snapshot for k in need): out["errors"].append("skip:snapshot_incomplete"); return out
+    raw_root = os.path.join(ORCA_ROOT, "chat-scratch")
+    if os.path.islink(raw_root) or not os.path.isdir(CHAT_SCRATCH): out["reason_counts"]["protected:root_symlink" if os.path.islink(raw_root) else "protected:root_missing"] = 1; out["warnings"].append("skip:chat_scratch_root"); out["ok"] = True; return out
+    try:
+        root_dev = os.lstat(CHAT_SCRATCH).st_dev; entries = list(os.scandir(CHAT_SCRATCH))
+    except OSError as exc: out["warnings"].append("skip:root_scan:" + str(exc)); out["ok"] = True; return out
+    sessions, contexts, resources = snapshot.get("sessions") or {}, snapshot.get("contexts") or {}, snapshot.get("resources") or {}
+    chat_map = bot_chats["chat_map"]; home_ids = set(bot_chats.get("home_ids") or []); closed_ids = set(bot_chats.get("closed_ids") or [])
+    terminal = {"completed", "failed", "canceled", "timed_out", "circuit_broken"}; by_assignee: dict[str, list[dict[str, Any]]] = {}
+    for ctx in contexts.values():
+        if isinstance(ctx, dict) and ctx.get("assignee_orca_session_id"): by_assignee.setdefault(str(ctx["assignee_orca_session_id"]), []).append(ctx)
+    active_workers = {sid for sid, rows in by_assignee.items() if any(str(r.get("status") or "") not in terminal for r in rows)}
+    for did, res in resources.items():
+        if isinstance(res, dict) and (res.get("ownership_state") != "released" or res.get("release_state") != "released"):
+            ctx = contexts.get(did) or {}; sid = str(ctx.get("assignee_orca_session_id") or "") if isinstance(ctx, dict) else ""
+            if sid: active_workers.add(sid)
+    open_task_ids = {str(t.get("id") or "") for t in (snapshot.get("openTasks") or []) if isinstance(t, dict) and t.get("id")}
+    open_task_protected = {str(t.get("c") or t.get("coordinator_orca_session_id") or "").lower() for t in (snapshot.get("openTasks") or []) if isinstance(t, dict) and (t.get("c") or t.get("coordinator_orca_session_id"))} | {str(ctx.get("assignee_orca_session_id") or "").lower() for ctx in contexts.values() if isinstance(ctx, dict) and str(ctx.get("task_id") or ctx.get("taskId") or "") in open_task_ids and ctx.get("assignee_orca_session_id")}
+    item_protected = {str(x) for x in (snapshot.get("itemChatIds") or [])}
+    for link in snapshot.get("itemLinks") or []:
+        if not isinstance(link, dict): continue
+        kind, ref = str(link.get("k") or ""), str(link.get("ref") or "")
+        if not ref: continue
+        if kind == "dispatch":
+            ctx = contexts.get(ref) or {}
+            if isinstance(ctx, dict): item_protected.update(str(ctx.get(k)) for k in ("assignee_orca_session_id", "creator_orca_session_id") if ctx.get(k))
+        elif kind in ("assignee", "creator", "automation"): item_protected.add(ref)
+    hash_lists: dict[str, list[str]] = {}
+    for sid in sessions: hash_lists.setdefault(hashlib.sha256(str(sid).encode()).hexdigest()[:32], []).append(sid)
+    hash_to_sid = {h: v[0] for h, v in hash_lists.items() if len(v) == 1}
+    item_protected.update(hash_to_sid[h] for h in (snapshot.get("textHashes") or []) if h in hash_to_sid); item_protected.update(str(x) for x in (snapshot.get("actorChatIds") or []))
+    open_chat_ids = {cid for cid, c in chat_map.items() if isinstance(c, dict) and c.get("home") is not True and c.get("closed") is not True}
+    bot_dirs = [os.path.join(HOME, ".orca", "bots") + os.sep, os.path.join(ORCA_ROOT, "bots") + os.sep]
+    open_turn = {str(x).lower() for x in (snapshot.get("openTurnSessions") or {})}; open_glob = {str(x).lower() for x in (snapshot.get("globalOpenSessions") or {})}
+    work_protect = {str(x).lower() for x in (set(working_ids) | set(person_ids) | set(needs_human_ids))}; auto_protect = {str(x).lower() for x in set(automation_ids)}; handles = {str(x.get("th") or "").lower() for x in (snapshot.get("unread") or []) if isinstance(x, dict)} | {str(q.get(k) or "").lower() for q in (snapshot.get("openReqs") or []) if isinstance(q, dict) for k in ("rf", "mt")}; handles.discard("")
+    eligible: list[dict[str, Any]] = []
+    def bump(code: str) -> None: out["reason_counts"][code] = out["reason_counts"].get(code, 0) + 1
+    for entry in sorted(entries, key=lambda e: e.name):
+        out["scanned"] += 1; name = entry.name
+        if entry.is_symlink(): bump("protected:symlink_or_mount"); continue
+        if not SCRATCH_NAME_RE.match(name): bump("skip:invalid_name"); continue
+        if not entry.is_dir(follow_symlinks=False): bump("skip:not_dir"); continue
+        if os.path.dirname(os.path.realpath(entry.path)) != CHAT_SCRATCH: bump("protected:symlink_or_mount"); continue
+        ok_scan, max_mt, total_bytes = _scan_scratch_tree(entry.path, root_dev)
+        if not ok_scan: bump("protected:symlink_or_mount"); continue
+        sids = hash_lists.get(name) or []
+        if not sids: bump("skip:unmapped"); continue
+        if len(sids) != 1: bump("skip:ambiguous_mapping"); continue
+        sid = sids[0]; rec = sessions.get(sid) if isinstance(sessions.get(sid), dict) else {}; chat = chat_map.get(sid) if isinstance(chat_map.get(sid), dict) else None
+        if chat is not None: cat = "bot_home" if chat.get("home") is True else ("bot_sub_closed" if chat.get("closed") is True or sid in closed_ids else "bot_sub_open")
+        else:
+            ld = str(rec.get("launchDir") or ""); cat = "bot_chat_unlisted" if rec.get("hasBotCtx") or any(ld.startswith(b) for b in bot_dirs if b) else (("worker_review" if "[review" in str(rec.get("conv") or "").lower() else "worker_dispatch") if sid in by_assignee else "other_no_dispatch")
+        if cat == "bot_home" or sid in home_ids or chat is not None and chat.get("home") is True: bump("protected:home"); continue
+        if cat == "bot_sub_open" or sid in open_chat_ids: bump("protected:open_chat"); continue
+        if sid.lower() in open_task_protected: bump("protected:open_task"); continue
+        if cat not in ("bot_sub_closed", "worker_dispatch", "worker_review"): bump("skip:category_" + cat); continue
+        sl = sid.lower()
+        if rec.get("state") == "open" or rec.get("leaseLive") is True or sl in open_turn or sl in open_glob: bump("protected:open_chat"); continue
+        if sid in active_workers or (cat.startswith("worker_") and not all(str(r.get("status") or "") in terminal for r in by_assignee.get(sid, []))): bump("protected:active_worker"); continue
+        if sid in item_protected or ("orca_session_id:" + sl) in handles or any(("dispatch:" + str(r.get("id") or "").lower()) in handles for r in by_assignee.get(sid, [])): bump("protected:open_item" if sid in item_protected else "protected:unread_or_open_request"); continue
+        if sl in work_protect: bump("protected:working_session"); continue
+        if sl in auto_protect: bump("protected:active_automation"); continue
+        vals = [v for v in (_ts_ms(rec.get("chatStateAt")), _ts_ms(rec.get("at")), _ts_ms(chat.get("lastActivityAt") if chat else None)) if v]; act = max(vals) if vals else _ts_ms(rec.get("createdAt"))
+        if act is None: bump("skip:missing_activity"); continue
+        if (now_ms - max_mt) <= scratch_days * 86400000.0: bump("skip:threshold_dir_mtime"); continue
+        if (now_ms - act) <= scratch_days * 86400000.0: bump("skip:threshold_session_activity"); continue
+        eligible.append({"hash": name, "sessionId": sid, "category": cat, "bytes": total_bytes, "maxMtime": max_mt, "lastActivity": act})
+    out.update({"planned": eligible, "planned_count": len(eligible), "planned_bytes": sum(int(x["bytes"]) for x in eligible), "deferred_count": max(0, len(eligible) - 50)})
+    out["category_counts"] = {c: sum(1 for x in eligible if x["category"] == c) for c in {x["category"] for x in eligible}}
+    if live:
+        for item in eligible[:50]:
+            path = os.path.join(CHAT_SCRATCH, item["hash"])
+            try:
+                if os.path.islink(path) or os.path.dirname(os.path.realpath(path)) != CHAT_SCRATCH: raise RuntimeError("unsafe_path")
+                shutil.rmtree(path); out["deleted"].append(item)
+            except Exception as exc: out["errors"].append("delete_failed:%s:%s" % (item["hash"], exc))
+    out["ok"] = not out["errors"]; return out
+
+
 def execute_cleanup(
     *,
     bots: list[str],
     live: bool,
+    scratch_days: float = 7.0,
     now_ms: int | None = None,
     env: dict[str, str] | None = None,
     state_file: str | None = None,
@@ -2153,6 +2336,21 @@ def execute_cleanup(
         summary["ok"] = False
         summary["errors"].append(herr)
 
+    # 4d. Idle worker safe release (retained/user_requested >=30m; overdue reclaimable >=2m; fail-closed gates)
+    worker_env = {k: v for k, v in run_env.items() if k not in WORKER_STRIP_ENV}
+    bot_chats_all, bot_chats_err = None, ""
+    if not failed_bots and isinstance(blocker_snapshot, dict) and blocker_snapshot.get("ok") is True:
+        try: bot_chats_all = collect_all_bot_chats(orca_bin, worker_env, cmd_runner)
+        except Exception as exc: bot_chats_err = "bot_chats_all: " + str(exc)
+    else: bot_chats_err = "bot_chats_all_skipped: failed_bots or snapshot incomplete"
+    enabled_auto_sessions = set(targeted_auto_chat_ids) | set(automation_ids) | {v.strip() for auto in (automations_for_cleanup or []) if isinstance(auto, dict) and auto.get("enabled") is True for v in re.findall(r'"sessionId"\s*:\s*"([^"]+)"', json.dumps(auto)) if v.strip()}
+    summary["workerReap"] = cleanup_idle_workers_once(orca_bin, live=live, env=worker_env, snapshot=blocker_snapshot, bot_chat_ids=(set(bot_chats_all["chat_map"]) | set(bot_chats_all.get("home_ids") or [])) if isinstance(bot_chats_all, dict) else (set(chat_by_id) | {cid for cid, c in chat_by_id.items() if c.get("home") is True}), automation_ids=enabled_auto_sessions, now_ms=now_ts_ms, cmd_runner=cmd_runner)
+    for werr in summary["workerReap"]["errors"]: summary["ok"] = False; summary["errors"].append(f"worker_reap: {werr}")
+    # 4e. Cleanup direct chat-scratch subdirectories (positive whitelist + dual threshold; dry-run by default)
+    summary["chatScratch"] = cleanup_chat_scratch_once(live=live, snapshot=blocker_snapshot, bot_chats=bot_chats_all, bot_chats_error=bot_chats_err, scratch_days=scratch_days, now_ms=now_ts_ms, working_ids=working_ids, person_ids=person_ids, needs_human_ids=needs_human_ids, automation_ids=enabled_auto_sessions)
+    for cerr in summary["chatScratch"]["errors"]: summary["ok"] = False; summary["errors"].append(f"chat_scratch: {cerr}")
+    for cwarn in summary["chatScratch"]["warnings"]: summary["warnings"].append(f"chat_scratch: {cwarn}")
+
     # 5. Clean up expired disabled --once automations (hard whitelist + grace + active-run gates)
     registry_path = (
         stage2_registry_file if stage2_registry_file is not None else resolve_stage2_registry_file()
@@ -2303,6 +2501,8 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                 f"      HOME_RESET [{hr.get('status')}] bot={hr.get('bot')} chat={str(hr.get('chatId') or '')[:8]} "
                 f"size={float(hr.get('sizeMB') or 0):.2f}MB compacts={hr.get('compacts')} idle={hr.get('idleMin')}m{extra_h}"
             )
+    if isinstance(summary.get("workerReap"), dict): wr = summary["workerReap"]; parts.append(f"  - worker_reap: mode={wr.get('mode')} ok={wr.get('ok')} candidates={wr.get('total_candidates')} planned={len(wr.get('reap_planned') or [])} deferred={len(wr.get('deferred_max_reap') or [])} reasons={json.dumps(wr.get('reason_counts') or {}, ensure_ascii=False, sort_keys=True)}")
+    if isinstance(summary.get("chatScratch"), dict): cs = summary["chatScratch"]; parts.append(f"  - chat_scratch: mode={cs.get('mode')} ok={cs.get('ok')} scanned={cs.get('scanned')} planned={cs.get('planned_count')} bytes={cs.get('planned_bytes')} deleted={len(cs.get('deleted') or [])} deferred={cs.get('deferred_count')} reasons={json.dumps(cs.get('reason_counts') or {}, ensure_ascii=False, sort_keys=True)}")
     if "automationsScanned" in summary:
         removed_ids = {
             str(c.get("id") or "") for c in (summary.get("automationsRemovedList") or [])
@@ -2373,8 +2573,10 @@ def main() -> int:
     )
     parser.add_argument("--broadcast-state-file", default=None, help="Hourly broadcast state JSON path")
     parser.add_argument("--verbose", action="store_true", help="Include protected chat/automation breakdown")
+    parser.add_argument("--scratch-days", type=float, default=7.0, help="Days threshold for chat-scratch cleanup (default 7.0)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
+    if not (args.scratch_days > 0): parser.error("--scratch-days must be > 0")
 
     live = bool(args.live)
     env = build_cron_env(strip_session_id=False)
@@ -2397,6 +2599,7 @@ def main() -> int:
             summary = execute_cleanup(
                 bots=args.bots,
                 live=live,
+                scratch_days=args.scratch_days,
                 env=env,
                 state_file=args.state_file,
                 stage2_registry_file=args.stage2_registry_file,
