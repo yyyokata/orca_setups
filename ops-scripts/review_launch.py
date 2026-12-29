@@ -13,6 +13,12 @@ A1_MPRE_BYTES = 4 * 1024; A1_FACTS_TAIL_BYTES = 3 * 1024
 A1_PROMPT_HEAD = "你是 A1 预整理助手，仅做客观事实整理，不做主观裁决。仅输出四节 Markdown：1) 文件/模块改动地图；2) 关键改动符号与 1 跳调用影响面；3) 高风险优先核查点；4) 未验证边界。严禁输出 P0/P1 评级、阻断或放行结论、修复建议。\n\n"
 VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "..."}'
 BLOCKING_RULE = "blocking = (p0 > 0 or p1 > 0 or ESCALATE_TO_L2 or REJECT_DESIGN)"
+LEVELS = ("L0", "L1", "L2", "L3"); LEVEL_RANK = {name: idx for idx, name in enumerate(LEVELS)}
+def _level_arg(value):
+    level = str(value).strip().upper()
+    if level not in ("L1", "L2", "L3"):
+        raise argparse.ArgumentTypeError(f"invalid level {value!r}; choose L1, L2, or L3")
+    return level
 SPEC_GUARD = ("纯只读审查；严禁调用内置 `Skill`（`code-review`/`enhance`/`simplify` 等）或 `Agent` 隐式扇出子代理；请先用 `Read` 读取下方 Review pack 再直接核查源码，严禁修改源码或执行外部写操作。"
               "已提供 `review_bundle.md`（含完整 diff、改动函数体与 1 跳调用方），请先 Read；严禁无故全量重跑 `git diff`、`git show <rev>:<path>` 或用 `sed/head/cat` 绕过 Read 读大文件；严禁读取 `evidence.json`/`fact-card.json`/`name_events.jsonl` 等原始静态大 JSON；仅在 bundle 标明省略处按需做局部 `Read(offset, limit)` 或单文件 pathspec 核验。")
 def _spec_guard(a1_inject=False):
@@ -110,9 +116,13 @@ def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
     else:
         lines.append(f"结束必须写发现报告到 {os.path.join(out, f'findings-{idx}.md')}。")
     return "\n".join(lines) + "\n"
-def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inject=False):
+def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inject=False, level=None, base_level=None):
     lines = [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: a4 (verify); scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(pack, a1_inject)
     lines += [f"Findings: {p}" for p in findings]
+    if level:
+        src = (f"；单向升档自 pack effective_level={base_level}" if base_level and base_level != level
+               else (f"；pack effective_level={base_level}" if base_level else ""))
+        lines.append(f"Review level: {level}（verify 最终有效档位{src}；[review:{level}]）")
     if escalate_from: lines.append(f"Escalate from: {escalate_from}")
     lines.append(f"结束必须写 {os.path.join(pack, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     return "\n".join(lines) + "\n"
@@ -166,6 +176,7 @@ def _cmd_start(args):
             print("BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审", file=sys.stderr); return 2
     prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", args.out, "--role", "a4" if args.round >= 2 else "a3"]
     prep += ["--scope", args.scope]
+    if args.min_level: prep += ["--min-level", args.min_level]
     if args.max_net is not None: prep += ["--max-net", str(args.max_net)]
     if args.no_bloat_gate: prep += ["--no-bloat-gate"]
     p = subprocess.run(prep, text=True, capture_output=True)
@@ -175,6 +186,8 @@ def _cmd_start(args):
     with open(os.path.join(args.out, "manifest.json"), encoding="utf-8") as f: m = json.load(f)
     if m.get("scope") != args.scope:
         print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
+    if args.min_level and LEVEL_RANK.get(m.get("effective_level"), -1) < LEVEL_RANK[args.min_level]:
+        print(f"ERROR: prep effective_level={m.get('effective_level')!r} 低于 --min-level {args.min_level}（单向升档未生效）", file=sys.stderr); return 2
     level, gate = m.get("effective_level"), m.get("gate")
     a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "shadow")  # Item 297: default shadow (observe only, no inject); override via --a1-prep/ORCA_A1_PREP_MODE (off=rollback)
     if a1.get("status") not in ("skip", "dry-run"):
@@ -182,7 +195,7 @@ def _cmd_start(args):
         with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f: json.dump(m, f, ensure_ascii=False, indent=2)
     if gate != "PASS" or level == "no_code_diff":
         print(f"GATE {gate} effective_level={level}: 0 review workers"); return 0
-    if args.round >= 2: seats = [(FRONTIER_MODEL, "high", "a4")]
+    if args.round >= 2: seats = [(FRONTIER_MODEL, "max" if level == "L3" else "high", "a4")]
     elif level == "L0": seats = [(REASONING_MODEL, "medium", "a4")]
     elif level == "L1": seats = [(FRONTIER_MODEL, "high", "a4")]
     elif level == "L2": seats = [(REASONING_MODEL, "high", "a3")]
@@ -215,11 +228,20 @@ def _cmd_verify(args):
     for p in args.findings:
         if not os.path.isfile(p):
             print(f"ERROR: findings 文件不存在: {p}", file=sys.stderr); return 2
+    base_level = m.get("effective_level")
+    if base_level not in LEVEL_RANK:
+        print(f"ERROR: manifest.json effective_level 非法或缺失: {base_level!r}", file=sys.stderr); return 2
+    rank = LEVEL_RANK[base_level]
+    if args.escalate_from:
+        rank = max(rank, min(len(LEVELS) - 1, LEVEL_RANK[args.escalate_from] + 1))
+    if args.min_level:
+        rank = max(rank, LEVEL_RANK[args.min_level])
+    level = LEVELS[rank]
+    model, effort = (FRONTIER_MODEL, "max") if level == "L3" else (FRONTIER_MODEL, "high")
     pack_path = _render_a4(args.pack)
     if not pack_path: return 2
-    level = m.get("effective_level"); model, effort = (FRONTIER_MODEL, "max") if level == "L3" else (FRONTIER_MODEL, "high")
     spec = os.path.join(args.pack, f"spec-verify-r{args.round}.md")
-    with open(spec, "w", encoding="utf-8") as f: f.write(_verify_spec(args.pack, pack_path, args.findings, args.escalate_from, args.round, scope, m.get("a1_prep") == "ok"))
+    with open(spec, "w", encoding="utf-8") as f: f.write(_verify_spec(args.pack, pack_path, args.findings, args.escalate_from, args.round, scope, m.get("a1_prep") == "ok", level, base_level))
     repo_name = os.path.basename(os.path.normpath(args.pack))
     title = f"[review:{level}][scope:{scope}][action:A4][round:R{args.round}] Verify review ({repo_name})"
     cmd = _worker_cmd(title, spec, model, effort, args)
@@ -235,12 +257,14 @@ def main(argv=None):
     s.add_argument("--prev-pack", default=None); s.add_argument("--owner-override", default=None)
     s.add_argument("--scope", choices=["small", "medium", "large"], default=None)
     s.add_argument("--a1-prep", choices=["auto", "on", "shadow", "off"], default=None)
+    s.add_argument("--min-level", type=_level_arg, default=None)
     s.add_argument("--max-net", type=int, default=None); s.add_argument("--no-bloat-gate", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     v = sub.add_parser("verify")
     v.add_argument("--pack", required=True); v.add_argument("--findings", action="append", required=True)
     v.add_argument("--worktree", required=True); v.add_argument("--repo-project", default=None)
-    v.add_argument("--item", type=int, default=None); v.add_argument("--escalate-from", default=None)
+    v.add_argument("--item", type=int, default=None); v.add_argument("--escalate-from", type=_level_arg, default=None)
+    v.add_argument("--min-level", type=_level_arg, default=None)
     v.add_argument("--round", type=int, default=1); v.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     return _cmd_start(args) if args.cmd == "start" else _cmd_verify(args)

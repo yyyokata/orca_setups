@@ -5,7 +5,10 @@ from pathlib import Path
 
 
 def _load_local_profile():
-    path = os.environ.get('ORCA_LOCAL_PROFILE') or os.path.expanduser('~/.orca/local-profile.json')
+    path = os.environ.get('ORCA_LOCAL_PROFILE')
+    if not path:
+        sibling = Path(__file__).resolve().with_name('local-profile.json')
+        path = str(sibling) if sibling.is_file() else os.path.expanduser('~/.orca/local-profile.json')
     if not path or not os.path.exists(path):
         return {}
     try:
@@ -69,6 +72,22 @@ def _load_profile_config(raw_profile=None):
         return {}, []
     return (_sanitize_profile_sections(cfg.get('profile_sections')),
             _sanitize_profile_matchers(cfg.get('profile_matchers')))
+
+
+def _sanitize_l3_path_patterns(raw):
+    if not isinstance(raw, list):
+        return ()
+    patterns = []
+    for item in raw:
+        if isinstance(item, dict):
+            item = item.get('pattern')
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            patterns.append(re.compile(item, re.I))
+        except re.error:
+            continue
+    return tuple(patterns)
 
 
 PROFILE_SECTIONS, PROFILE_MATCHERS = _load_profile_config(_PROFILE)
@@ -157,6 +176,13 @@ L2_INFRA_PATTERNS = (
     re.compile(r'(^|/)prep[_-]?review[_-]?pack([/._-]|$)', re.I),
     re.compile(r'(^|/)(?:(?:python|cpp)[_-])?static[_-]review([/._-]|$)', re.I),
 )
+DEFAULT_L3_PATH_PATTERNS = (
+    re.compile(
+        r'(?:^|/)csrc/inference/([^/]+)/.+\.(?:cc|h|cu|cuh|cpp|hpp|c|py|thrift|proto)$',
+        re.I,
+    ),
+)
+L3_PATH_PATTERNS = _sanitize_l3_path_patterns(_CFG.get('l3_path_patterns')) or DEFAULT_L3_PATH_PATTERNS
 
 ANCHOR_ORDER = {
     'single': ('common', 'subjects', 'a3', 'a4', 'tiers', 'l1', 'matrix', 'discipline'),
@@ -296,7 +322,13 @@ def l3_hits(path):
             if tokens[index] == 'ready' and tokens[index + 1] == 'pool':
                 hits.append('readypool')
                 break
-    if AUDIT_PUBLIC_SAFETY_RE.search(str(path).replace('\\', '/')):
+    norm_path = str(path).replace('\\', '/')
+    for pattern in L3_PATH_PATTERNS:
+        inference_match = pattern.search(norm_path)
+        if inference_match:
+            label = inference_match.group(1) if pattern.groups and inference_match.group(1) else 'core'
+            hits.append(f'inference-{label.lower()}')
+    if AUDIT_PUBLIC_SAFETY_RE.search(norm_path):
         hits.append('audit-public-safety')
     return sorted(set(hits))
 
@@ -433,14 +465,37 @@ def _matcher_name_hit(name, matcher):
     return any(token in tokens for token in matcher.get('tokens') or ())
 
 
-def detect_profile(repo, matchers=None, sections=None):
-    matchers = _sanitize_profile_matchers(PROFILE_MATCHERS if matchers is None else matchers)
-    sections = _sanitize_profile_sections(PROFILE_SECTIONS if sections is None else sections)
-    repo = Path(repo)
-    names = [repo.name.lower()]
-    parent_name = repo.parent.name.lower() if repo.parent else ''
-    if parent_name:
-        names.append(parent_name)
+def _git_profile_names(repo):
+    names = []
+    try:
+        result = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--git-common-dir'],
+                                capture_output=True, text=True, timeout=5, check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            common = Path(result.stdout.strip())
+            common = (common if common.is_absolute() else Path(repo) / common).resolve()
+            name = common.parent.name if common.name == '.git' else common.name
+            if name.endswith('.git'):
+                name = name[:-4]
+            if name:
+                names.append(name.lower())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        result = subprocess.run(['git', '-C', str(repo), 'config', '--get', 'remote.origin.url'],
+                                capture_output=True, text=True, timeout=5, check=False)
+        url = result.stdout.strip() if result.returncode == 0 else ''
+        if url:
+            base = url.rstrip('/').rsplit('/', 1)[-1].rsplit(':', 1)[-1]
+            if base.endswith('.git'):
+                base = base[:-4]
+            if base:
+                names.append(base.lower())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return names
+
+
+def _profile_from_names(names, matchers, sections):
     for name in names:
         for matcher in matchers:
             profile = matcher.get('profile')
@@ -448,7 +503,21 @@ def detect_profile(repo, matchers=None, sections=None):
                 continue
             if _matcher_name_hit(name, matcher):
                 return profile
-    return 'none'
+    return None
+
+
+def detect_profile(repo, matchers=None, sections=None):
+    matchers = _sanitize_profile_matchers(PROFILE_MATCHERS if matchers is None else matchers)
+    sections = _sanitize_profile_sections(PROFILE_SECTIONS if sections is None else sections)
+    repo = Path(repo)
+    matched = _profile_from_names(_git_profile_names(repo), matchers, sections)
+    if matched:
+        return matched
+    names = [repo.name.lower()]
+    parent_name = repo.parent.name.lower() if repo.parent else ''
+    if parent_name:
+        names.append(parent_name)
+    return _profile_from_names(names, matchers, sections) or 'none'
 
 
 def load_protocol(role, path):
@@ -793,6 +862,11 @@ def _core_header(manifest, out):
         STATIC_RENDER_LIMIT,
     )
     level_hint = manifest['level_hint']
+    escalation = manifest.get('level_escalation') or {}
+    escalation_note = ''
+    if escalation.get('escalated'):
+        escalation_note = (f"；--min-level {escalation.get('min_level')} 单向升档"
+                           f"（自动档位 {escalation.get('auto_level')} -> {manifest['effective_level']}）")
     lines = [
         '# A0 Review Pack',
         f"本次验证范围：{manifest['mode']} BASE..HEAD；整 MR 语义基准 SHA：{manifest['base_sha']}",
@@ -800,7 +874,7 @@ def _core_header(manifest, out):
         f"- HEAD: {manifest['head_sha']}",
         f"- merge-base: {manifest['merge_base']}",
         f"- Gate: **{manifest['gate']}** — {gate_reason}",
-        f"- Level: {manifest['effective_level']}（level_hint: {level_hint['level']}；advisory only）",
+        f"- Level: {manifest['effective_level']}（level_hint: {level_hint['level']}；advisory only{escalation_note}）",
         f"- Role: {manifest['role']}",
     ]
     if manifest.get('bundle_parts'):
@@ -1071,6 +1145,15 @@ def build_review_bundle(source, out, rows, patch_bytes, meta):
     if len(chunks) > 1: chunks[0] = _utf8_prefix('> 分片索引：' + ' | '.join(f'{names_[i]} -> {out / names_[i]}' for i in range(len(names_))) + '\n', 1024).encode('utf-8') + chunks[0]
     for i, chunk in enumerate(chunks[:4]): (out / names_[i]).write_bytes(chunk)
     parts = [str(out / names_[i]) for i in range(len(names_))]; return {'bundle_bytes': sum(len(c) for c in chunks[:4]), 'bundle_parts': parts}
+
+
+def _min_level_arg(value):
+    level = str(value).strip().upper()
+    if level not in ('L1', 'L2', 'L3'):
+        raise argparse.ArgumentTypeError(f"invalid level {value!r}; choose L1, L2, or L3")
+    return level
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path)
@@ -1081,6 +1164,8 @@ def main(argv=None):
     parser.add_argument('--skip-static', action='store_true')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--level', choices=['auto', 'L1', 'L2', 'L3'], default='auto')
+    parser.add_argument('--min-level', type=_min_level_arg, default=None,
+                        help='One-way floor (L1/L2/L3): effective level = max(auto level, min-level); never downgrades')
     parser.add_argument('--scope', choices=['small', 'medium', 'large'], default=None)
     parser.add_argument('--max-net', type=int, default=None)
     parser.add_argument('--no-bloat-gate', action='store_true')
@@ -1168,7 +1253,24 @@ def main(argv=None):
             (out / name).write_text(content, encoding='utf-8')
         cls = classify_rows(rows)
         hint = level_hint(rows, stats, args.mode)
-        effective_level = hint['level'].split()[0] if args.level == 'auto' else args.level
+        hint_level = hint['level'].split()[0]
+        base_level = hint_level if args.level == 'auto' else args.level
+        effective_level = base_level
+        level_escalation = None
+        if args.min_level:
+            ranks = {'L1': 1, 'L2': 2, 'L3': 3}
+            escalated = ranks[args.min_level] > ranks[effective_level]
+            if escalated:
+                effective_level = args.min_level
+            level_escalation = {
+                'min_level': args.min_level,
+                'auto_level': hint_level,
+                'base_level': base_level,
+                'effective_level': effective_level,
+                'escalated': escalated,
+                'reason': (f'--min-level {args.min_level} raised auto level {hint_level} to {effective_level} (one-way; never downgrades)'
+                           if escalated else f'--min-level {args.min_level} <= {effective_level}; no downgrade'),
+            }
         protocol_full = load_protocol(args.role, PROTOCOL_FILE)
         profile_full = load_reality_profile(REALITY_PROFILE_FILE, args.role, args.profile, repo)
         manifest = {
@@ -1188,6 +1290,7 @@ def main(argv=None):
             'doc_only': cls['doc_only'],
             'pure_delete': cls['pure_delete'],
             'level_hint': hint,
+            'level_escalation': level_escalation,
             'stats': stats,
             'changed_files': rows,
             'static_review': static,
