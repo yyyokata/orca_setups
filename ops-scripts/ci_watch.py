@@ -2822,27 +2822,26 @@ def _log_ledger_err(msg: str, log_file: str | None) -> None:
         pass
 
 
-def _trigger_mr_ledger_sync(env: dict[str, str], log_file: str | None) -> None:
-    if os.environ.get("ORCA_CI_WATCH_SKIP_LEDGER") == "1":
-        return
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mr_ledger.py")
+def _run_ledger_cmd(name: str, args: list[str], timeout_s: int, env: dict[str, str], log_file: str | None) -> None:
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     if not os.path.exists(script):
         return
+    tag = name[:-3] if name.endswith(".py") else name
     proc: subprocess.Popen[str] | None = None
     try:
         proc = subprocess.Popen(
-            [sys.executable, script, "sync", "--incremental"],
+            [sys.executable, script, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             env=env,
             start_new_session=True,
         )
-        out, err_txt = proc.communicate(timeout=90)
+        out, err_txt = proc.communicate(timeout=timeout_s)
         if proc.returncode != 0:
             now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
             detail = (err_txt or out).strip()[:200]
-            _log_ledger_err(f"[{now_str}] [mr_ledger] sync failed rc={proc.returncode}: {detail}\n", log_file)
+            _log_ledger_err(f"[{now_str}] [{tag}] sync failed rc={proc.returncode}: {detail}\n", log_file)
     except subprocess.TimeoutExpired:
         if proc is not None:
             try:
@@ -2854,10 +2853,17 @@ def _trigger_mr_ledger_sync(env: dict[str, str], log_file: str | None) -> None:
             except Exception:
                 pass
         now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
-        _log_ledger_err(f"[{now_str}] [mr_ledger] sync timeout after 90s (process group killed)\n", log_file)
+        _log_ledger_err(f"[{now_str}] [{tag}] sync timeout after {timeout_s}s (process group killed)\n", log_file)
     except Exception as exc:
         now_str = utc_now().astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
-        _log_ledger_err(f"[{now_str}] [mr_ledger] sync error: {type(exc).__name__}: {exc}\n", log_file)
+        _log_ledger_err(f"[{now_str}] [{tag}] sync error: {type(exc).__name__}: {exc}\n", log_file)
+
+
+def _trigger_mr_ledger_sync(env: dict[str, str], log_file: str | None) -> None:
+    if os.environ.get("ORCA_CI_WATCH_SKIP_LEDGER") == "1":
+        return
+    _run_ledger_cmd("mr_ledger.py", ["sync", "--incremental"], 90, env, log_file)
+    _run_ledger_cmd("improvement_ledger.py", ["sync"], 15, env, log_file)
 
 
 def main(argv: list[str] | None = None) -> int:
