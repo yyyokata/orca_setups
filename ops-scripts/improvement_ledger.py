@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Improvement ledger SSOT and <=1800B Markdown pack renderer."""
+"""Improvement ledger SSOT and <=4200B Markdown pack renderer."""
 import argparse, contextlib, datetime as dt, fcntl, json, os, pathlib, re, sqlite3, sys, tempfile
 CST = dt.timezone(dt.timedelta(hours=8))
 STAGES = {"plan": "规划", "code": "编码", "apply": "落地(Apply)", "ab": "效果实测(A/B)", "verified": "已闭环(A/B达标)", "canceled": "已取消"}
 NOTES = {"plan": "plan_note", "code": "code_note", "apply": "apply_note", "ab": "apply_note", "verified": "apply_note", "canceled": "apply_note"}
 CLOSED = ("verified", "canceled")
 FIELDS = ("title", "item_id", "stage", "plan_note", "code_note", "apply_note", "ab_metrics", "next_check")
-WIDTHS = ((30, 42, 20), (26, 34, 16), (22, 28, 14), (18, 22, 12), (14, 18, 10))
+DEFAULT_MAX_BYTES = 4200
+WIDTHS = ((28, None, 22), (24, None, 18), (24, 280, 18), (22, 220, 16), (20, 170, 14), (18, 130, 12), (16, 96, 12), (14, 68, 10))
 JSON_PATH = os.environ.get("IMPROVEMENT_LEDGER_JSON") or os.path.expanduser("~/.orca/state/improvement_ledger.json")
 PACK_PATH = os.environ.get("IMPROVEMENT_LEDGER_PACK") or os.path.expanduser("~/.orca/state/improvement_ledger_pack.md")
 ITEMS_DB_PATH = os.environ.get("IMPROVEMENT_LEDGER_ITEMS_DB") or os.path.expanduser("~/.orca/bot-items.sqlite")
@@ -31,7 +32,26 @@ def validate_write(a, stage, ab, it=None):
     if stage == "verified" and (a.cmd == "add" or a.stage == "verified") and not clean(a.reviewed_by or (it or {}).get("reviewed_by")):
         raise ValueError("verified requires --reviewed-by <reviewer> (e.g. Planner)")
 def cut(t, n):
-    raw = t.encode("utf-8"); return t if len(raw) <= n else raw[:max(0, n - 3)].decode("utf-8", "ignore") + "…"
+    raw = t.encode("utf-8")
+    if len(raw) <= n: return t
+    if n < 3: return raw[:max(0, n)].decode("utf-8", "ignore")
+    return raw[:n - 3].decode("utf-8", "ignore") + "…"
+AB_SEP_RES = (re.compile(r"\s*(?:→|->)\s*(?=B\s*[\(:：])"), re.compile(r"\s+(?:→|->)\s+"), re.compile(r"(?:→|->)"))
+def cut_ab(t, n):
+    raw = t.encode("utf-8")
+    if len(raw) <= n: return t
+    if n >= len(" → ".encode("utf-8")) + 8:
+        for rx in AB_SEP_RES:
+            m = rx.search(t)
+            if not m: continue
+            left, right = t[:m.start()], t[m.end():]
+            if left and right:
+                sep = " → "; avail = n - len(sep.encode("utf-8"))
+                lb, rb = len(left.encode("utf-8")), len(right.encode("utf-8"))
+                la = min(lb, avail // 2); rb_cap = min(rb, avail - la); la = min(lb, avail - rb_cap)
+                return cut(left, la) + sep + cut(right, rb_cap)
+            break
+    return cut(t, n)
 def write_atomic(path, text):
     parent = os.path.dirname(os.path.abspath(path)) or "."; os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=parent)
@@ -80,7 +100,7 @@ def load_item_states(item_ids, items_db, ledger_db):
             out[int(num)] = {"status": str(status or ""), "updated_at": upd, "closed_at": cls, "close_note": str(cnote or ""), "wait_note": note, "wait_until": "" if db == items_db else str(extra or "")}
         return out, True
     return {}, False
-def render(data, out, max_bytes=1800, stale_ids=None):
+def render(data, out, max_bytes=DEFAULT_MAX_BYTES, stale_ids=None):
     items = data.get("items") or []
     if any(it.get("stage") not in STAGES for it in items): raise ValueError(f"invalid stage: {[it.get('stage') for it in items if it.get('stage') not in STAGES]}")
     now = dt.datetime.now(CST); ts = lambda it: parse_ts(it.get("updated_at")); stamps = [t for t in map(ts, items) if t]; latest = max(stamps) if stamps else now
@@ -91,14 +111,17 @@ def render(data, out, max_bytes=1800, stale_ids=None):
         for it in act + vis:
             st = it["stage"]; m = clean(it.get("ab_metrics")) or clean(it.get(NOTES[st]) or it.get("apply_note") or it.get("code_note") or it.get("plan_note"))
             c = [clean(it.get("title")), STAGES[st], m, clean(it.get("next_check")) or "-"]
-            if w: c = [cut(c[0], w[0]), c[1], cut(c[2], w[1]), cut(c[3], w[2])]
+            if w: c = [cut(c[0], w[0]), c[1], c[2] if w[1] is None else cut_ab(c[2], w[1]), cut(c[3], w[2])]
             lines.append("| " + " | ".join(c) + " |")
         ha, hv = len(active) - len(act), len(ver) - len(vis)
         lines += [f"> 另 {ha} 项活跃 / {hv} 项已闭环(略)"] if ha else ([f"> 另 {hv} 项已闭环(略)"] if hv else [])
         if stale_ids: lines.append(f"> ⚠️ {len(stale_ids)}项滞后待刷新(id:{','.join(map(str, stale_ids))})")
         return "\n".join(lines) + "\n"
     def fit(a, v, w): raw = build(a, v, w); return raw if len(raw.encode("utf-8")) <= max_bytes else None
-    cands = [(active, recent, None), (active, recent[:3], None)] + [(active, recent[:3], w) for w in WIDTHS] + [(active, recent[:vk], WIDTHS[-1]) for vk in (2, 1, 0)]
+    cands = [(active, recent, None), (active, recent[:3], None)]
+    cands += [(active, recent[:3], w) for w in WIDTHS[:4]]
+    cands += [(active, recent[:vk], w) for vk in (2, 1, 0) for w in WIDTHS[:4]]
+    cands += [(active, recent[:vk], w) for w in WIDTHS[4:] for vk in (3, 2, 1, 0)]
     raw = next((r for a, v, w in cands if (r := fit(a, v, w))), None)
     if not raw:
         raw = next((r for k in range(1, len(active) + 1) if (r := fit(active[:len(active) - k], [], WIDTHS[-1]))), None)
@@ -144,7 +167,7 @@ def cmd_sync(a):
         return {"ok": True, "changed": changed, "synced_closed": closed, "synced_active": active, "stale": stale, "bytes": res["bytes"], "total": res["total"], "active": res["active"], "verified": res["verified"], "db_available": db_ok}
 def main():
     common = argparse.ArgumentParser(add_help=False)
-    for k, dv in (("--json", JSON_PATH), ("--out", PACK_PATH), ("--max-bytes", 1800)): common.add_argument(k, default=dv, type=int if k == "--max-bytes" else str)
+    for k, dv in (("--json", JSON_PATH), ("--out", PACK_PATH), ("--max-bytes", DEFAULT_MAX_BYTES)): common.add_argument(k, default=dv, type=int if k == "--max-bytes" else str)
     p = argparse.ArgumentParser(); sp = p.add_subparsers(dest="cmd", required=True)
     r = sp.add_parser("render", parents=[common]); l = sp.add_parser("list", parents=[common]); l.add_argument("--stage", choices=tuple(STAGES))
     s = sp.add_parser("sync", parents=[common]); s.add_argument("--items-db", default=ITEMS_DB_PATH); s.add_argument("--ledger-db", default=MR_LEDGER_DB_PATH)
