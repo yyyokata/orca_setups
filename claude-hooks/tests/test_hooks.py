@@ -35,6 +35,23 @@ READ_HOOK = str(HOOK_DIR / "pre_read_guard.py")
 BASH_HOOK = str(HOOK_DIR / "pre_bash_guard.py")
 OMIT = object()
 
+_ISO_TEL = "/dev/null"
+os.environ["OPS_TELEMETRY_PATH"] = _ISO_TEL
+
+
+def _isolated_env(**extra) -> dict:
+    env = os.environ.copy()
+    for key in ("PYTEST_CURRENT_TEST", "UNITTEST", "ORCA_TEST_MODE", "ORCA_TELEMETRY_DISABLE"):
+        env.pop(key, None)
+    env["OPS_TELEMETRY_PATH"] = _ISO_TEL
+    for key, value in extra.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
 _CREATED_STATE_FILES: list[str] = []
 _SID_COUNTER = 0
 
@@ -55,7 +72,7 @@ def tearDownModule():
             pass
 
 
-def run_hook(script: str, payload, raw_input: bytes | None = None, timeout: float = 10.0):
+def run_hook(script: str, payload, raw_input: bytes | None = None, timeout: float = 10.0, env=None):
     data = raw_input if raw_input is not None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     start = time.perf_counter()
     proc = subprocess.run(
@@ -64,6 +81,7 @@ def run_hook(script: str, payload, raw_input: bytes | None = None, timeout: floa
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=timeout,
+        env=_isolated_env() if env is None else env,
     )
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     if proc.returncode != 0:
@@ -535,14 +553,14 @@ class TestPreBashGuard(unittest.TestCase):
         kind, val = bash_outcome(cmd)
         self.assertEqual(kind, "rewrite", f"expected rewrite for {cmd!r}, got {kind}: {val!r}")
         updated = val["command"]
-        syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True)
+        syntax = subprocess.run(["bash", "-n", "-c", updated], capture_output=True, env=_isolated_env())
         self.assertEqual(
             syntax.returncode, 0, f"bash -n failed: {syntax.stderr.decode('utf-8', 'replace')}"
         )
         run_cmd = updated
         if check_pwd:
             run_cmd += '; __t_rc=$?; printf "PWD=%s\\n" "$PWD" >&2; exit "$__t_rc"'
-        proc = subprocess.run(["bash", "-c", run_cmd], capture_output=True, timeout=20)
+        proc = subprocess.run(["bash", "-c", run_cmd], capture_output=True, timeout=20, env=_isolated_env())
         out = proc.stdout.decode("utf-8", "replace")
         err = proc.stderr.decode("utf-8", "replace")
         log_path = log_path_from_command(updated)
@@ -597,7 +615,7 @@ class TestPreBashGuard(unittest.TestCase):
         lp = log_path_from_command(val["command"])
         if lp:
             self.created_logs.append(lp)
-        proc = subprocess.run(["bash", "-e", "-c", val["command"]], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(["bash", "-e", "-c", val["command"]], capture_output=True, text=True, timeout=10, env=_isolated_env())
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stdout, "before")
 
@@ -611,14 +629,14 @@ class TestPreBashGuard(unittest.TestCase):
         lp_s = log_path_from_command(v_small["command"])
         if lp_s:
             self.created_logs.append(lp_s)
-        p_s = subprocess.run(["bash", "-c", prelude + v_small["command"]], capture_output=True, text=True, timeout=10)
+        p_s = subprocess.run(["bash", "-c", prelude + v_small["command"]], capture_output=True, text=True, timeout=10, env=_isolated_env())
         self.assertEqual((p_s.returncode, p_s.stdout), (0, "hi\n"))
 
         _, v_big = bash_outcome("python3 -c 'print(\"x\"*20000)'")
         lp_b = log_path_from_command(v_big["command"])
         if lp_b:
             self.created_logs.append(lp_b)
-        p_b = subprocess.run(["bash", "-c", prelude + v_big["command"]], capture_output=True, text=True, timeout=10)
+        p_b = subprocess.run(["bash", "-c", prelude + v_big["command"]], capture_output=True, text=True, timeout=10, env=_isolated_env())
         self.assertEqual(p_b.returncode, 0)
         self.assertTrue(p_b.stdout.startswith("[pre_bash_guard] exit=0 "))
         self.assertLessEqual(len(p_b.stdout.encode("utf-8")), 16384)
@@ -643,6 +661,7 @@ class TestPreBashGuard(unittest.TestCase):
                     stderr=subprocess.PIPE,
                     text=True,
                     start_new_session=True,
+                    env=_isolated_env(),
                 )
                 time.sleep(0.15)
                 (os.killpg if kill_pg else os.kill)(proc.pid, sig)
@@ -668,7 +687,7 @@ class TestPreBashGuard(unittest.TestCase):
             wrapped = bash_mod.build_wrapped_command("echo STILL_RUNS; exit 3")
         finally:
             bash_mod.OUT_DIR = old_dir
-        proc = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, timeout=10, env=_isolated_env())
         self.assertEqual((proc.returncode, proc.stdout), (3, "STILL_RUNS\n"))
 
     def test_cd_persistence_preserved_on_success_only(self):
@@ -747,6 +766,55 @@ class TestPreBashGuard(unittest.TestCase):
                 times = measure(mod, payload)
                 p95 = times[int(len(times) * 0.95)]
                 self.assertLess(p95, 2.0, f"{name} p95={p95:.3f}ms")
+
+
+class TestTelemetryIsolation(unittest.TestCase):
+    def test_test_env_skips_default_and_disable_wins(self):
+        with tempfile.TemporaryDirectory(prefix="item305_tel_") as td:
+            home = Path(td)
+            sample = home / "sample.txt"
+            sample.write_text("hello\n", encoding="utf-8")
+            default_tel = home / ".orca" / "state" / "ops_telemetry.jsonl"
+            for marker in ("PYTEST_CURRENT_TEST", "UNITTEST", "ORCA_TEST_MODE"):
+                with self.subTest(marker=marker):
+                    env = _isolated_env(OPS_TELEMETRY_PATH=None, HOME=str(home), **{marker: "1"})
+                    self.assertEqual(run_hook(READ_HOOK, read_payload(sample), env=env)[0], {})
+                    self.assertFalse(default_tel.exists())
+            env = _isolated_env(OPS_TELEMETRY_PATH=None, HOME=str(home), PYTEST_CURRENT_TEST="1")
+            obj, _ = run_hook(BASH_HOOK, bash_payload("echo hi"), env=env)
+            self.assertEqual(outcome(obj)[0], "rewrite")
+            wrapped = obj["hookSpecificOutput"]["updatedInput"]["command"]
+            proc = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, timeout=10, env=env)
+            self.assertEqual((proc.returncode, proc.stdout), (0, "hi\n"))
+            self.assertFalse(default_tel.exists())
+
+            explicit = home / "explicit.jsonl"
+            env = _isolated_env(
+                OPS_TELEMETRY_PATH=str(explicit), HOME=str(home), ORCA_TELEMETRY_DISABLE="1"
+            )
+            self.assertEqual(run_hook(READ_HOOK, read_payload(sample), env=env)[0], {})
+            obj, _ = run_hook(BASH_HOOK, bash_payload("echo hi"), env=env)
+            self.assertEqual(outcome(obj)[0], "rewrite")
+            wrapped = obj["hookSpecificOutput"]["updatedInput"]["command"]
+            proc = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, timeout=10, env=env)
+            self.assertEqual((proc.returncode, proc.stdout), (0, "hi\n"))
+            self.assertFalse(explicit.exists())
+
+    def test_explicit_telemetry_path_writes_normally(self):
+        with tempfile.TemporaryDirectory(prefix="item305_tel_pos_") as td:
+            root = Path(td)
+            sample = root / "sample.txt"
+            sample.write_text("hello\n", encoding="utf-8")
+            explicit = root / "tel.jsonl"
+            env = _isolated_env(OPS_TELEMETRY_PATH=str(explicit))
+            run_hook(READ_HOOK, read_payload(sample), env=env)
+            obj, _ = run_hook(BASH_HOOK, bash_payload("echo hi"), env=env)
+            wrapped = obj["hookSpecificOutput"]["updatedInput"]["command"]
+            proc = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, timeout=10, env=env)
+            self.assertEqual((proc.returncode, proc.stdout), (0, "hi\n"))
+            recs = [json.loads(l) for l in explicit.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertTrue(any(r["component"] == "pre_read_guard" for r in recs))
+            self.assertTrue(any(r["component"] == "pre_bash_guard" for r in recs))
 
 
 if __name__ == "__main__":

@@ -28,7 +28,12 @@ import time
 
 def _tel(action, saved=0, code=0, **extra):
     try:
-        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        if os.environ.get("ORCA_TELEMETRY_DISABLE") == "1": return
+        p = os.environ.get("OPS_TELEMETRY_PATH")
+        if not p:
+            if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("UNITTEST") or os.environ.get("ORCA_TEST_MODE") or "pytest" in sys.modules or "unittest" in sys.modules: return
+            p = os.path.expanduser("~/.orca/state/ops_telemetry.jsonl")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_bash_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}
         rec.update(extra)
         with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -153,9 +158,12 @@ def build_wrapped_command(original_cmd: str) -> str:
         f"__pbg_prev=${{__pbg_prev//[[:space:]]/}}; [ -n \"$__pbg_prev\" ] || __pbg_prev=0; "
         f"__pbg_saved=$((__pbg_bytes - __pbg_prev)); [ \"$__pbg_saved\" -ge 0 ] 2>/dev/null || __pbg_saved=0; "
         f"fi; "
-        f"__pbg_tp=${{OPS_TELEMETRY_PATH:-${{HOME}}/.orca/state/ops_telemetry.jsonl}}; "
+        f"__pbg_tp=\"${{OPS_TELEMETRY_PATH:-}}\"; "
+        f"if [ -z \"$__pbg_tp\" ] && [ -z \"${{PYTEST_CURRENT_TEST:-}}${{UNITTEST:-}}${{ORCA_TEST_MODE:-}}\" ]; then __pbg_tp=\"${{HOME}}/.orca/state/ops_telemetry.jsonl\"; fi; "
+        f"if [ \"${{ORCA_TELEMETRY_DISABLE:-}}\" != \"1\" ] && [ -n \"$__pbg_tp\" ]; then "
         f"__pbg_ts=$(command date +%Y-%m-%dT%H:%M:%S%z); __pbg_ts=\"${{__pbg_ts%??}}:${{__pbg_ts: -2}}\"; "
         f"(command mkdir -p \"$(command dirname \"$__pbg_tp\")\" 2>/dev/null; builtin printf '{{\"ts\":\"%s\",\"component\":\"pre_bash_guard\",\"action\":\"%s\",\"bytes_saved\":%s,\"exit\":0}}\\n' \"$__pbg_ts\" \"$__pbg_act\" \"$__pbg_saved\" >> \"$__pbg_tp\") 2>/dev/null || :; "
+        f"fi; "
         f"fi; "
         f"[ \"$__pbg_e\" = 1 ] && builtin set -e; "
         f"(exit \"$__pbg_rc\")"

@@ -35,7 +35,12 @@ import time
 
 def _tel(action, saved=0, code=0, tier="", file_bytes=0, extra=0):
     try:
-        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        if os.environ.get("ORCA_TELEMETRY_DISABLE") == "1": return
+        p = os.environ.get("OPS_TELEMETRY_PATH")
+        if not p:
+            if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("UNITTEST") or os.environ.get("ORCA_TEST_MODE") or "pytest" in sys.modules or "unittest" in sys.modules: return
+            p = os.path.expanduser("~/.orca/state/ops_telemetry.jsonl")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_read_guard", "action": action, "bytes_saved": int(saved), "exit": int(code), "tier": tier, "file_bytes": int(file_bytes)}
         if extra: rec["extra_bytes"] = int(extra)
         with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")

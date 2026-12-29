@@ -8,7 +8,12 @@ REASON = "禁止 Bot/Coordinator 直接编辑代码文件：请派 fast-model:ma
 
 def _tel(action, **kw):
     try:
-        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        if os.environ.get("ORCA_TELEMETRY_DISABLE") == "1": return
+        p = os.environ.get("OPS_TELEMETRY_PATH")
+        if not p:
+            if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("UNITTEST") or os.environ.get("ORCA_TEST_MODE") or "pytest" in sys.modules or "unittest" in sys.modules: return
+            p = os.path.expanduser("~/.orca/state/ops_telemetry.jsonl")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_edit_guard", "action": action, "bytes_saved": 0, "exit": 0, "rule": "bot_code_edit", **kw}
         with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
