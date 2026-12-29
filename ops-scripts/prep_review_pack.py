@@ -1150,6 +1150,22 @@ def _min_level_arg(value):
     return level
 
 
+def _shadow_log_isolated(repo):
+    if os.environ.get('ORCA_PREP_SHADOW_DISABLE', '').strip().lower() not in ('', '0', 'false', 'off'):
+        return True
+    if (os.environ.get('ORCA_PREP_SHADOW_LOG') or '').strip():
+        return False
+    if any(os.environ.get(key, '').strip().lower() not in ('', '0', 'false', 'off')
+           for key in ('PYTEST_CURRENT_TEST', 'UNITTEST', 'ORCA_TEST_MODE')):
+        return True
+    if 'pytest' in sys.modules or 'unittest' in sys.modules:
+        return True
+    paths = {str(repo).replace('\\', '/')}
+    try: paths.add(str(Path(repo).resolve()).replace('\\', '/'))
+    except (OSError, TypeError): pass
+    return any(re.match(r'^/(?:private/)?tmp/tmp[^/]+(?:/|$)', path) for path in paths)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path)
@@ -1303,7 +1319,7 @@ def main(argv=None):
             encoding='utf-8')
         print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
         try:
-            if not os.environ.get('ORCA_PREP_SHADOW_DISABLE'):
+            if not _shadow_log_isolated(repo):
                 argv = sys.argv[1:]
                 passed_scope = any(a == '--scope' or a.startswith('--scope=') for a in argv)
                 explicit = passed_scope or '--no-bloat-gate' in argv or any(a == '--max-net' or a.startswith('--max-net=') for a in argv)
