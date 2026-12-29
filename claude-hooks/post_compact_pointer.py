@@ -14,6 +14,7 @@ Pure Python stdlib, fail-open (exit 0 with `{}`).
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +27,7 @@ HOME_SIZE_BYTES = 4 * 1024 * 1024
 WORKER_SIZE_BYTES = 15 * 1024 * 1024
 HOME_COMPACT_MIN = 1
 WORKER_COMPACT_MIN = 2
+HOME_TAIL_MARKER = "<!-- home-tail-carryover -->"
 HANDOFF_SCRIPT = "~/.orca/bots/shared-rules/extract_handoff_card.py"
 COMPACT_NEEDLE = b'"compact_boundary"'
 SKILL_ROOT = "~/Workspace/performance/.claude/skills"
@@ -70,6 +72,27 @@ def _tel(action: str, detail: str = "", **extra) -> None:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+def _load_handoff_module():
+    try:
+        spec = importlib.util.spec_from_file_location("_pcp_handoff_card", os.path.expanduser(HANDOFF_SCRIPT))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _is_home_carryover_only(transcript_path: str) -> bool:
+    try:
+        mod = _load_handoff_module()
+        fn = getattr(mod, "is_home_carryover_only", None) if mod is not None else None
+        return bool(fn(transcript_path)) if callable(fn) else False
+    except Exception:
+        return False
 
 
 def _match_skills(prompt: str) -> list[str]:
@@ -188,21 +211,26 @@ def _build_message(
     transcript_path: str,
     size_bytes: int,
     compacts: int,
+    is_compact_start: bool = False,
 ) -> tuple[str | None, str]:
     size_mb = size_bytes / (1024.0 * 1024.0)
-    effective_compacts = max(compacts, 1) if event == "SessionStart" else compacts
+    effective_compacts = max(compacts, 1) if is_compact_start else compacts
     jsonl_arg = transcript_path or "<transcript.jsonl>"
     handoff_cmd = f"python3 {HANDOFF_SCRIPT} --jsonl {jsonl_arg} --scene rollover"
 
     if is_home and (effective_compacts >= HOME_COMPACT_MIN or size_bytes >= HOME_SIZE_BYTES):
-        msg = (
-            f"🚨 [强制执行·禁止口头拖延] Home 对话已超限（当前 {size_mb:.2f}MB / 压缩 {effective_compacts} 次，"
-            "阈值 >=4MB 或 >=1 次压缩）。本轮回复完毕并核实无在途 Worker/未闭环回执后，必须**立刻执行**：\n"
-            f"1) 换新前必须先执行 `{handoff_cmd}`（会自动将上一轮最后 3 句对话落盘至 `memory/last-home-tail.md`，并在有在途事项时留存交接卡）；\n"
-            "2) 立刻执行 `orca bot new-chat` 换新 Home 对话。\n"
-            "严禁只口头回复“收到/稍后换/下轮换”而不执行 `orca bot new-chat`！"
-        )
-        return msg, f"home_hard:{size_mb:.1f}MB:c{effective_compacts}"
+        carryover_skip = size_bytes < HOME_SIZE_BYTES and _is_home_carryover_only(transcript_path)
+        if carryover_skip:
+            _tel("skip", "home_carryover_only")
+        else:
+            msg = (
+                f"🚨 [强制执行·禁止口头拖延] Home 对话已超限（当前 {size_mb:.2f}MB / 压缩 {effective_compacts} 次，"
+                "阈值 >=4MB 或 >=1 次压缩）。本轮回复完毕并核实无在途 Worker/未闭环回执后，必须**立刻执行**：\n"
+                f"1) 换新前必须先执行 `{handoff_cmd}`（会自动将上一轮最后 3 句对话落盘至 `memory/last-home-tail.md`，并在有在途事项时留存交接卡）；\n"
+                "2) 立刻执行 `orca bot new-chat` 换新 Home 对话。\n"
+                "严禁只口头回复“收到/稍后换/下轮换”而不执行 `orca bot new-chat`！"
+            )
+            return msg, f"home_hard:{size_mb:.1f}MB:c{effective_compacts}"
 
     if (not is_home) and (effective_compacts >= WORKER_COMPACT_MIN or size_bytes >= WORKER_SIZE_BYTES):
         msg = (
@@ -215,6 +243,8 @@ def _build_message(
         return msg, f"worker_converge:{size_mb:.1f}MB:c{effective_compacts}"
 
     if event == "SessionStart":
+        if compacts == 0 and not is_compact_start:
+            return None, ""
         parts = [f"[post_compact_pointer] 本会话已完成第 {effective_compacts} 次上下文自动压缩（{size_mb:.2f}MB）。"]
         if transcript_path:
             parts.append(
@@ -257,9 +287,17 @@ def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple
         return None, ""
     p = prompt or ""
     if "ORCA:SIDE-CHAT" in p or "[自动换新]" in p or p.lstrip().startswith(("[Orca:", "──── From:")):
-        note = "以上为上一轮 Home 最后 3 句人机对话。本次为换新自动唤醒，请**直接把上述最后 3 句原样简洁输出到当前新 Home 对话中让 Owner 可见（不要回复 NO_REPLY）**，若有需处理的唤醒事项可在其后简短一并说明。"
+        if not body.rstrip().endswith(HOME_TAIL_MARKER):
+            body = body.rstrip() + "\n" + HOME_TAIL_MARKER
+        note = (
+            f"以上为上一轮 Home 最后 3 句人机对话。本次为换新自动唤醒，请**把上述最后 3 句连同末尾 `{HOME_TAIL_MARKER}` 标记原样输出（禁止二次压缩、改写或截断，不要 NO_REPLY）**；"
+            f"仅当确有需向 Owner 汇报的唤醒事项时才在其后补充，且补充时勿在文末保留该 `{HOME_TAIL_MARKER}` 标记。"
+        )
         return f"{body}\n\n{note}", "home_tail:wake"
-    note = "以上为上一轮 Home 最后 3 句人机对话。请先在回复开头简短展示这最后 3 句以衔接上一轮上下文，再直接回答 Owner 当前消息。"
+    body = re.sub(r"(?:\r?\n)?\s*" + re.escape(HOME_TAIL_MARKER) + r"\s*$", "", body).rstrip()
+    if not body:
+        return None, ""
+    note = "以上为上一轮 Home 最后 3 句人机对话。请先在回复开头将上述最后 3 句原样输出（禁止二次压缩、改写或截断）以衔接上一轮上下文，再直接回答 Owner 当前消息。"
     return f"{body}\n\n{note}", "home_tail:owner"
 
 
@@ -281,16 +319,16 @@ def main() -> int:
         if event not in ("SessionStart", "UserPromptSubmit"):
             print("{}")
             return 0
-        if event == "SessionStart":
-            source = payload.get("source")
-            if source and source != "compact":
-                print("{}")
-                return 0
+        source = str(payload.get("source") or "").strip() if event == "SessionStart" else ""
+        if event == "SessionStart" and source and source != "compact":
+            print("{}")
+            return 0
+        is_compact_start = event == "SessionStart" and source == "compact"
 
         transcript_path = str(payload.get("transcript_path") or "").strip()
         bot_dir = _home_bot_dir()
         is_home = bool(bot_dir)
-        skip_above = (0 if event == "SessionStart" else HOME_SIZE_BYTES) if is_home else (WORKER_SIZE_BYTES if event == "UserPromptSubmit" else None)
+        skip_above = (0 if is_compact_start else HOME_SIZE_BYTES) if is_home else (WORKER_SIZE_BYTES if event == "UserPromptSubmit" else None)
         size_bytes, compacts = _transcript_stats(transcript_path, skip_scan_above=skip_above)
 
         msg, detail = _build_message(
@@ -299,6 +337,7 @@ def main() -> int:
             transcript_path=transcript_path,
             size_bytes=size_bytes,
             compacts=compacts,
+            is_compact_start=is_compact_start,
         )
         if event == "UserPromptSubmit" and bot_dir:
             tail_msg, tail_detail = _consume_home_tail(bot_dir, transcript_path, str(payload.get("prompt") or ""))

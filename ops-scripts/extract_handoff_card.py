@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections import OrderedDict
@@ -126,6 +127,52 @@ def _strip_orca_preambles(text: str) -> str:
     return "\n".join(lines[i:]).strip()
 
 
+HOME_TAIL_MARKER = "<!-- home-tail-carryover -->"
+HOME_ECHO_HEAD_RE = re.compile(r"^\s*(?:#{1,6}\s*|\*\*)上一轮\s*Home\s*最后\s*3\s*句(?:\*\*)?\s*$")
+TAIL_TURN_LINE_RE = re.compile(r"^\s*-\s*\[(?:\d{2}:\d{2}|--:--)\]\s*\*\*[^*\n]+\*\*[：:]")
+TAIL_TURN_PARSE_RE = re.compile(r"^\s*-\s*\[(\d{2}:\d{2}|--:--)\]\s*\*\*([^*\n]+)\*\*[：:]\s*(.*)$")
+OLD_JSONL_RE = re.compile(r"<!--\s*old_jsonl:\s*(.*?)\s*\|.*-->")
+
+
+def _same_jsonl_ref(ref: str, current_jsonl) -> bool:
+    if not ref: return False
+    cur = str(current_jsonl)
+    return os.path.realpath(ref) == os.path.realpath(cur) or (bool(os.path.basename(ref)) and os.path.basename(ref) == os.path.basename(cur))
+
+
+def _drop_marker_lines(text: str) -> str:
+    return "\n".join(ln for ln in text.splitlines() if ln.strip() != HOME_TAIL_MARKER).strip()
+
+
+def _strip_home_tail_echo(text: str) -> str:
+    if text.rstrip().endswith(HOME_TAIL_MARKER):
+        return ""
+    lines = text.splitlines()
+    n, i = len(lines), 0
+    while i < n and not lines[i].strip(): i += 1
+    if i >= n: return text
+    if HOME_ECHO_HEAD_RE.match(lines[i]):
+        j, tail, marker = i + 1, 0, False
+        while j < n:
+            s = lines[j].strip()
+            if TAIL_TURN_LINE_RE.match(lines[j]): tail += 1; j += 1
+            elif s == HOME_TAIL_MARKER: marker = True; j += 1
+            elif not s or s == "---": j += 1
+            else: break
+        if tail or marker:
+            return _drop_marker_lines("\n".join(lines[j:]))
+        return _drop_marker_lines(text) if any(ln.strip() == HOME_TAIL_MARKER for ln in lines) else text
+    j, tail, has_owner = i, 0, False
+    while j < n and TAIL_TURN_LINE_RE.match(lines[j]):
+        tail += 1
+        if "**Owner**" in lines[j]: has_owner = True
+        j += 1
+    if tail >= 2 or (tail >= 1 and has_owner):
+        while j < n and (not lines[j].strip() or lines[j].strip() in ("---", HOME_TAIL_MARKER)): j += 1
+        return _drop_marker_lines("\n".join(lines[j:]))
+    return _drop_marker_lines(text) if any(ln.strip() == HOME_TAIL_MARKER for ln in lines) else text
+
+
 def _turn_hhmm(ts) -> str:
     try: return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
     except Exception: return "--:--"
@@ -134,6 +181,70 @@ def _turn_hhmm(ts) -> str:
 def _text_blocks(content) -> list:
     if isinstance(content, str): return [content]
     return [b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text"] if isinstance(content, list) else []
+
+
+def is_home_carryover_only(jsonl_path, max_bytes: int = 4 * 1024 * 1024) -> bool:
+    try:
+        if os.path.getsize(jsonl_path) >= max_bytes:
+            return False
+        saw_carryover = False
+        user_msgs = 0
+        with Path(jsonl_path).open("r", encoding="utf-8", errors="ignore") as fp:
+            for raw_line in fp:
+                if not raw_line.strip():
+                    continue
+                if '"type"' not in raw_line or ('"user"' not in raw_line and '"assistant"' not in raw_line):
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("isSidechain") or obj.get("type") not in ("user", "assistant"):
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role, content = msg.get("role"), msg.get("content")
+                has_tools = isinstance(content, list) and any(
+                    isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result")
+                    for b in content
+                )
+                if role == "user":
+                    if obj.get("isCompactSummary") or obj.get("isMeta"):
+                        continue
+                    if has_tools:
+                        return False
+                    cleaned = []
+                    for t in _text_blocks(content):
+                        if not t.strip():
+                            continue
+                        c = _strip_system_reminders(t)
+                        if not c:
+                            continue
+                        c = _strip_orca_preambles(c)
+                        if not c or c.startswith("This session is being continued"):
+                            continue
+                        cleaned.append(c)
+                    if not cleaned:
+                        continue
+                    if any(not c.startswith(NOISE_PREFIXES) for c in cleaned):
+                        return False
+                    user_msgs += 1
+                    if user_msgs > 1:
+                        return False
+                elif role == "assistant":
+                    if has_tools:
+                        return False
+                    text = "\n".join(t.strip() for t in _text_blocks(content) if t.strip())
+                    if not text or re.sub(r"[`\s]+", "", text) == "NO_REPLY":
+                        continue
+                    if text.rstrip().endswith(HOME_TAIL_MARKER) or _strip_home_tail_echo(text) == "":
+                        saw_carryover = True
+                    else:
+                        return False
+        return saw_carryover
+    except Exception:
+        return False
 
 
 def parse_transcript(jsonl_path: Path) -> dict:
@@ -195,7 +306,7 @@ def parse_transcript(jsonl_path: Path) -> dict:
                         if not c.startswith(NOISE_PREFIXES): keep.append(c)
                     if keep: last_turns[:] = (last_turns + [(hhmm, "Owner", "\n".join(keep))])[-3:]
                 elif role == "assistant":
-                    text = "\n".join(t.strip() for t in _text_blocks(content) if t.strip())
+                    text = _strip_home_tail_echo("\n".join(t.strip() for t in _text_blocks(content) if t.strip()))
                     if text and re.sub(r"[`\s]+", "", text) != "NO_REPLY": last_turns[:] = (last_turns + [(hhmm, "__BOT__", text)])[-3:]
             if role == "user":
                 has_human_text = False
@@ -325,9 +436,15 @@ def render_home_tail(data: dict, jsonl_path: Path, bot_dir: str, limit_bytes: in
     except Exception: bot_name = "Bot"
     stamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     head = f"<!-- old_jsonl: {jsonl_path} | generated_at: {stamp} -->\n## 上一轮 Home 最后 3 句\n"
+    foot = HOME_TAIL_MARKER + "\n"
     rows = [(f"- [{h}] **{bot_name if w == '__BOT__' else w}**：", re.sub(r"\s+", " ", t).strip()) for h, w, t in turns]
-    per = max(0, (limit_bytes - len(head.encode("utf-8")) - sum(len(p.encode("utf-8")) + 1 for p, _ in rows)) // len(rows))
-    out = head + "".join(p + _trunc_utf8(t, per) + "\n" for p, t in rows)
+    lens = [len(t.encode("utf-8")) for _, t in rows]
+    rem = max(0, limit_bytes - len(head.encode("utf-8")) - len(foot.encode("utf-8")) - sum(len(p.encode("utf-8")) + 1 for p, _ in rows))
+    alloc, left = [0] * len(rows), len(rows)
+    for idx in sorted(range(len(rows)), key=lambda k: lens[k]):
+        take = min(lens[idx], rem // left)
+        alloc[idx] = take; rem -= take; left -= 1
+    out = head + "".join(p + _trunc_utf8(t, alloc[k]) + "\n" for k, (p, t) in enumerate(rows)) + foot
     assert len(out.encode("utf-8")) <= limit_bytes
     return out
 def _db_home_identity(stem: str, db_path: str):
@@ -354,8 +471,62 @@ def _db_home_identity(stem: str, db_path: str):
     except Exception:
         return None
     return any(str(conv or "").strip() == "Home" for conv, _ in rows) if rows else None
+def _load_prev_home_tail(mem_dir: str, current_jsonl: Path) -> str:
+    cands = []
+    for name in ("last-home-tail.md", "last-home-tail.consumed.md"):
+        p = os.path.join(mem_dir, name)
+        try: st = os.lstat(p)
+        except OSError: continue
+        if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4096:
+            cands.append((st.st_mtime_ns, p))
+    for _, p in sorted(cands, reverse=True):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh: lines = fh.read().splitlines()
+        except OSError:
+            continue
+        if not lines or not lines[0].strip().startswith("<!--"): continue
+        m = OLD_JSONL_RE.match(lines[0].strip())
+        if m and _same_jsonl_ref(m.group(1).strip(), current_jsonl): continue
+        body = "\n".join(lines[1:]).strip("\n")
+        if body.strip(): return body
+    return ""
+
+
+def _atomic_write(path: str, content: bytes) -> None:
+    fd, tmp_path = tempfile.mkstemp(prefix=".last_home_tail_", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try: os.unlink(tmp_path)
+        except OSError: pass
+        raise
+
+
+def _archive_unconsumed_tail(mem_dir: str, current_jsonl: Path) -> None:
+    tail_path = os.path.join(mem_dir, "last-home-tail.md")
+    try: st = os.lstat(tail_path)
+    except OSError: return
+    if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= 4096): return
+    try:
+        with open(tail_path, "rb") as fh: raw = fh.read()
+    except OSError: return
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    m = OLD_JSONL_RE.match(lines[0].strip()) if lines else None
+    ref = m.group(1).strip() if m else ""
+    if not ref or _same_jsonl_ref(ref, current_jsonl): return
+    consumed_path = os.path.join(mem_dir, "last-home-tail.consumed.md")
+    try:
+        with open(consumed_path, "rb") as fh:
+            if fh.read() == raw: return
+    except OSError:
+        pass
+    _atomic_write(consumed_path, raw)
+
+
 def _maybe_write_home_tail(data: dict, jsonl_path: Path, scene: str, explicit_bot_dir: str) -> None:
-    if scene != "rollover" or not data.get("last_turns"): return
+    if scene != "rollover": return
     try:
         bot_dir = os.path.expanduser((explicit_bot_dir or "").strip())
         if not bot_dir:
@@ -371,17 +542,30 @@ def _maybe_write_home_tail(data: dict, jsonl_path: Path, scene: str, explicit_bo
                 ): return
             elif not verdict: return
             bot_dir = rc
-        content, mem_dir = render_home_tail(data, jsonl_path, bot_dir).encode("utf-8"), os.path.join(bot_dir, "memory")
+        mem_dir = os.path.join(bot_dir, "memory")
+        new_turns = data.get("last_turns") or []
+        if not new_turns:
+            prev_body = _load_prev_home_tail(mem_dir, jsonl_path)
+            if not prev_body: return
+            stamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+            if not prev_body.rstrip().endswith(HOME_TAIL_MARKER):
+                prev_body = prev_body.rstrip() + "\n" + HOME_TAIL_MARKER
+            content = f"<!-- old_jsonl: {jsonl_path} | generated_at: {stamp} -->\n{prev_body}\n".encode("utf-8")
+        else:
+            turns = list(new_turns)[-3:]
+            if len(turns) < 3:
+                prev_body = _load_prev_home_tail(mem_dir, jsonl_path)
+                if prev_body:
+                    prev_turns = []
+                    for ln in prev_body.splitlines():
+                        m = TAIL_TURN_PARSE_RE.match(ln)
+                        if m: prev_turns.append((m.group(1), m.group(2), m.group(3)))
+                    need = 3 - len(turns)
+                    if need > 0: turns = (prev_turns[-need:] + turns)[-3:]
+            content = render_home_tail({**data, "last_turns": turns}, jsonl_path, bot_dir).encode("utf-8")
         os.makedirs(mem_dir, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(prefix=".last_home_tail_", dir=mem_dir)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(content); fh.flush(); os.fsync(fh.fileno())
-            os.replace(tmp_path, os.path.join(mem_dir, "last-home-tail.md"))
-        except Exception:
-            try: os.unlink(tmp_path)
-            except OSError: pass
-            raise
+        _archive_unconsumed_tail(mem_dir, jsonl_path)
+        _atomic_write(os.path.join(mem_dir, "last-home-tail.md"), content)
     except Exception as exc:
         print(f"WARN: last-home-tail write skipped: {exc}", file=sys.stderr)
 

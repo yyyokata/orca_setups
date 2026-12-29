@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -1720,6 +1721,19 @@ def _send_home_pointer_status(orca_bin: str, new_home_id: str, card_path: str, *
     return True, out.strip()[:200]
 
 
+def _is_home_carryover_only(script_path: str, jsonl_path: str) -> bool:
+    try:
+        spec = importlib.util.spec_from_file_location("_cron_handoff_card", script_path)
+        if spec is None or spec.loader is None:
+            return False
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "is_home_carryover_only", None)
+        return bool(fn(jsonl_path)) if callable(fn) else False
+    except Exception:
+        return False
+
+
 def plan_and_execute_home_auto_resets(
     bots: list[str], bot_chats_map: dict[str, list[dict[str, Any]]], *,
     now_ms: int, live: bool, orca_bin: str, send_env: dict[str, str], working_ids: set[str],
@@ -1773,6 +1787,7 @@ def plan_and_execute_home_auto_resets(
         elif cid_l in nh_ids or home_state in ("blocked", "waiting") or cid_l in open_turn_sids: entry["status"] = "skipped:needs_human_or_open_turn"
         elif unread_by_sid.get(cid_l, 0) > 0: entry["status"] = "skipped:unread_mail"
         elif _home_has_unanswered_user_turn(path): entry["status"] = "skipped:unanswered_user_turn"
+        elif size_bytes < HOME_AUTO_RESET_BYTES and _is_home_carryover_only(HANDOFF_CARD_SCRIPT, path): entry["status"] = "skipped:carryover_only"; _tel("home_auto_reset_skip_carryover_only")
         elif not live: entry["status"] = "would_reset"
         else:
             bot_dir = str(launch_dirs.get(cid_l) or "")
@@ -1786,7 +1801,11 @@ def plan_and_execute_home_auto_resets(
                 tail_path = os.path.join(bot_dir, "memory", "last-home-tail.md")
                 if os.path.isfile(tail_path) and 0 < os.path.getsize(tail_path) <= 4096:
                     with open(tail_path, encoding="utf-8", errors="replace") as fh: tail_lines = fh.read().splitlines()
-                    tail_text = "\n".join(tail_lines[1:] if tail_lines and tail_lines[0].strip().startswith("<!--") else tail_lines).strip()
+                    first = tail_lines[0].strip() if tail_lines else ""
+                    m = re.match(r"<!--\s*old_jsonl:\s*(.*?)\s*\|.*-->", first)
+                    old_ref = m.group(1).strip() if m else ""
+                    if old_ref and path and (os.path.realpath(old_ref) == os.path.realpath(path) or os.path.basename(old_ref) == os.path.basename(path)):
+                        tail_text = "\n".join(tail_lines[1:]).strip()
             except Exception:
                 tail_text = ""
             card_path = os.path.join(bot_dir, "memory", "handoff-cards", f"home-rollover-{stamp}.md")
