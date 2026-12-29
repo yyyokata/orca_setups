@@ -176,7 +176,7 @@ def _cmd_start(args):
     if m.get("scope") != args.scope:
         print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
     level, gate = m.get("effective_level"), m.get("gate")
-    a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "off")  # Item 284: default off until real ok rate >=80%; enable via --a1-prep/ORCA_A1_PREP_MODE
+    a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "shadow")  # Item 297: default shadow (observe only, no inject); override via --a1-prep/ORCA_A1_PREP_MODE (off=rollback)
     if a1.get("status") not in ("skip", "dry-run"):
         m["a1_prep"] = a1["status"]
         with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f: json.dump(m, f, ensure_ascii=False, indent=2)
