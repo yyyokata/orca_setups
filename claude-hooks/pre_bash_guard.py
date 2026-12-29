@@ -176,6 +176,7 @@ _DENY_C = "禁止手写 orca orchestration worker-start 绕过审查入口，必
 _DENY_D = "A4 已 0 P0/0 P1 放行或达 3 轮上限，严禁为 P2/P3 自动续审；Owner 明确点名可用 ORCA_OWNER_OVERRIDE=1！"
 _DENY_E = "A1/A2 Worker 必须显式传 --model provider-primary/fast-model[1m] --effort max；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1！"
 _DENY_ARGUS = "禁止擅自修改 review-bot 安全平台资产/漏洞状态（常设授权仅限 ci-platform MR 机器评论线程 Resolve，不包含 review-bot 资产写入）；确需操作请上报Planner取得 Owner 明确授权后使用 ORCA_OWNER_OVERRIDE=1"
+_DENY_F = "禁止绕过 cron_daily_stage1.py --publish 六门禁直接向Utility Home 投递每日复盘正文；请走 Stage1 --draft → 六门禁 --publish 原子归档与单行链接！（其它合法 Orca send/Cron 通知不受限；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1）"
 _ARGUS_WRITE_VERBS = frozenset({"update", "create", "delete", "add", "apply", "bind", "grant", "refresh", "save", "trigger", "waive", "approve", "reject", "ignore", "close", "set", "edit", "submit", "remove", "revoke", "mark", "resolve", "reopen", "modify", "patch"})
 _ARGUS_CMD_LEADS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "{", "!"})
 _CLI_GLOBAL_VALUE_FLAGS = {"--site", "--cloud-site", "--network-profile", "--profile", "--format", "--as", "--jq", "--ai-auth-subject", "--ai-auth-app-key", "--bytecloud-user-jwt-file", "--http-header", "--vdc", "--socks5-proxy", "--http-proxy", "--http-timeout-ms", "--http-retry-count", "--http-retry-base-delay-ms", "--http-retry-max-delay-ms", "--http-print", "--http-trace-file", "--http-body-limit", "--trigger-source", "--auth-site", "--config", "--config-file", "--output", "-o", "--region", "--vregion", "--log-level"}
@@ -806,6 +807,29 @@ def _argus_write_hit(cmd: str) -> bool:
         pass
     return False
 
+_DAILY_REVIEW_DELIVERY_RE = re.compile(r"每日复盘|今日复盘|复盘正文|每日全天\s*Token|daily[-_ ]review", re.I)
+
+
+def _daily_review_home_bypass(seg: list[str]) -> bool:
+    tos = [v.strip().lower() for v in _flags(seg, "--to")]
+    if not any(v in ("bot:utility", "jiling") for v in tos):
+        return False
+    # Only Home delivery (no explicit chat/topic/item routing) is closed here.
+    if any(_flags(seg, name) for name in ("--chat", "--item", "--on", "--on-client")):
+        return False
+    frm = [v.strip().lower() for v in _flags(seg, "--from")]; types = [v.strip().lower() for v in _flags(seg, "--type")]
+    subs = _flags(seg, "--subject")
+    # Preserve Item365 / external-cron legal notifications from the supported background sender.
+    if any(v in ("orca:background-tasks", "orca:orca-bg-wake", "orca-bg-wake") for v in frm) and any(
+        re.search(r"\[CI终态\]|canary", sub, re.I) for sub in subs
+    ):
+        return False
+    text = "\n".join(subs + _flags(seg, "--body") + [_read_head(path, 4096) for path in _flags(seg, "--body-file")])
+    if re.search(r"每日复盘已出|每日复盘已发布|复盘正文|<!--\s*GATE:BIND_START|##\s*一、整体成本|daily[-_ ]review\s+(?:body|report)", text, re.I): return True
+    if "question" in types or ("handoff" in types and re.search(r"\[scope:(?:small|medium|large)\]", text, re.I)) or re.search(r"部署|交接|过审|询问|请核对|排期|上线|进度", text, re.I): return False
+    return bool(_DAILY_REVIEW_DELIVERY_RE.search(text))
+
+
 def _hard_gate(cmd: str) -> str | None:
     if _owner_override(cmd): return None
     if "cli-tool" in cmd and _argus_write_hit(cmd): return _DENY_ARGUS
@@ -817,8 +841,10 @@ def _hard_gate(cmd: str) -> str | None:
         if _G2_EXEMPT.search(text): continue
         if _G2_REVIEW.search(text): return _DENY_C
     for seg in _invocations(toks, "send"):
+        if _daily_review_home_bypass(seg):
+            return _DENY_F
         tos = [v.strip().lower() for v in _flags(seg, "--to")]
-        if any(v in ("bot:Lead", "bot:Utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
+        if any(v in ("bot:lead", "bot:utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
             subs = _flags(seg, "--subject")
             text = "\n".join(subs + _flags(seg, "--body") + [_read_head(p, 4096) for p in _flags(seg, "--body-file")])
             if any(_REVIEW_HAND.search(s) for s in subs): return _DENY_A

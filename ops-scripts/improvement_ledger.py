@@ -25,10 +25,58 @@ def parse_ts(v):
     except Exception: return None
 def clean(t):
     return re.sub(r"\s+", " ", re.sub(r"(?<!\w)#\d+", "", str(t or "")).replace("|", "/")).strip()
+# Shared G4 rule (write side + publish side): real outcome dimension on B side, no call-count-only / multiple-only / empty-run disguises.
+OUTCOME_METRIC_RE = re.compile(
+    r"(?:\$\s*\d|\d+(?:\.\d+)?\s*(?:USD|美元|元|刀|tokens?)(?![A-Za-z0-9]))"
+    r"|(?:\d+(?:\.\d+)?\s*(?:ms|毫秒|sec(?:onds?)?|s|秒|min(?:utes?)?|分钟|小时|h)(?![A-Za-z0-9]))"
+    r"|(?:(?:端到端|全链路|整单|任务|交互|对话|有效解决)[^。；;，,\n]{0,16}?\d+(?:\.\d+)?\s*(?:轮|turns?)(?![A-Za-z0-9])|\d+(?:\.\d+)?\s*(?:轮|turns?)\s*(?:完成|交付|闭环|收敛|解决|通过|达标))"
+    r"|(?:\d+(?:\.\d+)?\s*(?:KB|MB|GB|B|M|字节)(?![A-Za-z0-9]))"
+    r"|(?:(?:耗时|墙钟|时长|延迟|latency|P50|P90|P99|E2E|TTFT|成本|费用|金额|单价|价格)\s*(?:降低|下降|减少|缩短|提升|提高|增加|上涨|降|升|省|压降|削减|降至|降到|提升至|达到|为|[:=])?\s*(?:[$¥]\s*)?\d+(?:\.\d+)?%?)"
+    r"|(?:(?:降|降低|下降|减少|缩短|提升|提高|增加|省|省下|压降|削减|增|涨)\s*(?:至|到|了|为)?\s*\d+(?:\.\d+)?\s*%)"
+    r"|(?:(?:漏网|漏检|误杀|误报|误触|报错|错误|失败|超时|fallback|逃逸|FN|FP|P0|P1|P2|回归|返工|僵尸|未关|超标|违规|裸#n|截断|脏行|重复置顶|越权|异常|错|污染|泄露|误折|伪升|偏差|缺口|缺陷|问题|盲区|冗余|真P1|真P0)\s*[:=<>≤≥]?\s*\d+)"
+    r"|(?:\d+\s*(?:个|条|次|项|例|单|%)?\s*(?:漏网|漏检|误杀|误报|误触|报错|错误|失败|超时|fallback|逃逸|回归|返工|僵尸|未关|超标|违规|裸#n|截断|脏行|重复置顶|越权|异常|污染|泄露|误折|伪升|偏差|缺口|缺陷|问题|盲区|冗余|真P1|真P0))"
+    r"|(?:(?:漏网率|漏检率|误杀率|误报率|误触率|报错率|错误率|失败率|超时率|逃逸率|回归率|异常率)\s*[:=]?\s*\d+(?:\.\d+)?%?)"
+    r"|(?:零(?:缺陷|返工|漏检|误杀|误报|误触|超时|回归|异常|错|污染|泄露|截断|裸#n|越权|额外工具))"
+    r"|(?:\d+\s*/\s*\d+\s*=\s*\d+%?)"
+    r"|(?:\d+\s*/\s*\d+\s*(?:一次|全部|均|全)?\s*(?:通过|提交|成功|一致|命中|合格))"
+    r"|(?:\d+(?:\.\d+)?%\D{0,8}(?:一致|匹配|成功|命中|通过|达标|全|纯读|覆盖|省|降|增|提升|提高|减少|缩短|下降|降低|节省|省下|回落|收窄|压降|增加))"
+)
+EMPTY_RUN_RE = re.compile(
+    r"(?:无变更空跑|空跑路径|仅走空跑|空跑|暂无真实流量|无实盘样本|零实盘样本|无样本|未观测到样本|尚无实盘|暂无实盘|未命中真实路径|未触发正路径|(?<![0-9.])0\s*(?:个)?\s*(?:真实(?:单|样本|流量|变更)|样本|单样本)|(?:实测|实盘|有效样本|样本)\s*[:=：]?\s*0\s*单|(?<![0-9.])(?<!(?:返工|缺陷|漏检|拦截|失败|错误|报错|误报|异常|超时|逃逸|回归|问题|违规|超标))(?<!(?:返工|缺陷|漏检|拦截|失败|错误|报错|误报|异常|超时|逃逸|回归|问题|违规|超标) )0\s*(?:个)?\s*单(?!\s*(?:返工|缺陷|漏检|拦截|失败|错误|报错|误报|异常|超时|逃逸|回归|问题|违规|超标))|零样本|零实盘|零单)"
+    r"|(?i:(?<![A-Za-z0-9_])(?:N|n|samples?|sample_size|samplesize|实盘单数|有效样本|样本数|样本量)\s*[:=：]\s*0(?![0-9.]))"
+    r"|(?<![\w=])(?:\d+\s*/\s*0)(?![\d.])"
+)
+COUNT_ONLY_RE = re.compile(r"(?:(?:调用|拦截|工具调用|规则拦截|轮次|API\s*调用|tool\s*calls?)\s*(?:次数|轮数|数|量)?\s*[:=：]?\s*\d+(?:\.\d+)?\s*(?:次|轮|回合|turns?)|turns?\s*[:=：]\s*\d+(?:\.\d+)?)", re.I)
+AB_VALIDATE_SEP_RES = (
+    re.compile(r"\s*(?:→|->)\s*(?=B\s*[\(:：（])"),
+    re.compile(r"\s+(?:→|->|vs\.?|对比)\s+", re.I),
+    re.compile(r"(?:→|->|\bvs\.?\b)", re.I),
+)
+def split_ab_metrics(ab):
+    s = clean(ab)
+    for rx in AB_VALIDATE_SEP_RES:
+        m = rx.search(s)
+        if m: return s[:m.start()].strip(), s[m.end():].strip()
+    if PAIRED_AB_RE.search(s):
+        m = re.search(r"(?<![A-Za-z0-9_])B\s*[\(:：（]", s)
+        if m and m.start() > 0: return s[:m.start()].strip(), s[m.start():].strip()
+    return "", ""
+def validate_ab_metrics(ab):
+    s = clean(ab)
+    if not s: return ["missing_paired_ab"]
+    a_side, b_side = split_ab_metrics(s)
+    if len(a_side) < 4 or not re.search(r"\d", a_side) or len(b_side) < 4:
+        return ["missing_paired_ab"]
+    errs = []
+    if not OUTCOME_METRIC_RE.search(COUNT_ONLY_RE.sub("", b_side)): errs.append("b_side_missing_outcome_metric")
+    if EMPTY_RUN_RE.search(b_side): errs.append("empty_run_zero_sample")
+    if re.search(r"(?:(?:沿用|复用|照搬|套用|借用|引用|使用|用)\s*A\s*侧|(?:同|等于|等同)\s*A\s*侧|A\s*侧(?:指标|结果|耗时|数据)?(?:沿用|复用|照搬|套用|借用|引用|不变|相同))", b_side, re.I): errs.append("b_side_uses_a_side_metric")
+    return errs
 def validate_write(a, stage, ab, it=None):
     if stage in ("ab", "verified") and (a.cmd == "add" or a.stage is not None or a.ab_metrics is not None):
         s = clean(ab)
-        if not s or not PAIRED_AB_RE.search(s): raise ValueError(f"cannot set stage={stage} (missing_paired_ab): ab_metrics requires paired A->B contrast")
+        errs = validate_ab_metrics(s)
+        if errs: raise ValueError(f"cannot set stage={stage} ({','.join(errs)}): ab_metrics requires paired A->B contrast with real outcome metric and non-empty sample")
         if stage == "verified" and PENDING_RE.search(s): raise ValueError("cannot set stage=verified (pending_or_unmet): ab_metrics contains pending/unmet marker")
     if stage == "verified" and (a.cmd == "add" or a.stage == "verified" or a.reviewed_by is not None):
         rb = clean(a.reviewed_by if a.reviewed_by is not None else (it or {}).get("reviewed_by"))
