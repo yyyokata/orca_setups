@@ -18,6 +18,7 @@ UNTIL_RE = re.compile(r"(?i)\b(?:until|check|sla|by)\s*[:=]\s*(?:\d{4}-)?(\d{2}-
 # 语义实盘真伪由Planner/Owner 复审裁决并通过 --reviewed-by 落库，脚本仅守结构门禁。
 PAIRED_AB_RE = re.compile(r"(?:->|→|\bvs\.?\b|对比|较基线|较改前|A\([^)]*\).*B\()", re.I)
 PENDING_RE = re.compile(r"待(?:[\+\d]|实盘|复核|验|观察|首跑|今晚|Planner)|回溯中|验收中")
+ALLOWED_REVIEWERS = frozenset({"Planner", "planner", "owner"})
 
 def parse_ts(v):
     try: t = dt.datetime.fromisoformat(str(v or "")); return (t if t.tzinfo else t.replace(tzinfo=CST)).astimezone(CST)
@@ -29,8 +30,9 @@ def validate_write(a, stage, ab, it=None):
         s = clean(ab)
         if not s or not PAIRED_AB_RE.search(s): raise ValueError(f"cannot set stage={stage} (missing_paired_ab): ab_metrics requires paired A->B contrast")
         if stage == "verified" and PENDING_RE.search(s): raise ValueError("cannot set stage=verified (pending_or_unmet): ab_metrics contains pending/unmet marker")
-    if stage == "verified" and (a.cmd == "add" or a.stage == "verified") and not clean(a.reviewed_by or (it or {}).get("reviewed_by")):
-        raise ValueError("verified requires --reviewed-by <reviewer> (e.g. Planner)")
+    if stage == "verified" and (a.cmd == "add" or a.stage == "verified" or a.reviewed_by is not None):
+        rb = clean(a.reviewed_by if a.reviewed_by is not None else (it or {}).get("reviewed_by"))
+        if rb.lower() not in ALLOWED_REVIEWERS: raise ValueError("verified requires --reviewed-by in {Planner, Planner, Owner}")
 def cut(t, n):
     raw = t.encode("utf-8")
     if len(raw) <= n: return t
