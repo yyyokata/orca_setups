@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import readline from 'node:readline';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+import { BCAST_DEV_EXCL_RE, BENCH_ROLE, benchSkillNameFromReadPath, classifyReadStats, classifyRole, isBenchSkillName, summarizeBenchDecay } from './daily_topdown_report_lib.mjs';
 
 const ORCA = process.env.ORCA_ROOT || path.join(os.homedir(), '.orca');
 const dbErrors = [];
@@ -142,7 +143,6 @@ function withDb(name, file, fn) {
   let db; try { db = new DatabaseSync(file, { readOnly: true }); db.exec('PRAGMA busy_timeout = 5000'); } catch (e) { noteErr(`open ${name}`, e); return; }
   try { fn(db); } catch (e) { noteErr(`${name} query`, e); } finally { try { db.close(); } catch (e) { noteErr(`close ${name}`, e); } }
 }
-const BCAST_DEV_EXCL_RE = /整改|脚本化|验收|测试|实测|验证|提速|降本|优化|改造|修复/;
 withDb('agent-session-domain.db', path.join(ORCA, 'agent-session-domain.db'), (db) => {
   const bcastSids = [];
   for (const r of db.prepare('SELECT session_id, record_json FROM agent_session_records').all()) {
@@ -210,6 +210,7 @@ withDb('orchestration.db', path.join(ORCA, 'orchestration.db'), (db) => {
     if (!w) return;
     const c = d.creator_orca_session_id, title = String(d.task_title || d.display_name || '');
     const specHead = String(d.spec_head || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
+    const specFull = String(d.spec_full || '');
     const prev = dispatchMeta.get(w);
     const dispatchIds = prev?.dispatchIds || new Set();
     if (d.id) dispatchIds.add(d.id);
@@ -223,6 +224,7 @@ withDb('orchestration.db', path.join(ORCA, 'orchestration.db'), (db) => {
         ts: dTs,
         title,
         specHead,
+        specFull,
         creatorSid: c && c !== w ? c : '',
         followUpOfId: d.follow_up_of_dispatch_id || '',
         retryOfId: d.retry_of_dispatch_id || '',
@@ -233,6 +235,7 @@ withDb('orchestration.db', path.join(ORCA, 'orchestration.db'), (db) => {
     dispatchMeta.set(w, {
       title: prev?.title ? (title && !prev.title.includes(title) ? `${prev.title} ${title}` : prev.title) : title,
       specHead: prev?.specHead ? (specHead && !prev.specHead.includes(specHead) ? `${prev.specHead} ${specHead}` : prev.specHead) : specHead,
+      specFull: prev?.specFull ? (specFull && !prev.specFull.includes(specFull) ? `${prev.specFull} ${specFull}` : prev.specFull) : specFull,
       creatorSid: prev?.creatorSid || (c && c !== w ? c : ''),
       isFollowUp: Boolean(prev?.isFollowUp || d.follow_up_of_dispatch_id),
       isRetry: Boolean(prev?.isRetry || d.retry_of_dispatch_id),
@@ -250,7 +253,7 @@ withDb('orchestration.db', path.join(ORCA, 'orchestration.db'), (db) => {
       }
     }
   };
-  for (const d of db.prepare('SELECT d.id, d.assignee_orca_session_id, d.creator_orca_session_id, d.origin_ref, d.created_at, d.dispatched_at, d.follow_up_of_dispatch_id, d.retry_of_dispatch_id, t.task_title, t.display_name, substr(t.spec, 1, 256) AS spec_head FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id').all()) {
+  for (const d of db.prepare('SELECT d.id, d.assignee_orca_session_id, d.creator_orca_session_id, d.origin_ref, d.created_at, d.dispatched_at, d.follow_up_of_dispatch_id, d.retry_of_dispatch_id, t.task_title, t.display_name, substr(t.spec, 1, 256) AS spec_head, t.spec AS spec_full FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id').all()) {
     dispatchById.set(d.id, d);
     registerDispatch(d.assignee_orca_session_id, d, false);
   }
@@ -364,90 +367,7 @@ function dispatchAt(sid, tMs) {
   }
   return picked;
 }
-const BENCH_RE = /压测|实机|真机|盲测|火焰图|环境准备|沙箱执行|沙箱复验|动态e2e|benchmark|perf[_-]?bench|perf\s*job|gpu\d|mlu\d|trace.*实证|端到端盲测|压力测试|写边界实核|写边界实测|性能实证/;
-const EXPLICIT_REV_RE = /\baction:a[34]\b|\ba[34]\b|二审|三审|复审|第[2-9]轮.*审|rerun.*review|终审|初审|盲审|独立审阅|对抗审阅|代码审查|代码审阅|code review|gap sweep|verify|verdict|裁决|主审|增量复核|增量主审/;
-const DEV_TOOL_RE = /静态审查|审查输入|审阅工具包|强模型审阅|修复|整改|清零|收敛|补丁|重写|实现|瘦身|编码|开发|部署|发布|按\s*a[34]/;
-const stripReviewScope = (s) => String(s || '').toLowerCase().replace(/\b(?:review|scope):[^\]|\s]+/gi, ' ');
-function classifyRole(s, dmOverride = null) {
-  if (!s.sid) return '未绑定/外部会话';
-  if (homes.has(s.sid)) return '协调:Home';
-  if (!parents.has(s.sid) && !dispatchMeta.has(s.sid)) {
-    const an = autoNameById.get(autoNameBySid.get(s.sid) || '') || autoNameBySid.get(s.sid) || '';
-    const txt = `${an} ${s.label || ''}`.toLowerCase();
-    const isDigest = /(?:日报|周报|早报|晚报|播报|复盘|daily|digest|summary|brief|(?:daily|weekly)\s+review)/.test(txt) && !/巡检|监控|守望|清理|同步|巡查|canary|patrol|watch|cleanup|sync|audit/.test(txt);
-    if (s.bucket === 'automation_ops') return isDigest ? '协调:定时播报' : '协调:周期巡检';
-    if (!BCAST_DEV_EXCL_RE.test(txt) && /全队事务播报|定时播报|日报播报|每日全天.*复盘/.test(txt)) return '协调:定时播报';
-    return '协调:独立专项';
-  }
-  const dm = dmOverride || dispatchMeta.get(s.sid);
-  const rawTagSrc = `${dm?.title || ''} ${dm?.specHead || ''}`.toLowerCase();
-  const dmTitle = stripReviewScope(dm?.title);
-  const dmSpec = stripReviewScope(dm?.specHead);
-  const tagSrc = `${dmTitle} ${dmSpec}`;
-  const clean = stripReviewScope((dm?.title || dm?.specHead) ? `${dm?.title || ''} ${dm?.specHead || ''}` : (s.label || ''));
-  const hasExplicitR1 = /\[round:r1\]|\bround\s*[:=]\s*r?1\b/.test(clean);
-  const hasR2 = !hasExplicitR1 && /(?:^|[\s\[(|:：,])r[2-9](?=$|[\s\]),|:：])|round\s*[:=]\s*r?[2-9]\b|二审|三审|复审|第[2-9]轮.*审|\bround\s+[2-9]\b|rerun.*review/.test(clean);
-  if (dmOverride?.id && !/\baction:a[12]\b/.test(tagSrc)) {
-    const hit = lookupRevEntry(dmOverride.id);
-    if (hit) {
-      const rr = revRoleFromEntry(hit.ent, hit.inherited && hasR2);
-      if (rr) return rr;
-    }
-  } else if (!dmOverride && dm?.dispatchIds) {
-    let matchedRev = false, maxRound = 0, hasA4 = false;
-    for (const did of dm.dispatchIds) {
-      const hit = lookupRevEntry(did);
-      if (!hit || !revRoleFromEntry(hit.ent)) continue;
-      matchedRev = true;
-      const rd = Number(hit.ent.round) || 1;
-      if (rd > maxRound) maxRound = rd;
-      if (String(hit.ent.role || '').toLowerCase() === 'a4') hasA4 = true;
-    }
-    if (matchedRev) {
-      if (maxRound >= 2) return 'Worker:R2+复审';
-      return hasA4 ? 'Worker:A4终审' : 'Worker:A3初审';
-    }
-  }
-  const isReviewNone = /\breview:none\b/i.test(rawTagSrc);
-  const isPostApprovalFollowUp = Boolean(dm?.isFollowUp) && /授权推送|推送|建\s*mr|创建\s*mr|合入|部署|上线|收尾|交割|\bpush\b|\bmerge\b/.test(tagSrc) && !/返工|修复|修p[01]|整改|清零|rework/.test(tagSrc);
-  const isRework = Boolean((dm?.isFollowUp && !isPostApprovalFollowUp) || dm?.isRetry) || /返工|续修|修复审阅|修p0|修p1|rework|fix\s*p[01]|二改|补改|补齐|整改|清零|收敛/.test(clean);
-  const hasExpRev = EXPLICIT_REV_RE.test(clean);
-  const hasExplicitCodeReview = /\[review:l[1-3]\]/i.test(rawTagSrc) || /代码审|code review|初审|盲审|终审|独立审阅|对抗审阅|verdict|gap sweep|subject\s*find|独立\s*find/i.test(tagSrc);
-  const isReadOnlyFact = /事实包|只读盘点|静态卡/.test(tagSrc);
-  const isPerfNonRev = !hasExplicitCodeReview && !isReadOnlyFact && (BENCH_RE.test(tagSrc) || /\b(?:nsys|profiler|benchmark)\b|火焰图|压测|实机|真机/i.test(tagSrc));
-  if (dmOverride?.isFollowUp && !hasExplicitCodeReview && !/返工|续修|修复审阅|修p[01]|rework|fix\s*p[01]|二改|补改|整改|清零|收敛/.test(clean) && !DEV_TOOL_RE.test(dmTitle)) {
-    const firstDm = dispatchTimeline.get(s.sid)?.[0];
-    if (firstDm && firstDm !== dmOverride && classifyRole(s, firstDm) === 'Worker:实机压测/环境/盲测') return 'Worker:实机压测/环境/盲测';
-  }
-  if (/\baction:a2\b/.test(tagSrc)) {
-    if (dmTitle && BENCH_RE.test(dmTitle) && !isRework && !DEV_TOOL_RE.test(dmTitle) && !/原子部署|同步推送|脚本/.test(dmTitle)) return 'Worker:实机压测/环境/盲测';
-    return (isRework || (hasR2 && !isPostApprovalFollowUp)) ? 'Worker:A2返工' : 'Worker:A2编码首轮';
-  }
-  if (/\baction:a1\b/.test(tagSrc)) {
-    if (!isReadOnlyFact && dmTitle && BENCH_RE.test(dmTitle)) return 'Worker:实机压测/环境/盲测';
-    return 'Worker:A1调研';
-  }
-  if (/\baction:a4\b/.test(tagSrc)) {
-    if (isReviewNone) return 'Worker:A1调研';
-    return hasR2 ? 'Worker:R2+复审' : 'Worker:A4终审';
-  }
-  if (/\baction:a3\b/.test(tagSrc)) {
-    if (isPerfNonRev) return 'Worker:实机压测/环境/盲测';
-    if (isReviewNone) return 'Worker:A1调研';
-    return hasR2 ? 'Worker:R2+复审' : 'Worker:A3初审';
-  }
-  const isFixOrDev = isRework || DEV_TOOL_RE.test(clean);
-  if (!isFixOrDev && !isReviewNone) {
-    if (hasR2 && hasExpRev) return 'Worker:R2+复审';
-    if (/\ba4\b|终审|核验|verify|verdict|裁决|主审/.test(clean)) return 'Worker:A4终审';
-    if (/\ba3\b|初审|盲审|独立审阅|对抗审阅|代码审查|代码审阅|code review|gap sweep|\breview\b|审阅|审查/.test(clean)) return 'Worker:A3初审';
-  }
-  const benchSrc = dmTitle || clean;
-  if (!isFixOrDev && BENCH_RE.test(benchSrc)) return 'Worker:实机压测/环境/盲测';
-  if (/\ba1\b|调研|调查|排查|诊断|勘察|探查|只读|研究|分析|取证|静态卡|事实包/.test(clean) && !/\ba2\b|编码|实现|修复|开发|整改/.test(clean)) return 'Worker:A1调研';
-  if (isRework || (hasR2 && !isPostApprovalFollowUp)) return 'Worker:A2返工';
-  return 'Worker:A2编码首轮';
-}
+const roleCtx = { homes, parents, dispatchMeta, autoNameById, autoNameBySid, lookupRevEntry, revRoleFromEntry, dispatchTimeline };
 const roleAgg = new Map(), roleBySid = new Map();
 const WORKER_ROLES = ['Worker:A1调研', 'Worker:A2编码首轮', 'Worker:A2返工', 'Worker:实机压测/环境/盲测', 'Worker:A3初审', 'Worker:A4终审', 'Worker:R2+复审'];
 const workerMatrix = new Map();
@@ -499,7 +419,7 @@ function consumeRecord(f) {
   if (!sa.models) sa.models = new Map();
   sa.models.set(mk, (sa.models.get(mk) || 0) + r.cost);
   const activeDm = mapped ? dispatchAt(mapped, r.t) : null;
-  const rowRole = classifyRole({ sid: mapped, label: sa.label, bucket: info.bucket }, activeDm);
+  const rowRole = classifyRole({ sid: mapped, label: sa.label, bucket: info.bucket }, activeDm, roleCtx);
   let ra = roleAgg.get(rowRole);
   if (!ra) { ra = { cost: 0, calls: 0, badCalls: 0, badCost: 0, input: 0, cr: 0, cw: 0, sessSet: new Set(), models: new Map() }; roleAgg.set(rowRole, ra); }
   ra.cost += r.cost; ra.calls++; if (r.bad) { ra.badCalls++; ra.badCost += r.cost; }
@@ -670,11 +590,12 @@ if (fs.existsSync(TEL)) {
 for (const ra of roleAgg.values()) { ra.sessions = ra.sessSet.size; delete ra.sessSet; }
 for (const wm of workerMatrix.values()) { wm.sessions = wm.sessSet.size; delete wm.sessSet; }
 const sessRows = [...sessAgg.entries()].map(([key, a]) => {
-  const domRole = [...(a.roleCost || new Map()).entries()].sort((x, y) => y[1] - x[1])[0]?.[0] || classifyRole(a);
+  const domRole = [...(a.roleCost || new Map()).entries()].sort((x, y) => y[1] - x[1])[0]?.[0] || classifyRole(a, null, roleCtx);
   const bot = a.sid ? resolveBot(a.sid) : 'other';
   if (a.sid) roleBySid.set(a.sid, domRole);
   return { key, role: domRole, bot, ...a };
 });
+const sessRowById = new Map(sessRows.map((s) => [s.sid || s.key, s]));
 const roleSum = [...roleAgg.values()].reduce((acc, a) => acc + a.cost, 0), roleDelta = Math.abs(roleSum - totals.cost);
 if (roleDelta > 1e-6) { console.error(`角色成本守恒失败: Top=${totals.cost} roles=${roleSum} delta=${roleDelta}`); process.exit(1); }
 const workerTotalCost = WORKER_ROLES.reduce((s, r) => s + (roleAgg.get(r)?.cost || 0), 0);
@@ -767,7 +688,6 @@ const TS_RE = /"timestamp"\s*:\s*"([^"]+)"/;
 const TOOL_RES_RE = /"tool_use_id"\s*:\s*"([^"]+)"/g;
 const PRE_READ_ERR = 'PreToolUse:Read hook error: [pre_read_guard]';
 const POLL_CMD_RE = /(?:^|[;&|(\n]\s*|\b(?:do|then)\s+)(?:(?:\/usr\/bin\/|\/bin\/)?(?:sleep|nvidia-smi|cnmon))(?=\s|$)/;
-const BENCH_SKILL_RE = /serving|perf|helper|benchmark|nsys|jump|remote[-_]?session|experiment|sandbox|cli[-_]?test|gpu|cluster/i;
 function stripShellQuotes(cmd, qvals = null) {
   const s = String(cmd || '');
   let out = '', i = 0;
@@ -878,77 +798,7 @@ function hasFullGitDiff(unq, qvals = null) {
   return false;
 }
 
-const READ_CAT_KEYS = ['firstRead', 'pagination', 'postEditRecheck', 'preReadGuardReslice', 'preReadGuardBlocked', 'preReadGuardDupBlocked', 'exactSame', 'postCompactDup', 'fullCoveredSubrange', 'overlapOther', 'otherRead', 'errorOrNoResult'];
 const EDIT_TOOL_NAMES = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-const normSliceVal = (v) => v == null ? null : typeof v === 'boolean' ? Number(v) : typeof v === 'number' ? (Number.isInteger(v) ? v : String(v)) : String(v);
-const zeroCats = () => Object.fromEntries(READ_CAT_KEYS.map((k) => [k, 0]));
-function classifyReadStats(readEvents, readResults, editEvents, editResults) {
-  const categories = zeroCats(), byRole = {}, sessions = new Map();
-  const add = (ev, ts, order, kind) => {
-    let a = sessions.get(ev.sessKey);
-    if (!a) sessions.set(ev.sessKey, a = []);
-    a.push({ ts, order, kind, ev });
-  };
-  for (const ev of readEvents) add(ev, ev.ts, ev.seq * 2, 'read');
-  for (const ed of editEvents) { const r = editResults.get(ed.id); if (r && r.success === true) add(ed, Number.isFinite(r.ts) ? r.ts : ed.ts, ed.seq * 2 + 1, 'edit'); }
-  const bump = (role, cat) => {
-    categories[cat]++;
-    const rk = role || '未绑定/外部会话', r = byRole[rk] || (byRole[rk] = { total: 0, categories: zeroCats() });
-    r.total++; r.categories[cat]++;
-  };
-  for (const items of sessions.values()) {
-    items.sort((a, b) => (a.ts - b.ts) || (a.order - b.order));
-    const paths = new Map();
-    const stateFor = (p) => { let s = paths.get(p); if (!s) paths.set(p, s = { seen: false, edited: false, blockedGen: null, ranges: [] }); return s; };
-    for (const it of items) {
-      const ev = it.ev;
-      if (it.kind === 'edit') { if (ev.path) { const s = stateFor(ev.path); if (s.seen) s.edited = true; } continue; }
-      if (!ev.path) { bump(ev.role, 'errorOrNoResult'); continue; }
-      const res = readResults.get(ev.id), s = stateFor(ev.path);
-      if (!res || res.isError === true) {
-        if (res && res.preGuard === 'slice') { bump(ev.role, 'preReadGuardBlocked'); s.blockedGen = ev.gen; }
-        else if (res && res.preGuard === 'dup') bump(ev.role, 'preReadGuardDupBlocked');
-        else bump(ev.role, 'errorOrNoResult');
-        continue;
-      }
-      if (ev.pages != null) { bump(ev.role, 'otherRead'); s.seen = true; continue; }
-      const fm = res.fileMeta, off = ev.rawOffset, lim = ev.rawLimit, sliced = off != null || lim != null;
-      let start = 1, end, full = false;
-      if (fm) {
-        start = Number.isFinite(fm.startLine) && fm.startLine >= 1 ? Math.floor(fm.startLine) : 1;
-        end = start + (Number.isFinite(fm.numLines) ? Math.max(0, Math.floor(fm.numLines)) : 0);
-        full = fm.full === true;
-      } else {
-        start = Number.isInteger(off) && off > 1 ? off : 1;
-        end = start + (Number.isInteger(lim) && lim >= 0 ? lim : (sliced ? 2000 : 1e9));
-      }
-      if (end <= start) end = start + 1;
-      const key = JSON.stringify([ev.path, normSliceVal(off), normSliceVal(lim)]);
-      const overlaps = s.ranges.filter((r) => Math.max(r.off, start) < Math.min(r.end, end));
-      const same = overlaps.filter((r) => r.gen === ev.gen);
-      let cat;
-      if (s.edited && s.seen) { cat = 'postEditRecheck'; s.edited = false; s.ranges = []; s.blockedGen = null; }
-      else if (s.blockedGen === ev.gen && sliced) { cat = 'preReadGuardReslice'; s.blockedGen = null; }
-      else if (!s.seen) cat = 'firstRead';
-      else if (same.some((r) => r.key === key)) cat = 'exactSame';
-      else if (sliced && same.some((r) => r.full && r.off <= start && r.end >= end)) cat = 'fullCoveredSubrange';
-      else if (same.length) cat = 'overlapOther';
-      else if (overlaps.some((r) => r.gen < ev.gen)) cat = 'postCompactDup';
-      else if (sliced) cat = 'pagination';
-      else cat = 'otherRead';
-      bump(ev.role, cat);
-      s.seen = true;
-      s.ranges.push({ off: start, end, gen: ev.gen, full, key });
-    }
-  }
-  const totalReads = READ_CAT_KEYS.reduce((n, k) => n + categories[k], 0), bad = categories.postCompactDup + categories.exactSame;
-  return {
-    totalReads, categories,
-    normalBehavior: { pagination: categories.pagination, postEditRecheck: categories.postEditRecheck, preReadGuardSlicing: categories.preReadGuardReslice + categories.preReadGuardBlocked },
-    badReread: { postCompactDup: categories.postCompactDup, exactSame: categories.exactSame, total: bad, rate: totalReads ? bad / totalReads : 0 },
-    byRole,
-  };
-}
 
 async function scanToolTiming() {
   const toolAgg = new Map(), bashAgg = new Map(), actionAgg = new Map();
@@ -959,6 +809,7 @@ async function scanToolTiming() {
   let readSeq = 0;
   const reviewSidsSeen = new Set(), reviewSidsGitDiff = new Set();
   const benchSidsSeen = new Set(), benchSidsSkill = new Set(), benchSidsPoll = new Set();
+  const benchSkillEvidence = new Map(), benchPollBySid = new Map();
   let benchPollCalls = 0, benchPollAfterSkill = 0;
   const getAct = (role) => {
     let a = actionAgg.get(role);
@@ -969,7 +820,7 @@ async function scanToolTiming() {
     const rs = classifyReadStats([], new Map(), [], new Map());
     rs.globalReads = 0; rs.reconcilesToGlobalReads = true;
     return { filesScanned, filesSkippedFuture, totalCalls, totalMs, skippedLong, tools: [], bashTop: [], actionAgg,
-      antiDecay: { globalReads, globalRepeatReads, globalExtraReads, globalMultiFiles, readStats: rs, reviewSidsSeen, reviewSidsGitDiff, benchSidsSeen, benchSidsSkill, benchSidsPoll, benchPollCalls, benchPollAfterSkill } };
+      antiDecay: { globalReads, globalRepeatReads, globalExtraReads, globalMultiFiles, readStats: rs, reviewSidsSeen, reviewSidsGitDiff, benchSidsSeen, benchSidsSkill, benchSidsPoll, benchSkillEvidence, benchPollBySid, benchPollCalls, benchPollAfterSkill } };
   }
   const addStat = (m, k, dt) => { let a = m.get(k); if (!a) { a = { calls: 0, ms: 0, dts: [] }; m.set(k, a); } a.calls++; a.ms += dt; a.dts.push(dt); };
   let projDirs = [];
@@ -995,9 +846,9 @@ async function scanToolTiming() {
       const tl = orcaSid ? dispatchTimeline.get(orcaSid) : null;
       const hasMultiDisp = Boolean(tl && tl.length > 1);
       const fixedRole = orcaSid
-        ? ((tl && tl.length === 1) ? classifyRole(sessInfo, tl[0]) : (roleBySid.get(orcaSid) || classifyRole(sessInfo)))
+        ? ((tl && tl.length === 1) ? classifyRole(sessInfo, tl[0], roleCtx) : (roleBySid.get(orcaSid) || classifyRole(sessInfo, null, roleCtx)))
         : '未绑定/外部会话';
-      const roleAtTs = (ts) => (hasMultiDisp ? classifyRole(sessInfo, dispatchAt(orcaSid, ts)) : fixedRole);
+      const roleAtTs = (ts) => (hasMultiDisp ? classifyRole(sessInfo, dispatchAt(orcaSid, ts), roleCtx) : fixedRole);
       const isRev = (r) => r === 'Worker:A3初审' || r === 'Worker:A4终审' || r === 'Worker:R2+复审';
       const isBench = (r) => r === 'Worker:实机压测/环境/盲测';
       const pending = new Map(), sessReads = new Map(), roleReads = new Map();
@@ -1051,12 +902,20 @@ async function scanToolTiming() {
                 if (isBenchRole) sawBenchWin = true;
                 const op = classifyOp(tool, b.input);
                 curAct.opTotal++; curAct.ops.set(op, (curAct.ops.get(op) || 0) + 1);
+                const benchKey = orcaSid || base;
                 if (tool === 'Read') {
                   const rfp = String(b.input?.file_path || '');
                   if (rfp) {
                     sessReads.set(rfp, (sessReads.get(rfp) || 0) + 1);
                     let rm = roleReads.get(curRole); if (!rm) { rm = new Map(); roleReads.set(curRole, rm); }
                     rm.set(rfp, (rm.get(rfp) || 0) + 1);
+                    const readSkillName = benchSkillNameFromReadPath(rfp);
+                    if (isBenchRole && isBenchSkillName(readSkillName)) {
+                      sawBenchSkill = true;
+                      benchSidsSkill.add(benchKey);
+                      let ev = benchSkillEvidence.get(benchKey); if (!ev) { ev = []; benchSkillEvidence.set(benchKey, ev); }
+                      ev.push({ tool: 'Read', value: rfp, skillName: readSkillName, ts: new Date(ts).toISOString() });
+                    }
                   }
                   curAct.reads++; globalReads++;
                   readEvents.push({ id: b.id, ts, seq: readSeq++, sessKey: fp, path: rfp, rawOffset: b.input?.offset ?? null, rawLimit: b.input?.limit ?? null, pages: b.input?.pages ?? null, gen: fileGen, role: curRole });
@@ -1065,11 +924,19 @@ async function scanToolTiming() {
                   const unq = stripShellQuotes(b.input?.command, qvals);
                   if (isRevRole && hasFullGitDiff(unq, qvals)) reviewSidsGitDiff.add(orcaSid || base);
                   if (isBenchRole && POLL_CMD_RE.test(unq)) {
-                    benchPollCalls++; benchSidsPoll.add(orcaSid || base);
-                    if (sawBenchSkill) benchPollAfterSkill++;
+                    benchPollCalls++; benchSidsPoll.add(benchKey);
+                    let pb = benchPollBySid.get(benchKey); if (!pb) { pb = { calls: 0, afterSkill: 0 }; benchPollBySid.set(benchKey, pb); }
+                    pb.calls++;
+                    if (sawBenchSkill) { benchPollAfterSkill++; pb.afterSkill++; }
                   }
                 } else if (tool === 'Skill' && isBenchRole) {
-                  if (BENCH_SKILL_RE.test(String(b.input?.skill || ''))) { sawBenchSkill = true; benchSidsSkill.add(orcaSid || base); }
+                  const sk = String(b.input?.skill || '');
+                  if (isBenchSkillName(sk)) {
+                    sawBenchSkill = true;
+                    benchSidsSkill.add(benchKey);
+                    let ev = benchSkillEvidence.get(benchKey); if (!ev) { ev = []; benchSkillEvidence.set(benchKey, ev); }
+                    ev.push({ tool: 'Skill', value: sk, skillName: sk, ts: new Date(ts).toISOString() });
+                  }
                 }
                 if (EDIT_TOOL_NAMES.has(tool)) {
                   const ep = String(b.input?.file_path || b.input?.path || '');
@@ -1119,7 +986,7 @@ async function scanToolTiming() {
   }).sort((a, b) => b.ms - a.ms);
   return {
     filesScanned, filesSkippedFuture, totalCalls, totalMs, skippedLong, tools: fin(toolAgg), bashTop: fin(bashAgg), actionAgg,
-    antiDecay: { globalReads, globalRepeatReads, globalExtraReads, globalMultiFiles, readStats, reviewSidsSeen, reviewSidsGitDiff, benchSidsSeen, benchSidsSkill, benchSidsPoll, benchPollCalls, benchPollAfterSkill },
+    antiDecay: { globalReads, globalRepeatReads, globalExtraReads, globalMultiFiles, readStats, reviewSidsSeen, reviewSidsGitDiff, benchSidsSeen, benchSidsSkill, benchSidsPoll, benchSkillEvidence, benchPollBySid, benchPollCalls, benchPollAfterSkill },
   };
 }
 const toolTiming = await scanToolTiming();
@@ -1475,10 +1342,10 @@ else {
   L.push('', 'Cron 执行统计：', '', '| Cron | 执行次数 | 失败(exit!=0) | action 分布 | bytes_saved |', '|---|---:|---:|---|---:|');
   for (const c of cronComps) { const s = comp.get(c); L.push(`| ${c} | ${s.triggers} | ${s.fail} | ${actionsText(s)} | ${s.bytes.toLocaleString('en-US')} |`); }
 }
-L.push('', `#### 3.4.2 定时脚本有效性审计（\`${CRON_EFF}\`）`, '');
-if (!cronEff.present) L.push('（cron-effectiveness.log 不存在）');
-else if (!cronEff.snapshotTs) L.push(`（窗口内无审计快照；最新快照时间：${cronEff.latestAnyTs || '无'}）`);
+if (!cronEff.present) L.push('', `> 定时脚本有效性审计：\`${CRON_EFF}\` 不存在（已折叠，不单列小节）`);
+else if (!cronEff.snapshotTs) L.push('', `> 定时脚本有效性审计：窗口内无有效快照（旧日志最新快照 ${cronEff.latestAnyTs || '无'}，已折叠为单行说明，保留 3.4.1/3.4.3 有效指标）`);
 else {
+  L.push('', `#### 3.4.2 定时脚本有效性审计（\`${CRON_EFF}\`）`, '');
   L.push(`- 窗口内最新快照：\`${cronEff.snapshotTs}\` · overall=${cronEff.overall} · 共 ${cronEff.items.length} 项 · 未命中/告警 ${cronEff.misses.length} 项`, '');
   L.push('| 脚本/组件 | 状态 | recall | miss | run_ok | 指标与未命中明细 |', '|---|---|---:|---:|---:|---|');
   for (const x of cronEff.items) L.push(`| ${cell(x.name, 28)} | ${x.status} | ${x.recall} | ${x.miss} | ${x.runOk} | ${cell(x.metric, 72)} |`);
@@ -1514,18 +1381,87 @@ const revDiffRate = ad.reviewSidsSeen.size ? ad.reviewSidsGitDiff.size / ad.revi
 const redPack = antiExtra.oversizedPacks.length > 0;
 const redRevDiff = ad.reviewSidsSeen.size > 0 && revDiffRate > 0;
 const redA1 = antiExtra.a1Eligible > 0 && a1HitRate < 0.5;
-const benchSkillRate = ad.benchSidsSeen.size ? ad.benchSidsSkill.size / ad.benchSidsSeen.size : null;
-const redBenchSkill = ad.benchSidsSeen.size > 0 && benchSkillRate < 0.5;
-const redBenchPoll = ad.benchPollCalls > 0;
+// Unified bench sample scope: every session that had a real hardware dispatch/activity in the same window.
+const benchBillingIds = new Set(sessRows
+  .filter((s) => s.role === BENCH_ROLE || (s.roleCost && (s.roleCost.get(BENCH_ROLE) || 0) > 0))
+  .map((s) => s.sid || s.key));
+const benchTranscriptIds = new Set(ad.benchSidsSeen);
+const benchDispatchIds = new Set();
+for (const [sid, tl] of dispatchTimeline) {
+  if (!tl || !tl.length) continue;
+  for (const d of tl) {
+    if (!(d.ts >= TEL_WIN[0] && d.ts < TEL_WIN[1])) continue;
+    const row = sessRowById.get(sid);
+    const sessInfo = { sid, label: row?.label || labels.get(sid) || '', bucket: row?.bucket || resolve(sid).bucket };
+    if (classifyRole(sessInfo, d, roleCtx) === BENCH_ROLE) { benchDispatchIds.add(sid); break; }
+  }
+}
+const benchUnifiedIds = new Set([...benchBillingIds, ...benchTranscriptIds, ...benchDispatchIds]);
+const benchRowById = new Map(), benchBotById = new Map(), benchDispatchesById = new Map();
+for (const id of benchUnifiedIds) {
+  const row = sessRowById.get(id);
+  if (row) benchRowById.set(id, row);
+  benchBotById.set(id, row?.bot || (id ? resolveBot(id) : 'other'));
+  const tl = dispatchTimeline.get(id) || [];
+  if (tl.length) {
+    const sessInfo = { sid: id, label: row?.label || labels.get(id) || '', bucket: row?.bucket || resolve(id).bucket };
+    benchDispatchesById.set(id, tl.map((d) => ({
+      id: d.id || '',
+      ts: d.ts ? new Date(d.ts).toISOString() : '',
+      inWindow: Boolean(d.ts >= TEL_WIN[0] && d.ts < TEL_WIN[1]),
+      role: classifyRole(sessInfo, d, roleCtx),
+      title: d.title || '',
+      isFollowUp: Boolean(d.isFollowUp),
+      isRetry: Boolean(d.isRetry),
+    })));
+  }
+}
+const benchDecay = summarizeBenchDecay({
+  billingBenchIds: benchBillingIds,
+  transcriptBenchIds: benchTranscriptIds,
+  dispatchBenchIds: benchDispatchIds,
+  sessRowById: benchRowById,
+  botById: benchBotById,
+  skillIds: ad.benchSidsSkill,
+  evidenceById: ad.benchSkillEvidence,
+  pollById: ad.benchPollBySid,
+  dispatchesById: benchDispatchesById,
+  sessionTextFor: (id, row) => {
+    if (row) return sessLabel(row);
+    const label = labels.get(id) || '';
+    return `${String(id || '').slice(0, 8)}${label ? ' ' + cut(label, 34) : ''}`;
+  },
+});
+const benchSessionsTotal = benchDecay.benchSessionsTotal;
+const benchSessionsObserved = benchDecay.benchSessionsObserved;
+const benchSessionsUnknown = benchDecay.benchSessionsUnknown;
+const benchSessionsSkill = benchDecay.benchSessionsSkill;
+const benchSessionsMiss = benchDecay.benchSessionsMiss;
+const benchSkillRate = benchDecay.skillHitRate;
+const benchSkillRateObserved = benchDecay.skillHitRateObserved;
+const benchPollCalls = benchDecay.pollCalls;
+const benchPollSessions = benchDecay.pollSessions;
+const benchPollAfterSkill = benchDecay.pollCallsAfterSkill;
+const redBenchSkill = benchDecay.redSkill;
+const redBenchPoll = benchDecay.redPoll;
+const benchSamples = benchDecay.samples;
 const redRepeatPin = antiExtra.repeatPins.length > 0;
 L.push('', '### 3.5 防失效闭环红灯区（4 项硬指标）', '',
   '| 指标 | 当前观测 | 阈值/红灯 | 状态 |',
   '|---|---|---|:-:|',
   `| 1. Hook 切片反效果 | \`pre_read_guard\` 触发 ${prgComp?.triggers || 0} 次（拦截 ${prgComp?.active || 0}）；真实唯一 assistant Read **${rs.totalReads || 0}**（与 globalReads 对账 ${rs.reconcilesToGlobalReads ? 'OK' : 'DIFF'}）：bad reread = postCompactDup **${readCats.postCompactDup || 0}** + exactSame **${readCats.exactSame || 0}** = **${badRereadCount}（${(badRereadRate * 100).toFixed(1)}%）**；正常行为单列：pagination ${readCats.pagination || 0} / postEditRecheck ${readCats.postEditRecheck || 0} / pre_read_guard slicing ${rs.normalBehavior?.preReadGuardSlicing || 0}（切片拦截 ${readCats.preReadGuardBlocked || 0} + 同代重切 ${readCats.preReadGuardReslice || 0}；duplicate 拦截 ${readCats.preReadGuardDupBlocked || 0} 不计正常切片/坏重读分子）；其他：firstRead ${readCats.firstRead || 0} / fullCoveredSubrange ${readCats.fullCoveredSubrange || 0} / overlapOther ${readCats.overlapOther || 0} / otherRead ${readCats.otherRead || 0} / errorOrNoResult ${readCats.errorOrNoResult || 0} | bad reread率 >30% 红灯（不含分页/改后复核/切片） | ${redRepeat ? '🔴' : '🟢'} |`,
   `| 2. A1 预处理 & 审查包劣化 | \`review_launch\` A1 廉价预备 **${antiExtra.launchesWithA1}/${antiExtra.a1Eligible}**${a1HitRate === null ? '' : `（${(a1HitRate * 100).toFixed(0)}%）`}（达阈值R1；skip ${antiExtra.a1Skipped} / fallback ${antiExtra.a1Fallback} / 未知或旧包 ${antiExtra.a1Unknown}；总审查包 ${antiExtra.launchesTotal}，含静态事实卡 ${antiExtra.launchesWithStaticCard}/${antiExtra.launchesTotal}）；审查包 ${antiExtra.packCount} 份（最大 ${(antiExtra.maxPackBytes / 1024).toFixed(1)}KB，>64KB **${antiExtra.oversizedPacks.length}** 份）；A3/A4 重跑 \`git diff\` **${ad.reviewSidsGitDiff.size}/${ad.reviewSidsSeen.size}（${(revDiffRate * 100).toFixed(1)}%）** | 包>64KB / A1<50% / 重跑diff 红灯 | ${(redPack || redA1 || redRevDiff) ? '🔴' : '🟢'} |`,
-  `| 3. 压测/实机 Skill 复用与退化 | 实机压测/盲测会话 Skill 命中 **${ad.benchSidsSkill.size}/${ad.benchSidsSeen.size}**${benchSkillRate === null ? '' : `（${(benchSkillRate * 100).toFixed(0)}%）`}；手工 \`sleep/nvidia-smi/cnmon\` 轮询 **${ad.benchPollCalls}** 次（${ad.benchSidsPoll.size} 会话，其中调 Skill 后仍轮询 ${ad.benchPollAfterSkill} 次） | Skill<50% 或轮询>0 红灯 | ${(redBenchSkill || redBenchPoll) ? '🔴' : '🟢'} |`,
+  `| 3. 压测/实机 Skill 复用与退化 | 实机压测/环境/盲测会话 Skill 命中 **${benchSessionsSkill}/${benchSessionsTotal}**${benchSkillRate === null ? '' : `（${(benchSkillRate * 100).toFixed(1)}%）`}（同窗口真实实机派单/活动会话口径；已观测 ${benchSessionsObserved} / 未观测未知 ${benchSessionsUnknown} / 观测未命中 ${benchSessionsMiss}；观测口径 ${benchSkillRateObserved === null ? 'N/A' : `${(benchSkillRateObserved * 100).toFixed(1)}%`}）；手工 \`sleep/nvidia-smi/cnmon\` 轮询 **${benchPollCalls}** 次（${benchPollSessions} 会话，其中调 Skill/读 SKILL.md 后仍轮询 ${benchPollAfterSkill} 次） | Skill<50%（分母含未知）或未知>0 或轮询>0 红灯 | ${(redBenchSkill || redBenchPoll) ? '🔴' : '🟢'} |`,
   `| 4. 定时播报重复/假置顶 | 扫描播报 ${antiExtra.broadcastsScanned} 期；连续两期无新 SHA/新事件仍重复置顶 **${antiExtra.repeatPins.length}** 项 | >0 红灯 | ${redRepeatPin ? '🔴' : '🟢'} |`);
 L.push('', '- 读口径：bad reread 仅计 `postCompactDup + exactSame`；`postCompactDup` 是事后复盘重读观察值（不要求 Hook 在 compact 后继续拦截；新 Hook 在 compact 后清表并放行首读）。`pagination`/`postEditRecheck`/`pre_read_guard` 切片/`exactSame`/`postCompactDup` 均由真实 `tool_result` 成功/错误证据、真实 Edit/Write 成功结果、工具参数与实际返回行范围分类，不使用当前文件 mtime 推断历史“未改”。');
+if (benchSamples.length) {
+  L.push('', `- 实机样本（同窗口真实实机派单/活动会话集合 ${benchSamples.length} 个；明细与来源证据见 JSON）：`);
+  for (const s of benchSamples) {
+    const names = s.skillNames.length ? s.skillNames.join('/') : '无';
+    const reuse = s.reused ? ` · 复用派单 ${s.dispatchCount} 条（${s.dispatches.map((d) => `${d.role}@${String(d.ts).slice(0, 16)}`).join(' | ')}）` : '';
+    L.push(`  - ${s.session} [${s.bot}]：${s.observed ? '已观测' : '未观测未知'} · Skill=${s.skillHit ? `命中（${names}）` : '未命中'} · 轮询 ${s.pollCalls}（Skill后 ${s.pollCallsAfterSkill}）· 账单=${s.hasBilling ? '有' : '无'}${reuse}`);
+  }
+}
 if (antiExtra.oversizedPacks.length) {
   L.push('', '- >64KB 审查包明细：' + antiExtra.oversizedPacks.slice(0, 5).map((x) => `\`${path.basename(x.path)}\` (${(x.bytes / 1024).toFixed(1)}KB)`).join(', '));
 }
@@ -1549,7 +1485,7 @@ const antiDecayJson = {
   hookCounterEffect: { preReadGuardTriggers: prgComp?.triggers || 0, preReadGuardActive: prgComp?.active || 0, globalReads: ad.globalReads, globalRepeatReads: ad.globalRepeatReads, globalExtraReads: ad.globalExtraReads, globalMultiFiles: ad.globalMultiFiles, repeatReadRate: repeatRate, extraReadRate: extraRate,
     totalReads: rs.totalReads || 0, paginationReads: readCats.pagination || 0, postEditRecheckReads: readCats.postEditRecheck || 0, preReadGuardSlicingReads: rs.normalBehavior?.preReadGuardSlicing || 0, preReadGuardBlockedReads: readCats.preReadGuardBlocked || 0, preReadGuardResliceReads: readCats.preReadGuardReslice || 0, preReadGuardDupBlockedReads: readCats.preReadGuardDupBlocked || 0, exactSameReads: readCats.exactSame || 0, postCompactDupReads: readCats.postCompactDup || 0, badRereadReads: badRereadCount, badRereadRate, readStats: readStatsJson, redLight: redRepeat },
   reviewPackDecay: { launchesTotal: antiExtra.launchesTotal, a1Eligible: antiExtra.a1Eligible, launchesWithA1: antiExtra.launchesWithA1, a1Skipped: antiExtra.a1Skipped, a1Fallback: antiExtra.a1Fallback, a1Unknown: antiExtra.a1Unknown, launchesWithStaticCard: antiExtra.launchesWithStaticCard, a1HitRate, packCount: antiExtra.packCount, maxPackBytes: antiExtra.maxPackBytes, oversizedPacks: antiExtra.oversizedPacks, reviewSessionsSeen: ad.reviewSidsSeen.size, reviewSessionsGitDiff: ad.reviewSidsGitDiff.size, reviewGitDiffRate: revDiffRate, redLight: redPack || redA1 || redRevDiff },
-  benchSkillDecay: { benchSessionsSeen: ad.benchSidsSeen.size, benchSessionsSkill: ad.benchSidsSkill.size, skillHitRate: benchSkillRate, pollCalls: ad.benchPollCalls, pollSessions: ad.benchSidsPoll.size, pollCallsAfterSkill: ad.benchPollAfterSkill, redLight: redBenchSkill || redBenchPoll },
+  benchSkillDecay: { benchSessionsTotal, benchSessionsSeen: benchSessionsTotal, benchSessionsObserved, benchSessionsSkill, benchSessionsMiss, benchSessionsUnknown, skillHitRate: benchSkillRate, skillHitRateObserved: benchSkillRateObserved, pollCalls: benchPollCalls, pollSessions: benchPollSessions, pollCallsAfterSkill: benchPollAfterSkill, samples: benchSamples, redLight: redBenchSkill || redBenchPoll },
   broadcastRepeatPins: { broadcastsScanned: antiExtra.broadcastsScanned, repeatPinCount: antiExtra.repeatPins.length, repeatPins: antiExtra.repeatPins, redLight: redRepeatPin },
 };
 const data = { range: RANGE, ...(DATE_ARG ? { date: DATE_ARG } : {}), generatedAt: now.toISOString(), source: TEL, top: { ...totals, emptySession, mappedRows, cacheHitRate: hit(totals), tokens: totals.input + totals.output + totals.cw + totals.cr },
