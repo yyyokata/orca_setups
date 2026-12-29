@@ -69,6 +69,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -440,6 +441,34 @@ def _normalize_str_list(values: Any) -> list[str]:
     return out
 
 
+def parse_extra_run_files(values: Any) -> dict[str, str]:
+    """Parse repeatable --extra-run-file <run_id>=<file> bindings strictly."""
+    out: dict[str, str] = {}
+    if not values:
+        return out
+    if isinstance(values, dict):
+        items = [(str(k), str(v)) for k, v in values.items()]
+    else:
+        if isinstance(values, str):
+            values = [values]
+        items = []
+        for raw in values:
+            text = str(raw)
+            if "=" not in text:
+                raise ValueError(f"invalid --extra-run-file '{text}': expected <run_id>=<file>")
+            run_id, _, filename = text.partition("=")
+            items.append((run_id, filename))
+    for raw_run_id, raw_filename in items:
+        run_id = raw_run_id.strip()
+        filename = raw_filename.strip()
+        if not run_id:
+            raise ValueError("invalid --extra-run-file: run_id must be non-empty")
+        if not filename:
+            raise ValueError(f"invalid --extra-run-file '{run_id}=': file must be non-empty")
+        out[run_id] = filename
+    return out
+
+
 def add_watch(
     state_file: str,
     *,
@@ -451,6 +480,7 @@ def add_watch(
     max_wait_hours: float = DEFAULT_MAX_WAIT_HOURS,
     stale_minutes: float = DEFAULT_STALE_MINUTES,
     extra_runs: list[str] | None = None,
+    extra_run_files: dict[str, str] | list[str] | None = None,
     require_checks: list[str] | None = None,
     chat: str | None = None,
     now: dt.datetime | None = None,
@@ -466,6 +496,7 @@ def add_watch(
     if stale_minutes <= 0:
         raise ValueError("--stale-minutes must be > 0")
     norm_extra_runs = _normalize_str_list(extra_runs)
+    norm_extra_run_files = parse_extra_run_files(extra_run_files)
     norm_require_checks = _normalize_str_list(require_checks)
     norm_chat = str(chat).strip() if chat is not None and str(chat).strip() else None
     if norm_chat and norm_chat.lower() == "new":
@@ -489,6 +520,7 @@ def add_watch(
             "stale_minutes": float(stale_minutes),
             "extra_runs": norm_extra_runs,
             "extra_run_pipelines": {},
+            "extra_run_files": norm_extra_run_files,
             "require_checks": norm_require_checks,
             "chat": norm_chat,
             "created_at": now_iso,
@@ -722,6 +754,7 @@ class BaseProvider:
         *,
         branch: str = "",
         pipeline_hint: str = "",
+        pipeline_file: str = "",
         watched_sha: str = "",
         env: dict[str, str],
         cmd_runner: CmdRunner = run_cmd_default,
@@ -1798,6 +1831,7 @@ def _normalize_extra_run_result(raw: Any, run_id: str) -> dict[str, Any]:
     return {
         "run_id": str(data.get("run_id") or run_id),
         "pipeline": str(data.get("pipeline") or ""),
+        "pipeline_file": str(data.get("pipeline_file") or ""),
         "state": state,
         "status": status,
         "passed": passed and not failed,
@@ -1809,6 +1843,20 @@ def _normalize_extra_run_result(raw: Any, run_id: str) -> dict[str, Any]:
         "failed_job": str(data.get("failed_job") or ""),
         "failed_step": str(data.get("failed_step") or ""),
     }
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get(name)
+    if param is not None:
+        return param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def evaluate_extra_runs(
@@ -1823,23 +1871,28 @@ def evaluate_extra_runs(
     env: dict[str, str],
     cmd_runner: CmdRunner = run_cmd_default,
     pipeline_cache: dict[str, str] | None = None,
+    extra_run_files: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
     cache = pipeline_cache if isinstance(pipeline_cache, dict) else {}
+    run_files = extra_run_files if isinstance(extra_run_files, dict) else {}
+    fetch_extra_run = provider.fetch_extra_run
+    accepts_pipeline_file = _callable_accepts_kwarg(fetch_extra_run, "pipeline_file")
     for run_id in run_ids:
         rid = str(run_id)
         hinted = _pipeline_hint_for_run(checks, rid) or str(cache.get(rid) or "")
+        file_hint = str(run_files.get(rid) or "").strip()
+        kwargs: dict[str, Any] = {
+            "branch": branch,
+            "pipeline_hint": hinted,
+            "watched_sha": watched_sha,
+            "env": env,
+            "cmd_runner": cmd_runner,
+        }
+        if file_hint and accepts_pipeline_file:
+            kwargs["pipeline_file"] = file_hint
         try:
-            raw = provider.fetch_extra_run(
-                repo,
-                mr,
-                rid,
-                branch=branch,
-                pipeline_hint=hinted,
-                watched_sha=watched_sha,
-                env=env,
-                cmd_runner=cmd_runner,
-            )
+            raw = fetch_extra_run(repo, mr, rid, **kwargs)
         except Exception as exc:
             raw = {
                 "state": "unknown",
@@ -1853,6 +1906,8 @@ def evaluate_extra_runs(
         norm = _normalize_extra_run_result(raw, rid)
         if norm.get("pipeline"):
             cache[rid] = str(norm["pipeline"])
+        if norm.get("pipeline_file"):
+            run_files[rid] = str(norm["pipeline_file"])
         results[rid] = norm
     return results
 
@@ -2338,6 +2393,15 @@ def evaluate_entry(
         extra_pipeline_cache = {}
     else:
         extra_pipeline_cache = dict(extra_pipeline_cache)
+    extra_run_file_map = updated.get("extra_run_files")
+    if not isinstance(extra_run_file_map, dict):
+        extra_run_file_map = {}
+    else:
+        extra_run_file_map = {
+            str(k): str(v).strip()
+            for k, v in extra_run_file_map.items()
+            if str(k).strip() and str(v or "").strip()
+        }
     extra_statuses = evaluate_extra_runs(
         provider,
         repo,
@@ -2349,9 +2413,11 @@ def evaluate_entry(
         env=env,
         cmd_runner=cmd_runner,
         pipeline_cache=extra_pipeline_cache,
+        extra_run_files=extra_run_file_map,
     ) if extra_run_ids else {}
     if extra_run_ids:
         updated["extra_run_pipelines"] = extra_pipeline_cache
+        updated["extra_run_files"] = extra_run_file_map
     require_results = evaluate_require_checks(require_patterns, checks_raw) if require_patterns else []
 
     extra_query_errors = [
@@ -2772,6 +2838,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional external pipeline run id bound to this watch (repeatable)",
     )
     p_add.add_argument(
+        "--extra-run-file",
+        dest="extra_run_files",
+        action="append",
+        default=[],
+        help="Optional <run_id>=<file> pipeline YAML binding for an extra run (repeatable)",
+    )
+    p_add.add_argument(
         "--require-check",
         dest="require_checks",
         action="append",
@@ -2871,19 +2944,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "add":
-        res = add_watch(
-            args.state_file,
-            repo=args.repo,
-            mr=args.mr,
-            sha=args.sha,
-            item=args.item,
-            bot=args.bot,
-            max_wait_hours=args.max_wait_hours,
-            stale_minutes=args.stale_minutes,
-            extra_runs=args.extra_runs,
-            require_checks=args.require_checks,
-            chat=args.chat,
-        )
+        try:
+            res = add_watch(
+                args.state_file,
+                repo=args.repo,
+                mr=args.mr,
+                sha=args.sha,
+                item=args.item,
+                bot=args.bot,
+                max_wait_hours=args.max_wait_hours,
+                stale_minutes=args.stale_minutes,
+                extra_runs=args.extra_runs,
+                extra_run_files=args.extra_run_files,
+                require_checks=args.require_checks,
+                chat=args.chat,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"ci_watch.py: error: {exc}\n")
+            return 2
         if args.as_json:
             sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
         else:
