@@ -23,6 +23,27 @@ SPEC_GUARD = ("纯只读审查；严禁调用内置 `Skill`（`code-review`/`enh
               "已提供 `review_bundle.md`（含完整 diff、改动函数体与 1 跳调用方），请先 Read；严禁无故全量重跑 `git diff`、`git show <rev>:<path>` 或用 `sed/head/cat` 绕过 Read 读大文件；严禁读取 `evidence.json`/`fact-card.json`/`name_events.jsonl` 等原始静态大 JSON；仅在 bundle 标明省略处按需做局部 `Read(offset, limit)` 或单文件 pathspec 核验。")
 def _spec_guard(a1_inject=False):
     return SPEC_GUARD + ("另已提供 `a1-brief.md`（A1 预整理 brief），请一并 Read。" if a1_inject else "")
+def _safe_slug_part(value, fallback="x"):
+    text = re.sub(r"[^A-Za-z0-9_-]+", "-", str(value or "")).strip("-_")
+    return text[:64] or fallback
+def _default_artifact_out(repo_root, base_sha, head_sha):
+    repo_name = _safe_slug_part(os.path.basename(os.path.normpath(str(repo_root))), "repo")
+    slug = f"{_safe_slug_part(str(base_sha)[:12], 'base')}-{_safe_slug_part(str(head_sha)[:12], 'head')}"
+    return os.path.join(os.path.expanduser("~/.orca/review-artifacts"), repo_name, slug)
+def _resolve_default_out(repo, base, head):
+    root, b, h = repo, base, head
+    try:
+        p = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+        if p.returncode == 0 and p.stdout.strip(): root = p.stdout.strip()
+    except Exception: pass
+    for label, ref in (("base", base), ("head", head)):
+        try:
+            q = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], capture_output=True, text=True, timeout=10)
+            if q.returncode == 0 and q.stdout.strip():
+                if label == "base": b = q.stdout.strip()
+                else: h = q.stdout.strip()
+        except Exception: pass
+    return _default_artifact_out(root, b, h)
 def _tel(action, status="ok", reason="", exit_code=0, **fields):
     try:
         p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
@@ -197,6 +218,8 @@ def _cmd_start(args):
             print("BLOCKED: prev-pack verdict.json 缺失/非法/缺字段", file=sys.stderr); return 2
         if v["p0"] == 0 and v["p1"] == 0 and not v["blocking"]:
             print("BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审", file=sys.stderr); return 2
+    if args.out is None:
+        args.out = _resolve_default_out(args.repo, args.base, args.head)
     os.makedirs(args.out, exist_ok=True); _run_smoke_gate(args, args.out)
     prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", args.out, "--role", "a4" if args.round >= 2 else "a3"]
     prep += ["--scope", args.scope]
@@ -275,7 +298,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
     s.add_argument("--repo", required=True); s.add_argument("--base", required=True)
-    s.add_argument("--head", default="HEAD"); s.add_argument("--out", required=True)
+    s.add_argument("--head", default="HEAD"); s.add_argument("--out", default=None)
     s.add_argument("--worktree", required=True); s.add_argument("--repo-project", default=None)
     s.add_argument("--item", type=int, default=None); s.add_argument("--round", type=int, default=1)
     s.add_argument("--prev-pack", default=None); s.add_argument("--owner-override", default=None)

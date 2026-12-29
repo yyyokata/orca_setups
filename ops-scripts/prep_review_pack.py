@@ -4,6 +4,17 @@ import argparse, ast, datetime, hashlib, importlib.util, json, os, re, shutil, s
 from pathlib import Path
 
 
+def _safe_slug_part(value, fallback='x'):
+    text = re.sub(r'[^A-Za-z0-9_-]+', '-', str(value or '')).strip('-_')
+    return text[:64] or fallback
+
+
+def _default_artifact_out(repo_root, base_sha, head_sha):
+    repo_name = _safe_slug_part(os.path.basename(os.path.normpath(str(repo_root))), 'repo')
+    slug = f"{_safe_slug_part(str(base_sha)[:12], 'base')}-{_safe_slug_part(str(head_sha)[:12], 'head')}"
+    return os.path.join(os.path.expanduser('~/.orca/review-artifacts'), repo_name, slug)
+
+
 def _load_local_profile():
     path = os.environ.get('ORCA_LOCAL_PROFILE')
     if not path:
@@ -1362,7 +1373,7 @@ def main(argv=None):
     parser.add_argument('--repo', type=Path)
     parser.add_argument('--base')
     parser.add_argument('--head', default='HEAD')
-    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--mode', choices=['full', 'incremental'], default='full')
     parser.add_argument('--skip-static', action='store_true')
     parser.add_argument('--json', action='store_true')
@@ -1410,19 +1421,25 @@ def main(argv=None):
     if args.render_role_only:
         if args.role not in ('a4', 'single'):
             parser.error('--render-role-only requires --role a4 or single')
+        if args.out is None:
+            parser.error('--out is required for --render-role-only')
         render_role_copy(args.out, args.role)
         return 0
     if args.repo is None or not args.base:
         parser.error('--repo and --base are required')
-    repo, out = args.repo.expanduser().resolve(), args.out.expanduser().resolve()
+    repo = args.repo.expanduser().resolve()
     try:
         root = Path(text(git(repo, 'rev-parse', '--show-toplevel')).strip()).resolve()
-        if out == root or root in out.parents:
+        explicit_out = args.out.expanduser().resolve() if args.out is not None else None
+        if explicit_out is not None and (explicit_out == root or root in explicit_out.parents):
             raise ValueError('--out must be outside the repository (read-only workspace)')
         repo = root
         base = text(git(repo, 'rev-parse', '--verify', '--end-of-options', args.base + '^{commit}')).strip()
         head = text(git(repo, 'rev-parse', '--verify', '--end-of-options', args.head + '^{commit}')).strip()
         merge = text(git(repo, 'merge-base', base, head)).strip()
+        out = explicit_out if explicit_out is not None else Path(_default_artifact_out(repo, base, head)).resolve()
+        if out == root or root in out.parents:
+            raise ValueError('--out must be outside the repository (read-only workspace)')
         commits = ''
         try:
             _more = '\n- ... (more commits omitted)'

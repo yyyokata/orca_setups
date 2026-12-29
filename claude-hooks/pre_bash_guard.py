@@ -383,19 +383,92 @@ def _check_py_json(cmd: str) -> str | None:
         if ("pathlib" in mods and any(not ((isinstance(n.func, ast.Name) and n.func.id in _PY_PATH_OK) or (isinstance(n.func, ast.Attribute) and n.func.attr in _PY_PATH_OK)) for n in calls)) or (not any((isinstance(n.func, ast.Name) and n.func.id == "print") or (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id == "json" and n.func.attr == "dumps") for n in calls) and not any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "sys" and n.attr == "stdout" for n in nodes)): return None
         hit = True
     return "python -c 纯 JSON 提取" if hit else None
+_WORKTREE_PARENT_REPOS = {
+    "torch": ("torch", "framework/torch-<task>"),
+    "project-a": ("project-a", "project-a/project-a-<task>"),
+    "shared-skills": ("shared-skills", "skills/shared-skills-<task>"),
+    "orca_setups": ("orca_setups", "environment/orca_setups-<task>"),
+}
+_WORKTREE_REPO_IDS = {
+    "f1f2fe90-17fd-410f-9c98-79ad478d5e6e": "torch",
+    "5bc8feef-1900-4baa-98bc-7de33e822ef0": "project-a",
+    "8debd0b3-d975-42cb-b2aa-0c47263c8148": "project-a",
+    "63cf4f44-cc3a-408c-afce-45de74f19d33": "shared-skills",
+    "311c2f58-4a5f-49db-ab75-e3ffcb0a66e5": "orca_setups",
+}
+_WORKTREE_REPO_NAMES = {
+    "torch": "torch", "org-a/torch": "torch",
+    "project-a": "project-a", "project-a-mr90-consolidated": "project-a", "org-a/project-a": "project-a",
+    "shared-skills": "shared-skills", "serving-common-skills": "shared-skills",
+    "skills": "shared-skills", "org-a/shared-skills": "shared-skills",
+    "orca_setups": "orca_setups", "orca-setups": "orca_setups", "environment/orca_setups": "orca_setups",
+}
+_WORKTREE_REPO_PATHS = {
+    "framework/torch": "torch",
+    "project-a/project-a": "project-a",
+    "project-a/project-a-mr90-consolidated": "project-a",
+    "skills/shared-skills": "shared-skills",
+    "environment/orca_setups": "orca_setups",
+}
+
+
+def _worktree_repo_key(selector: str) -> str | None:
+    raw = str(selector or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low.startswith("id:"):
+        return _WORKTREE_REPO_IDS.get(low[3:].strip())
+    if low.startswith("name:"):
+        return _WORKTREE_REPO_NAMES.get(low[5:].strip())
+    if low in _WORKTREE_REPO_IDS:
+        return _WORKTREE_REPO_IDS[low]
+    if low in _WORKTREE_REPO_NAMES:
+        return _WORKTREE_REPO_NAMES[low]
+    path_value = None
+    if low.startswith("path:"):
+        path_value = os.path.normpath(os.path.expanduser(raw[5:].strip())).replace("\\", "/").lower()
+    elif "/" in low or low.startswith(("~", ".")):
+        path_value = os.path.normpath(os.path.expanduser(raw)).replace("\\", "/").lower()
+    if path_value is not None:
+        for rel, repo_key in _WORKTREE_REPO_PATHS.items():
+            if path_value == rel.lower() or path_value.endswith("/" + rel.lower()):
+                return repo_key
+        return None
+    return _WORKTREE_REPO_NAMES.get(low)
+
+
+def _worktree_parent_dir_hit(seg: list[str]) -> str | None:
+    worktrees = [str(v).strip().lower() for v in _flags(seg, "--worktree")]
+    create_modes = [v for v in worktrees if v in ("new-child", "new-top-level")]
+    if not create_modes:
+        return None
+    for sel in _flags(seg, "--repo"):
+        key = _worktree_repo_key(sel)
+        if key:
+            parent = _WORKTREE_PARENT_REPOS[key][1]
+            return f"new worktree under {parent} first, then --worktree path:<abs> (repo={sel})"
+    return None
+
+
 def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     if _owner_override(cmd): return None
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
     hits: list[tuple[str, str]] = []
     if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
     if d := _check_py_json(cmd): hits.append(("bash_py_json_gate", d))
+    worktree_detail = None
     if "orchestration" in cmd and "worker-start" in cmd:
         try:
             nlex = shlex.shlex(re.sub(r"\\\r?\n", " ", cmd), posix=True, punctuation_chars="();<>|&\n"); nlex.whitespace = " \t\r"; nlex.whitespace_split = True; nlex.commenters = ""
             for seg in _invocations(list(nlex), "worker-start"):
                 if "--help" in seg or "-h" in seg or "--terminal" in seg: continue
+                if worktree_detail is None:
+                    worktree_detail = _worktree_parent_dir_hit(seg)
                 if d := _a12_hit(seg): hits.append(("a1_a2_model_route", d)); break
         except Exception: pass
+    if worktree_detail:
+        _tel("shadow_hit", 0, 0, rule="worktree_parent_dir_gate", mode="SHADOW", would_block=False, advisory=True, session_id=sid, detail=worktree_detail[:160])
     for rule, detail in hits:
         mode = _a12_mode() if rule == "a1_a2_model_route" else _gate_mode(rule)
         extra = {"rule": rule, "mode": mode, "would_block": True, "session_id": sid, "detail": detail[:160]}
