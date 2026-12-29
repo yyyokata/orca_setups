@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 
@@ -57,16 +58,16 @@ def _orca_root() -> str:
     )
 
 
-def _is_home_session() -> bool:
-    """Identify Orca Bot Home chats precisely via agent-session-domain.db PK lookup."""
+def _home_bot_dir() -> str:
+    """Return the Orca Bot Home bot dir via agent-session-domain.db PK lookup, or ""."""
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
     if not sid:
-        return False
+        return ""
     db_path = os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(
         _orca_root(), "agent-session-domain.db"
     )
     if not db_path or not os.path.isfile(db_path):
-        return False
+        return ""
     bots_prefix = os.path.join(_orca_root(), "bots") + os.sep
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
@@ -80,13 +81,14 @@ def _is_home_session() -> bool:
         finally:
             conn.close()
         if not row:
-            return False
+            return ""
         conv_name, launch_dir = str(row[0] or ""), str(row[1] or "")
         if conv_name != "Home" or not launch_dir:
-            return False
-        return os.path.realpath(launch_dir).startswith(bots_prefix)
+            return ""
+        real_dir = os.path.realpath(launch_dir)
+        return real_dir if real_dir.startswith(bots_prefix) else ""
     except Exception:
-        return False
+        return ""
 
 
 def _transcript_stats(transcript_path: str, *, skip_scan_above: int | None = None) -> tuple[int, int]:
@@ -146,7 +148,7 @@ def _build_message(
         msg = (
             f"🚨 [强制执行·禁止口头拖延] Home 对话已超限（当前 {size_mb:.2f}MB / 压缩 {effective_compacts} 次，"
             "阈值 >=4MB 或 >=1 次压缩）。本轮回复完毕并核实无在途 Worker/未闭环回执后，必须**立刻执行**：\n"
-            f"1) 若有在途事项未交割，先跑 `{handoff_cmd}` 将交接卡落盘；\n"
+            f"1) 换新前必须先执行 `{handoff_cmd}`（会自动将上一轮最后 3 句对话落盘至 `memory/last-home-tail.md`，并在有在途事项时留存交接卡）；\n"
             "2) 立刻执行 `orca bot new-chat` 换新 Home 对话。\n"
             "严禁只口头回复“收到/稍后换/下轮换”而不执行 `orca bot new-chat`！"
         )
@@ -174,6 +176,43 @@ def _build_message(
     return None, ""
 
 
+def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple[str | None, str]:
+    """One-shot consume memory/last-home-tail.md for the new Home session."""
+    tail_path = os.path.join(bot_dir, "memory", "last-home-tail.md")
+    try:
+        st = os.lstat(tail_path)
+        if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= 4096) or time.time() - st.st_mtime >= 86400:
+            return None, ""
+        with open(tail_path, encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+    except OSError:
+        return None, ""
+    lines = content.splitlines()
+    first = lines[0].strip() if lines else ""
+    m = re.match(r"<!--\s*old_jsonl:\s*(.*?)\s*\|.*-->", first)
+    if not m or not m.group(1).strip():
+        return None, ""
+    old_jsonl = m.group(1).strip()
+    tp_real = os.path.realpath(transcript_path) if transcript_path else ""
+    same_real = bool(tp_real) and os.path.realpath(old_jsonl) == tp_real
+    same_base = bool(os.path.basename(old_jsonl)) and os.path.basename(old_jsonl) == os.path.basename(transcript_path)
+    if same_real or same_base:
+        return None, ""
+    try:
+        os.replace(tail_path, os.path.join(bot_dir, "memory", "last-home-tail.consumed.md"))
+    except FileNotFoundError:
+        return None, ""
+    body = "\n".join(lines[1:]).strip()
+    if not body:
+        return None, ""
+    p = prompt or ""
+    if "ORCA:SIDE-CHAT" in p or "[自动换新]" in p or p.lstrip().startswith(("[Orca:", "──── From:")):
+        note = "以上为上一轮 Home 最后 3 句人机对话。本次为换新自动唤醒，请**直接把上述最后 3 句原样简洁输出到当前新 Home 对话中让 Owner 可见（不要回复 NO_REPLY）**，若有需处理的唤醒事项可在其后简短一并说明。"
+        return f"{body}\n\n{note}", "home_tail:wake"
+    note = "以上为上一轮 Home 最后 3 句人机对话。请先在回复开头简短展示这最后 3 句以衔接上一轮上下文，再直接回答 Owner 当前消息。"
+    return f"{body}\n\n{note}", "home_tail:owner"
+
+
 def main() -> int:
     action = "pass"
     detail = ""
@@ -199,7 +238,8 @@ def main() -> int:
                 return 0
 
         transcript_path = str(payload.get("transcript_path") or "").strip()
-        is_home = _is_home_session()
+        bot_dir = _home_bot_dir()
+        is_home = bool(bot_dir)
         skip_above = (0 if event == "SessionStart" else HOME_SIZE_BYTES) if is_home else (WORKER_SIZE_BYTES if event == "UserPromptSubmit" else None)
         size_bytes, compacts = _transcript_stats(transcript_path, skip_scan_above=skip_above)
 
@@ -210,6 +250,12 @@ def main() -> int:
             size_bytes=size_bytes,
             compacts=compacts,
         )
+        if event == "UserPromptSubmit" and bot_dir:
+            tail_msg, tail_detail = _consume_home_tail(bot_dir, transcript_path, str(payload.get("prompt") or ""))
+            if tail_msg:
+                msg = f"{msg}\n\n{tail_msg}" if msg else tail_msg
+            if tail_detail:
+                detail = f"{detail}|{tail_detail}" if detail else tail_detail
         if not msg:
             print("{}")
             return 0
