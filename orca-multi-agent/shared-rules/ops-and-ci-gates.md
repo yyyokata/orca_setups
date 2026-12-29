@@ -27,7 +27,7 @@
 | **`org-a/project-a` Ready MR 普通评审评论** | **免逐次请示** | 按 Issue #21 v1.0 协议执行：统一 Agent 前缀、同 SHA 去重、≤3 轮；**严禁自动 Approve / Merge**；开放讨论单与 Issue 认领仍须先经 Owner 确认。其余仓库评审一律先私下给 Owner 可定位表格。 |
 | **IM代发通知（`notify-cli`）** | **仅 `Planner` 有权** | **全队仅 `Planner` 拥有对外发IM（`notify-cli`）权限**；`Lead`、`Utility` 及一切 Worker **严禁调用 `notify-cli` 外发任何消息**，MR 完成后一律回传 `Planner` 收口。`Planner` 外发须带 `[Agent: Planner（代Owner发送）]`，仅发给 Owner 明确指定的同事（`org-a/torch` `inference/` 固定找**Reviewer A** `reviewer.a`、**Reviewer B** `reviewer.b`；严禁按 ci-platform `AutoInviteReviewers` / `OWNERS` 自动抽选名单外发）；与 Owner 在「project-a team group」群对话免逐次请示；`chat-cli` 仅只读。 |
 | **公开分享仓 `yyyokata/orca_setups` 同步** | **免逐次请示**（仅 `Utility`） | 仅脱敏同步协作策略/工具配置；保持独立个人身份 `yyyokata <maintainer@example.invalid>`，不含IM/内网/敏感信息，提交推送前必过 `audit-public-safety.py`（`exit=0`），禁 force-push。 |
-| **平台/自动化审查机器人评论线程闭环（如 ci-platform `review-bot` / `ai-reviewer`）** | **免逐次请示** | 适用**全部仓库**（含 `org-a/torch`、`org-a/project-a` 等）：自动逐条源码核查——确属真缺陷归回对应提交修改并复核；已修复、过时、误报或按设计不处理的，直接代 Owner（带 Agent 前缀）简要回复事实并点 Resolve（标 `fixed`/`false_positive`/`wont_fix`），无需请示 Owner。人类 Reviewer 意见仍须严格走人工对齐。 |
+| **平台/自动化审查机器人评论线程闭环（如 ci-platform `review-bot` / `ai-reviewer`）** | **免逐次请示** | 适用**全部仓库**（含 `org-a/torch`、`org-a/project-a` 等）：自动逐条源码核查——确属真缺陷归回对应提交修改并复核；已修复、过时、误报或按设计不处理的，直接代 Owner（带 Agent 前缀）简要回复事实并点 Resolve（标 `fixed`/`false_positive`/`wont_fix`），无需请示 Owner（**仅限 ci-platform MR 评论线程，严禁调用 `cli-tool review-bot` 修改安全平台资产/漏洞状态**）。人类 Reviewer 意见仍须严格走人工对齐。 |
 | **其余所有外部写操作**（Approve/Merge、非 project-a 仓对人类公开评论、删分支/关他人 MR 等） | **必须先经 Owner 明确授权** | 无例外。 |
 
 ## 三、涉及成本 / 质量 / 效率改动的统一三维度 A/B 上线流程（Owner 通用强制门禁）

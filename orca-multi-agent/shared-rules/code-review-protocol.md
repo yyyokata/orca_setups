@@ -49,7 +49,7 @@
 - **代码审查派单（结果标签与唯一入口）**：`[review:L0|L1|L2|L3]` 仅作审查结果标签，**严禁协调 Bot 手写 `orca orchestration worker-start` 派 A3/A4 代码审查或手挑模型**；一律通过单一入口 `~/.orca/bots/shared-rules/review_launch.py start|verify` 自动调用 `prep_review_pack.py` 算档、静态选模型/effort、自动贴 `[review:L?]` 并登记 `dispatch_id`（手写审查 `worker-start` 由 `pre_bash_guard.py` 直接 `deny`）。
 - **A2 提审前烟测门禁（R1 默认硬阻断）**：本地 A2 编码提审 R1 默认必须通过 `review_launch.py start --smoke-cmd '<端到端实跑烟测命令>'`（或提前落盘同 HEAD SHA 且 `exit_code=0` 的 `<out>/smoke_evidence.json`）验证 `exit=0` 后方可进入强模型审阅；缺失、SHA 过期或非 0 一律 `[smoke-gate][BLOCK]` 退出 2。**烟测质量底线**：必须按真实默认参数与目标运行环境端到端跑通并核对结果（如不加特例开关的默认调用、`--json` 输出解析、cron 最小 `PATH`、门禁正反拦截实测），严禁拿 `py_compile`/`--help` 或绕过默认路径的浅检查过关。
 - **灰度新功能测试同审与 `bot:测试员` 真机 E2E 验收（2026-12-29 Owner 拍板）**：谁灰度新功能或改核心 Orca/env 脚本，提交里必须自带精简、直击真实核心场景的对应测试（不写假绿、不堆重型框架；`shared-skills` 仓继续免 `tests/`）并**随代码一起过 review** 核查场景覆盖；凡 Orca/env 相关功能，上线/灰度前统一给 `bot:测试员`（`fast-model` 真机测试员）起独立 `--chat new` 对话在真 Orca 环境实跑端到端验证，跑完即关闭子对话。
-- **烟测门禁唯一豁免**：仅审查他人无本地运行环境的只读远端 MR 或纯文档单可显式加 `--no-smoke-gate` 豁免，其他场景禁止绕过。
+- **烟测门禁唯一豁免**：仅以下三类场景可显式加 `--no-smoke-gate` 豁免，其余场景禁止绕过：① 审查他人无本地运行环境的只读远端 MR；② 纯文档单；③ 仓规明确禁止本地编译/测试且以远端原生 CI 为唯一运行门禁的仓库（如 `org-a/torch` C++ 仓）推送前 R1 审查——须在审阅报告「未验证边界」如实声明本地未编译/未测，并在审过推送后立即以同 SHA 原生 CI 闭环验证（严禁省掉原生 CI，也不必为凑本地烟测另推临时远端分支空跑两轮 CI）。
 
 ### 3.2 行数统计口径硬规定
 

@@ -175,6 +175,12 @@ _DENY_B = "跨 Bot 审查类 handoff 必须携带 [scope:small|medium|large]（�
 _DENY_C = "禁止手写 orca orchestration worker-start 绕过审查入口，必须使用 ~/.orca/bots/shared-rules/review_launch.py start|verify！"
 _DENY_D = "A4 已 0 P0/0 P1 放行或达 3 轮上限，严禁为 P2/P3 自动续审；Owner 明确点名可用 ORCA_OWNER_OVERRIDE=1！"
 _DENY_E = "A1/A2 Worker 必须显式传 --model provider-primary/fast-model[1m] --effort max；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1！"
+_DENY_ARGUS = "禁止擅自修改 review-bot 安全平台资产/漏洞状态（常设授权仅限 ci-platform MR 机器评论线程 Resolve，不包含 review-bot 资产写入）；确需操作请上报Planner取得 Owner 明确授权后使用 ORCA_OWNER_OVERRIDE=1"
+_ARGUS_WRITE_VERBS = frozenset({"update", "create", "delete", "add", "apply", "bind", "grant", "refresh", "save", "trigger", "waive", "approve", "reject", "ignore", "close", "set", "edit", "submit", "remove", "revoke", "mark", "resolve", "reopen", "modify", "patch"})
+_ARGUS_CMD_LEADS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "{", "!"})
+_CLI_GLOBAL_VALUE_FLAGS = {"--site", "--cloud-site", "--network-profile", "--profile", "--format", "--as", "--jq", "--ai-auth-subject", "--ai-auth-app-key", "--bytecloud-user-jwt-file", "--http-header", "--vdc", "--socks5-proxy", "--http-proxy", "--http-timeout-ms", "--http-retry-count", "--http-retry-base-delay-ms", "--http-retry-max-delay-ms", "--http-print", "--http-trace-file", "--http-body-limit", "--trigger-source", "--auth-site", "--config", "--config-file", "--output", "-o", "--region", "--vregion", "--log-level"}
+_CLI_GLOBAL_BOOL_FLAGS = {"--json", "-j", "--debug", "-d", "--tls1.2", "--http-debug", "--no-auto-upgrade", "--nomask", "--all-help", "--resolve-route", "--help", "-h", "--version", "-V", "-v", "--verbose", "--quiet", "-q", "--yes", "-y", "--dry-run", "--insecure", "--no-color", "--color", "--refresh"}
+_ARGUS_BOOL_FLAGS = _CLI_GLOBAL_BOOL_FLAGS | {"--auto-execute", "--confirm-url-selection", "--publish-by-group", "--high-risk", "--did-auth", "--skip-doc-auth", "--remove-strategy", "--aspect-async", "--replace-rules", "--append-new-rule"}
 _REVIEW_HAND = re.compile(r"\[review:(?:l[0-3]|auto)\]", re.I); _SCOPE_EXEMPT = re.compile(r"\[scope:(?:small|medium|large)\]|\[review:(?:none|design)\]", re.I)
 _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
@@ -476,8 +482,82 @@ def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
         _tel("shadow_hit", 0, 0, **extra)
     return None
 
+def _argus_invocation_args(seg: list[str]) -> tuple[list[str], bool] | None:
+    i = 0
+    while i < len(seg) and (_ASSIGN_RE.match(seg[i]) or seg[i] in _ARGUS_CMD_LEADS): i += 1
+    if i >= len(seg) or os.path.basename(seg[i]) != "cli-tool": return None
+    i += 1
+    help_seen = False
+    while i < len(seg):
+        tok = seg[i]
+        if tok == "review-bot": return seg[i + 1:], help_seen
+        if tok == "--": return (seg[i + 2:], help_seen) if i + 1 < len(seg) and seg[i + 1] == "review-bot" else None
+        if tok.startswith("-") and tok != "-":
+            if "=" in tok: i += 1
+            elif tok in ("-h", "--help"): help_seen = True; i += 1
+            elif tok in _CLI_GLOBAL_VALUE_FLAGS: i += 2
+            elif tok in _CLI_GLOBAL_BOOL_FLAGS or tok.startswith("--no-"): i += 1
+            elif i + 1 < len(seg) and seg[i + 1] == "review-bot": i += 1
+            else: i += 1 if i + 1 >= len(seg) or seg[i + 1].startswith("-") else 2
+            continue
+        return None
+    return None
+
+def _argus_shell_text(cmd: str) -> str:
+    out, i, n, quote = [], 0, len(cmd), ""
+    while i < n:
+        c = cmd[i]
+        if quote == "'":
+            out.append(c)
+            if c == "'": quote = ""
+            i += 1; continue
+        if c == "\\" and i + 1 < n:
+            if cmd[i + 1] == "\n": i += 2; continue
+            out.append(c); out.append(cmd[i + 1]); i += 2; continue
+        if quote == '"':
+            out.append(c)
+            if c == '"': quote = ""
+            i += 1; continue
+        if c in "'\"":
+            quote = c; out.append(c); i += 1; continue
+        if c == "#" and (not out or out[-1] in " \t\r\n;&|()"):
+            while i < n and cmd[i] != "\n": i += 1
+            continue
+        out.append(c); i += 1
+    return "".join(out)
+
+def _argus_write_hit(cmd: str) -> bool:
+    try:
+        lex = shlex.shlex(_argus_shell_text(cmd), posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
+        for seg in _segments(list(lex)):
+            invocation = _argus_invocation_args(seg)
+            if invocation is None: continue
+            args, global_help = invocation
+            if global_help: continue
+            hit = help_seen = options_ended = False
+            i = 0
+            while i < len(args):
+                tok = args[i]
+                if tok in (">", ">>", "<", "<<", ">&", "<&", "&>", "&>>"): i += 2; continue
+                if not options_ended and tok == "--": options_ended = True; i += 1; continue
+                if not options_ended and tok.startswith("-") and tok != "-":
+                    if "=" in tok: i += 1; continue
+                    if tok in ("-h", "--help"): help_seen = True; i += 1; continue
+                    if tok in _ARGUS_BOOL_FLAGS or tok.startswith("--no-"): i += 1; continue
+                    i += 2 if i + 1 < len(args) else 1
+                    continue
+                word = tok.lower()
+                if word in _ARGUS_WRITE_VERBS or word.split("-", 1)[0] in _ARGUS_WRITE_VERBS: hit = True
+                i += 1
+            if hit and not help_seen: return True
+    except Exception:
+        pass
+    return False
+
 def _hard_gate(cmd: str) -> str | None:
-    if _owner_override(cmd) or "orchestration" not in cmd: return None
+    if _owner_override(cmd): return None
+    if "cli-tool" in cmd and _argus_write_hit(cmd): return _DENY_ARGUS
+    if "orchestration" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
     for seg in _invocations(toks, "worker-start"):
         if "--help" in seg or "-h" in seg: continue

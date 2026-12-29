@@ -222,7 +222,7 @@ class TestPreReadGuard(unittest.TestCase):
         self.assertEqual(raw_16k.stat().st_size, 16384)
         self.assert_deny(raw_16k, contains="16,388")
 
-        zh = self.write("中文文档.md", ("中文内容测试" * 1000 + "\n").encode("utf-8"))
+        zh = self.write("中文文档.md", ("中文内容测试" * 2000 + "\n").encode("utf-8"))
         reason = self.assert_deny(zh, contains="拦截无切片整读")
         self.assertIn("中文文档.md", reason)
 
@@ -416,7 +416,7 @@ class TestPreReadGuard(unittest.TestCase):
         self.assertIn("offset=1, limit=1", reason)
 
     def test_whitelist_and_binary(self):
-        big_text = ("x" * 100 + "\n").encode() * 300
+        big_text = ("x" * 100 + "\n").encode() * 350
         for name in ("SKILL.md", "SOUL.md", "MEMORY.md", "AGENTS.md", "CLAUDE.md"):
             self.assert_allow(self.write(name, big_text))
         for ext in (
@@ -426,21 +426,21 @@ class TestPreReadGuard(unittest.TestCase):
             self.assert_allow(self.write("asset" + ext, big_text))
         self.assert_deny(self.write("normal.md", big_text), contains="拦截无切片整读")
 
-        # Whitelist wins even for raw<=16KB files whose rendered output >20KB.
-        short_skill = self.write("short_doc/SKILL.md", (b"x" * 12 + b"\n") * 1200)
-        self.assertEqual(short_skill.stat().st_size, 15600)
+        # Whitelist wins even for raw<=32KB files whose rendered output >32KB.
+        short_skill = self.write("short_doc/SKILL.md", (b"x" * 12 + b"\n") * 2200)
+        self.assertEqual(short_skill.stat().st_size, 28600)
         self.assert_allow(short_skill)
         self.assert_deny(
-            self.write("short_many.md", (b"x" * 12 + b"\n") * 1200),
+            self.write("short_many.md", (b"x" * 12 + b"\n") * 2200),
             contains="行号前缀",
         )
 
-        binary = self.write("data.dat", b"\x00\n" + (b"a" * 100 + b"\n") * 200)
+        binary = self.write("data.dat", b"\x00\n" + (b"a" * 100 + b"\n") * 350)
         self.assert_allow(binary)
         self.assert_allow(binary, offset=1, limit=200)
 
     def test_special_paths(self):
-        big = ("x" * 100 + "\n").encode() * 300
+        big = ("x" * 100 + "\n").encode() * 350
         names = [
             "中文 文件.md",
             "single'quote.md",
@@ -1225,6 +1225,134 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
                                      "tool_input": {"command": "echo ok"}}, env=env)
         kind = outcome(obj)[0] if obj else "allow"
         self.assertNotEqual(kind, "deny")
+
+
+class TestArgusWriteGate(unittest.TestCase):
+    DENY = "禁止擅自修改 review-bot 安全平台资产/漏洞状态（常设授权仅限 ci-platform MR 机器评论线程 Resolve，不包含 review-bot 资产写入）；确需操作请上报Planner取得 Owner 明确授权后使用 ORCA_OWNER_OVERRIDE=1"
+
+    def _run(self, cmd, **env_extra):
+        env_extra.setdefault("ORCA_OWNER_OVERRIDE", None)
+        env_extra.setdefault("ORCA_GUARD_ENFORCE_CONFIG", "/dev/null")
+        env_extra.setdefault("ORCA_GUARD_ENFORCE_PATH", "/dev/null")
+        env_extra.setdefault("ORCA_AGENT_SESSION_ID", "")
+        env_extra.setdefault("ORCA_TELEMETRY_DISABLE", "1")
+        obj, _ = run_hook(BASH_HOOK, bash_payload(cmd), env=_isolated_env(**env_extra))
+        return outcome(obj)
+
+    def test_argus_write_commands_are_denied(self):
+        verbs = (
+            "update", "create", "delete", "add", "apply", "bind", "grant", "refresh",
+            "save", "trigger", "waive", "approve", "reject", "ignore", "close", "set",
+            "edit", "submit", "remove", "revoke", "mark", "resolve", "reopen", "modify", "patch",
+        )
+        cases = [
+            "cli-tool review-bot native-security result update --id 501 --status confirmed",
+            "cli-tool --json review-bot native-asset tag apply --asset-id 101 --tag-name demo",
+            "cli-tool review-bot result update --id 1",
+            "echo ok && cli-tool review-bot hybrid safe-url add --app-id 1",
+            "cli-tool review-bot native-security exemption apply --task-id 401 --approve-type term",
+            "echo ok ; cli-tool review-bot native-asset ci-platform delete --id 101",
+            "echo ok || cli-tool review-bot native-asset permission grant --asset-id 101",
+            "echo ok | cli-tool review-bot native-asset owner add --asset-id 101",
+            "echo ok\ncli-tool review-bot openapi asset create --id 101",
+            "FOO=1 /usr/local/bin/cli-tool --site cn --profile foo --format json --as user --jq .data review-bot hybrid ticket create --payload-json '{}'",
+            "cli-tool --json review-bot native-asset ci-platform update --id 101",
+            "cli-tool review-bot native-asset permission refresh --asset-id 101",
+            "cli-tool review-bot hybrid gecko bind --app-id 1",
+            "cli-tool review-bot hybrid jsb apply --platform h5",
+            "cli-tool review-bot hybrid host-strategy apply --hosts 1000:sample-host",
+            "cli-tool review-bot openapi save --id 1",
+            "cli-tool review-bot openapi trigger --id 1",
+            "cli-tool review-bot native-security result update --help && cli-tool --json review-bot native-asset tag apply --asset-id 101",
+            "for id in 501 502; do cli-tool review-bot native-security result update --id \"$id\" --status confirmed; done",
+            "while read -r id; do cli-tool review-bot native-security result update --id \"$id\"; done",
+            "if true; then cli-tool review-bot native-security result update --id 501; fi",
+            "if false; then echo ok; else cli-tool review-bot native-security result update --id 501; fi",
+            "if cli-tool review-bot native-security result update --id 501; then echo ok; fi",
+            "{ cli-tool review-bot native-security result update --id 501; }",
+            "! cli-tool review-bot native-security result update --id 501",
+            "cli-tool --json \\\n  review-bot native-security result update --id 501 --status confirmed",
+            "cli-tool review-bot native-security result \\\n  update --id 501 --status confirmed",
+            "cli-tool review-bot native-security result update \\\n  --id 501 --status confirmed",
+            "cli-tool review-bot native-security result \"upd\\\nate\" --id 501",
+            "echo ok \\\n  && cli-tool review-bot native-security result update --id 501",
+            "# don't skip\ncli-tool review-bot native-security result update --id 501",
+            "# see --help\ncli-tool review-bot native-security result update --id 501",
+            "cli-tool review-bot native-security result update --id 501 # owner's fix",
+            "cli-tool review-bot native-security result update --id 501 # see --help",
+            "cli-tool review-bot native-security result update --url https://a.b/doc#frag # see --help",
+            "cli-tool review-bot native-security result update --keyword \"# not --help\" --id 501",
+        ] + [f"cli-tool review-bot native-asset ci-platform {v} --id 1" for v in verbs]
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                kind, reason = self._run(cmd)
+                self.assertEqual(kind, "deny", cmd)
+                self.assertEqual(reason, self.DENY, cmd)
+
+    def test_argus_owner_override_allows_writes(self):
+        for cmd in (
+            "ORCA_OWNER_OVERRIDE=1 cli-tool review-bot native-security result update --id 501",
+            "echo ok && ORCA_OWNER_OVERRIDE=1 cli-tool review-bot native-asset tag apply --asset-id 101",
+            "ORCA_OWNER_OVERRIDE=1 /usr/local/bin/cli-tool --json review-bot openapi asset delete --id 1",
+            "ORCA_OWNER_OVERRIDE=1 cli-tool --json \\\n  review-bot native-security result update --id 501",
+        ):
+            with self.subTest(mode="inline", cmd=cmd):
+                kind, val = self._run(cmd)
+                self.assertEqual(kind, "rewrite", f"inline override must allow: {cmd}: {val!r}")
+        for cmd in (
+            "cli-tool review-bot native-security result update --id 501",
+            "cli-tool --json review-bot native-asset delete --id 101",
+        ):
+            with self.subTest(mode="env", cmd=cmd):
+                kind, val = self._run(cmd, ORCA_OWNER_OVERRIDE="1")
+                self.assertEqual(kind, "rewrite", f"env override must allow: {cmd}: {val!r}")
+
+    def test_argus_readonly_help_and_flag_values_are_allowed(self):
+        read_only = (
+            "list", "get", "detail", "show", "status", "search", "query", "view",
+            "describe", "export", "user", "graph", "urls", "tree", "result",
+            "issue-result", "scan-result", "task-result-branch", "task-result-default",
+        )
+        cases = [f"cli-tool review-bot native-asset {w}" for w in read_only] + [
+            "cli-tool review-bot native-security result list --asset-id 101 --asset-type ci-platform",
+            "cli-tool --json review-bot native-asset graph get --asset-id 101 --asset-type ci-platform",
+            "cli-tool --as user --json review-bot native-security result update --help",
+            "cli-tool review-bot native-security result update -h --yes",
+            "cli-tool review-bot hybrid safe-url add --help",
+            "cli-tool --json review-bot native-asset delete --help",
+            "cli-tool --json review-bot hybrid host search --keyword update --platform h5",
+            "cli-tool review-bot hybrid app list --search delete",
+            "cli-tool review-bot hybrid host search --keyword=update --search=delete",
+            "cli-tool review-bot native-asset ci-platform list --name update --tag-name delete",
+            "echo ok && cli-tool review-bot native-security result list",
+            "echo ok ; cli-tool review-bot native-security result list",
+            "echo ok || cli-tool review-bot native-security result list",
+            "echo ok | cli-tool review-bot native-security result list",
+            "echo ok\ncli-tool review-bot native-security result list",
+            "FOO=1 /path/to/cli-tool --json review-bot native-security result list",
+            "cli-tool --site delete --profile update --format json --as create --jq trigger -j review-bot native-security result list",
+            "cli-tool review-bot native-security result update --help && cli-tool review-bot native-asset graph get",
+            'echo "cli-tool review-bot native-security result update"',
+            "echo 'cli-tool review-bot hybrid safe-url add'",
+            "printf '%s\\n' 'cli-tool review-bot native-asset delete'",
+            "cli-tool review-bot native-asset list > update",
+            "for id in 501 502; do cli-tool review-bot native-security result list --asset-id \"$id\"; done",
+            "if true; then cli-tool review-bot native-security result list --asset-id 101; fi",
+            "{ cli-tool review-bot native-security result list --asset-id 101; }",
+            "cli-tool --json \\\n  review-bot native-security result list --asset-id 101",
+            "cli-tool review-bot native-security result \\\n  list --asset-id 101",
+            "echo ok \\\n  && cli-tool review-bot native-security result list --asset-id 101",
+            "cli-tool review-bot native-security result 'upd\\\nate' --id 501",
+            "cli-tool review-bot native-security result list --asset-id 101 # check update later",
+            "cli-tool review-bot native-security result list --asset-id 101 # don't --help",
+            "# check update later\ncli-tool review-bot native-security result list --asset-id 101",
+            "cli-tool review-bot native-security result update --url https://a.b/doc#frag --help",
+            "cli-tool review-bot native-security result list --url https://a.b/doc#update",
+        ]
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                kind, val = self._run(cmd)
+                self.assertEqual(kind, "rewrite", f"must allow: {cmd}: {val!r}")
 
 
 if __name__ == "__main__":
