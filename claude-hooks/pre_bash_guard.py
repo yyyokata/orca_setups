@@ -200,6 +200,7 @@ _ACTIVE_DC_JS = (
 _SHADOW_REASONS = {
     "home_reset_gate": "Home 对话已超限（>=8MB 或 >=2 次压缩）且无在途 Worker，请先落盘交接卡并立刻执行 `orca bot new-chat`！",
     "bash_pure_read_gate": "纯文件读取（sed -n 区间 / 单文件 cat）请改用原生 Read(file_path, offset, limit)，避免走 Bash 包装开销！",
+    "bash_py_json_gate": "纯 JSON 提取请改用 jq，避免用 python3 -c 解析 JSON！",
     "a1_a2_model_route": _DENY_E,
 }
 
@@ -428,12 +429,36 @@ def _a12_hit(seg: list[str]) -> str | None:
         return f"deepseek_without_max model={','.join(models)} effort={','.join(efforts) or '<missing>'}"
     return None
 
+_PY_PATH_OK = {"Path","read_text","read_bytes","expanduser","load","loads","dumps","print","open","len","list","dict","tuple","set","str","int","float","bool","type","isinstance","any","all","sorted","min","max","enumerate","range","zip","map","filter","next","iter","repr","hasattr","getattr","get","keys","values","items","split","splitlines","strip","lstrip","rstrip","startswith","endswith","lower","upper","join","append","extend","insert","pop","sort","count","index","format"}
+def _check_py_json(cmd: str) -> str | None:
+    if not (cmd := _preclean_cmd(cmd)) or len(cmd) > 4000 or not ("python" in cmd and "-c" in cmd and "json" in cmd): return None
+    try: lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; segs = _segments(list(lex))
+    except Exception: return None
+    hit = False
+    for seg in segs:
+        i = next((j for j, t in enumerate(seg) if not _ASSIGN_RE.match(t) and t not in _CTRL_KEYWORDS and t not in ("then", "else", "fi", "do", "done", "env", "time", "command", "exec", "nice")), len(seg)); b = os.path.basename(seg[i]) if i < len(seg) else ""
+        if b in ("mv", "cp", "rm", "tee", "chmod", "chown", "mkdir", "rmdir", "touch", "ln", "dd", "truncate", "install", "rsync", "scp", "patch") or b == "sed" and any(a == "--in-place" or a.startswith("--in-place=") or a.startswith("-") and not a.startswith("--") and "i" in a[1:] for a in seg[i + 1:]): return None
+        if not re.match(r"^python(?:[0-9]+(?:\.[0-9]+)*)?$", b): continue
+        if (k := next((j for j in range(i + 1, len(seg)) if seg[j] == "-c"), None)) is None or k + 1 >= len(seg): continue
+        try: import ast; tree = ast.parse(seg[k + 1])
+        except Exception: return None
+        nodes = list(ast.walk(tree)); calls = [n for n in nodes if isinstance(n, ast.Call)]; mods = {a.name.split(".")[0] for n in nodes if isinstance(n, ast.Import) for a in n.names} | {n.module.split(".")[0] for n in nodes if isinstance(n, ast.ImportFrom) and n.module}
+        argv_ok = {id(n.value) for n in nodes if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, int) and isinstance(n.value, ast.Attribute) and isinstance(n.value.value, ast.Name) and n.value.value.id == "sys" and n.value.attr == "argv"}; jc = [n for n in calls if isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id == "json" and n.func.attr in ("load", "loads")]
+        if "json" not in mods or mods - {"json", "sys", "pathlib"} or any(isinstance(n, (ast.AugAssign, ast.Delete, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assert, ast.While, ast.Raise)) or isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(getattr(n, "ctx", None), (ast.Store, ast.Del)) or isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "sys" and (n.attr == "path" or n.attr in ("exit", "quit") or n.attr == "argv" and id(n) not in argv_ok) for n in nodes): return None
+        if len(jc) != 1 or any(isinstance(n, (ast.For, ast.While, ast.AsyncFor, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and any(isinstance(x, ast.Call) and ((isinstance(x.func, ast.Name) and x.func.id == "open") or (isinstance(x.func, ast.Attribute) and x.func.attr in ("load", "loads", "read", "readline", "readlines", "read_text", "read_bytes"))) for x in ast.walk(n)) for n in nodes): return None
+        op = [n for n in calls if isinstance(n.func, ast.Name) and n.func.id == "open"]
+        if any((isinstance(n.func, ast.Attribute) and (n.func.attr == "open" or n.func.attr.startswith("write") or n.func.attr in ("dump", "sum", "round", "update", "setdefault", "pop", "popitem", "clear", "exit", "quit"))) or (isinstance(n.func, ast.Name) and (n.func.id.startswith("write") or n.func.id in ("eval", "exec", "compile", "__import__", "dump", "sum", "round", "update", "setdefault", "pop", "popitem", "clear", "exit", "quit"))) or (isinstance(n.func, ast.Name) and n.func.id == "print" and any(k.arg in ("file", None) for k in n.keywords)) for n in calls): return None
+        if len(op) + sum(1 for n in calls if isinstance(n.func, ast.Attribute) and n.func.attr in ("read_text", "read_bytes")) > 1 or any(len(n.args) not in (1, 2) or any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg not in ("mode", "encoding", "errors", "newline") for k in n.keywords) or (len(n.args) == 2 and not (isinstance(n.args[1], ast.Constant) and n.args[1].value in ("r", "rb", "rt"))) or any(k.arg == "mode" and not (isinstance(k.value, ast.Constant) and k.value.value in ("r", "rb", "rt")) for k in n.keywords) for n in op): return None
+        if ("pathlib" in mods and any(not ((isinstance(n.func, ast.Name) and n.func.id in _PY_PATH_OK) or (isinstance(n.func, ast.Attribute) and n.func.attr in _PY_PATH_OK)) for n in calls)) or (not any((isinstance(n.func, ast.Name) and n.func.id == "print") or (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id == "json" and n.func.attr == "dumps") for n in calls) and not any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "sys" and n.attr == "stdout" for n in nodes)): return None
+        hit = True
+    return "python -c 纯 JSON 提取" if hit else None
 def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd): return None
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
     hits: list[tuple[str, str]] = []
     if not _HOME_ALLOW_RE.search(cmd) and (d := _home_over_limit_idle(payload)): hits.append(("home_reset_gate", d))
     if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
+    if d := _check_py_json(cmd): hits.append(("bash_py_json_gate", d))
     if "orchestration" in cmd and "worker-start" in cmd:
         try:
             nlex = shlex.shlex(re.sub(r"\\\r?\n", " ", cmd), posix=True, punctuation_chars="();<>|&\n"); nlex.whitespace = " \t\r"; nlex.whitespace_split = True; nlex.commenters = ""
