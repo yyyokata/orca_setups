@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Zero-token local workspace / Git worktree cleanup cron (dry-run by default).
+
+With --live (never --force): removes idle clean Orca Git worktrees (review TTL 24h, general 72h),
+redundant host `::workspace:` metadata (72h), prunable native worktree metadata, non-Orca
+chat-scratch detached snapshots (clean + reachable, 24h), and hides /tmp|chat-scratch zombie repos.
+Fail-safe: any orca CLI error or malformed JSON aborts before any cleanup (exit 1).
+"""
+from __future__ import annotations
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+
+
+def _load_local_profile():
+    path = os.environ.get("ORCA_LOCAL_PROFILE") or os.path.expanduser("~/.orca/local-profile.json")
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_PROFILE = _load_local_profile()
+_WC_CFG = _PROFILE.get("worktree_cleanup") if isinstance(_PROFILE.get("worktree_cleanup"), dict) else {}
+
+HOME = str(_PROFILE.get("home") or os.path.expanduser("~"))
+ORCA_ROOT = os.path.abspath(os.environ.get("ORCA_ROOT") or str(_PROFILE.get("orca_root") or os.path.join(HOME, ".orca")))
+UTILITY_BOT_DIR = os.environ.get("ORCA_UTILITY_BOT_DIR") or str(
+    _PROFILE.get("utility_bot_dir") or os.path.join(ORCA_ROOT, "bots", "utility")
+)
+WORKSPACE_ROOT = os.path.abspath(os.environ.get("WORKSPACE_ROOT") or os.path.join(HOME, "Workspace"))
+CHAT_SCRATCH = os.path.realpath(os.path.join(ORCA_ROOT, "chat-scratch"))
+BOTS_DIR = os.path.realpath(os.path.join(ORCA_ROOT, "bots"))
+
+
+def _configured_paths(key, env_key):
+    raw = os.environ.get(env_key)
+    if raw is not None:
+        parts = [p.strip() for p in raw.split(os.pathsep) if p.strip()]
+    else:
+        parts = [str(p).strip() for p in (_WC_CFG.get(key) or []) if isinstance(p, str) and p.strip()]
+    resolved = []
+    for part in parts:
+        part = os.path.expanduser(part)
+        resolved.append(os.path.abspath(part if os.path.isabs(part) else os.path.join(WORKSPACE_ROOT, part)))
+    return resolved
+
+
+MAIN_REPOS = _configured_paths("main_repos", "ORCA_WORKTREE_MAIN_REPOS")
+PERMANENT_ROOTS = list(dict.fromkeys(MAIN_REPOS + _configured_paths("permanent_roots", "ORCA_WORKTREE_PERMANENT_ROOTS")))
+DEFAULT_LOG_FILE = str(
+    _WC_CFG.get("log_file") or os.path.join(UTILITY_BOT_DIR, "memory", "archive", "cron-cleanup-worktrees.log")
+)
+DEFAULT_STATE_FILE = str(
+    _WC_CFG.get("state_file") or os.path.join(ORCA_ROOT, "state", "cron-cleanup-worktrees-state.json")
+)
+DEFAULT_LOCK_FILE = "/tmp/orca-cron-cleanup-worktrees.lock"
+LINK_FIELDS = (
+    "linkedItems",
+    "linkedIssue",
+    "linkedPR",
+    "linkedLinearIssue",
+    "linkedGitLabMR",
+    "linkedGitLabIssue",
+    "linkedWorkItem",
+    "linkedBitbucketPR",
+    "linkedAzureDevOpsPR",
+    "linkedGiteaPR",
+)
+DEV_BRANCH_RE = re.compile(r"(?:^|/)(?:feat|fix|perf|chore|ci|refactor)/", re.I)
+DEV_A2_RE = re.compile(r"(?:^|[-_/])a2(?:$|[-_/])", re.I)
+AGENT_A2_RE = re.compile(r"\[action:A2\]", re.I)
+REVIEW_AGENT_RE = re.compile(r"\[(?:action:A[134]|review:L[0-3])\]", re.I)
+_EXTRA_REVIEW_TOKENS = [
+    str(t).strip()
+    for t in (_WC_CFG.get("extra_review_seat_tokens") or [])
+    if isinstance(t, str) and t.strip()
+]
+_EXTRA_REVIEW_ALT = "|".join(re.escape(t) for t in _EXTRA_REVIEW_TOKENS)
+_EXTRA_REVIEW_TAIL = f"|{_EXTRA_REVIEW_ALT}" if _EXTRA_REVIEW_ALT else ""
+REVIEW_NAME_RE = re.compile(
+    r"(?:^|[-_/])("
+    r"a1|a3|a4|readonly|read-only|snapshot|r[1-9]-review-[a-c]|"
+    r"review-(?:a|b|c|gpt|context" + _EXTRA_REVIEW_TAIL + r")|"
+    r"verify-(?:a4|gpt" + _EXTRA_REVIEW_TAIL + r")|"
+    r"find-(?:a3|gpt" + _EXTRA_REVIEW_TAIL + r")|evidence-context|facts-a1"
+    r")(?:$|[-_/])",
+    re.I,
+)
+ACTION_KEYS = ("action1_git_worktree", "action2_workspace_metadata", "action3a_prune", "action3b_scratch_worktree", "action4_repo_hide")
+
+
+def _real(path):
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def _under(path, root):
+    p, r = _real(path), _real(root)
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+
+
+def is_protected_root(path, extra_roots=()):
+    rp = _real(path)
+    if rp == _real(WORKSPACE_ROOT) or _under(rp, BOTS_DIR):
+        return True
+    if any(_under(rp, r) for r in PERMANENT_ROOTS):
+        return True
+    return any(rp == _real(r) for r in extra_roots)
+
+
+def build_env():
+    env = dict(os.environ, HOME=os.environ.get("HOME", HOME), TZ=os.environ.get("TZ", "Asia/Shanghai"))
+    extra = [os.path.join(HOME, ".local", "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    env["PATH"] = ":".join(dict.fromkeys(extra + [p for p in env.get("PATH", "").split(":") if p]))
+    orca = env.get("ORCA_CLI_COMMAND") or os.path.join(ORCA_ROOT, "cli", "bin", "orca")
+    env["ORCA_CLI_COMMAND"] = orca if os.path.exists(orca) else "orca"
+    for key in ("ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_STRUCTURED_SESSION"):
+        env.pop(key, None)
+    return env
+
+
+def run_cmd(cmd, env, timeout=120):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return 127, "", str(exc)
+
+
+def run_json(cmd, env):
+    rc, out, err = run_cmd(cmd, env, 60)
+    if rc != 0:
+        return None, f"rc={rc}: {err.strip()[:160]}"
+    try:
+        return json.loads(out), None
+    except Exception as exc:
+        return None, f"invalid JSON: {exc}"
+
+
+def load_orca_state(orca, env):
+    calls = [
+        ("worktrees", [orca, "worktree", "list", "--limit", "100000", "--json"]),
+        ("worktrees", [orca, "worktree", "ps", "--limit", "100000", "--json"]),
+        ("repos", [orca, "repo", "list", "--json"]),
+    ]
+    out = []
+    for key, cmd in calls:
+        doc, err = run_json(cmd, env)
+        res = doc.get("result") if isinstance(doc, dict) else None
+        rows = res.get(key) if isinstance(res, dict) else None
+        total = res.get("totalCount") if isinstance(res, dict) else None
+        if not err and (not isinstance(doc, dict) or doc.get("ok") is not True):
+            err = "orca response ok!=true"
+        elif not err and not isinstance(rows, list):
+            err = f"orca response missing result.{key}"
+        elif not err and isinstance(res, dict) and res.get("truncated") is True:
+            err = "orca response truncated: truncated=true"
+        elif not err and isinstance(total, int) and total > len(rows):
+            err = f"orca response truncated: totalCount={total} rows={len(rows)}"
+        if err:
+            return None, f"{' '.join(cmd[1:3])} failed: {err}"
+        out.append(rows)
+    return out, None
+
+
+def iter_agents(ps):
+    stack = list((ps or {}).get("agents") or [])
+    while stack:
+        agent = stack.pop()
+        if isinstance(agent, dict):
+            yield agent
+            stack.extend(agent.get("children") or [])
+
+
+def effective_last_ts(wt, ps, include_dir_mtime=True):
+    vals = [wt.get("lastActivityAt"), wt.get("createdAt")]
+    if ps:
+        vals += [ps.get("lastActivityAt"), ps.get("createdAt")] + [a.get("updatedAt") for a in iter_agents(ps)]
+    if include_dir_mtime:
+        try:
+            vals.append(os.stat(wt.get("path") or "").st_mtime * 1000)
+        except OSError:
+            pass
+    return max((int(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0), default=0)
+
+
+def is_review_worktree(wt, ps, path, detached):
+    branch = str(wt.get("branch") or "").lower()
+    fields = [
+        str(v).lower()
+        for v in (wt.get("displayName"), wt.get("branch"), os.path.basename(path.rstrip("/")))
+        if v
+    ]
+    agent_texts = [str(a.get(k) or "") for a in iter_agents(ps) for k in ("taskTitle", "displayName")]
+    if DEV_BRANCH_RE.search(branch) or any(DEV_A2_RE.search(f) for f in fields) or any(AGENT_A2_RE.search(t) for t in agent_texts):
+        return False
+    if detached or any(REVIEW_AGENT_RE.search(t) for t in agent_texts):
+        return True
+    return any(
+        "review-read-only-pack" in f or "review read only pack" in f or REVIEW_NAME_RE.search(f)
+        for f in fields
+    )
+
+
+def wl_guard_reason(wt, ps):
+    p = ps or {}
+    if wt.get("isPinned") or wt.get("isActive") or p.get("isPinned") or p.get("isActive"):
+        return "pinned_or_active"
+    if p.get("status") == "working" or any(a.get("state") == "working" for a in iter_agents(ps)):
+        return "working"
+    if (p.get("liveTerminalCount") or 0) > 0 or p.get("hasAttachedPty") or (p.get("unverifiableTerminalCount") or 0) > 0:
+        return "live_terminal_or_pty"
+    if any(bool(obj.get(k)) for obj in (wt, p) for k in LINK_FIELDS):
+        return "linked_item_or_mr"
+    if wt.get("childWorktreeIds") or p.get("childWorktreeIds"):
+        return "has_child_worktrees"
+    return None
+
+
+def git_clean(path, env):
+    rc, out, _ = run_cmd(["git", "-C", path, "status", "--porcelain"], env)
+    return (sum(1 for line in out.splitlines() if line.strip()), None) if rc == 0 else (None, f"git_status_failed_rc{rc}")
+
+
+def git_unpushed_or_unreachable(path, env, detached):
+    # `--not` toggles in git rev-list, so negate all refs with a single `--not`.
+    cmd = ["git", "-C", path, "rev-list", "HEAD", "--not"] + (["--branches", "--remotes", "--tags"] if detached else ["--remotes"])
+    rc, out, _ = run_cmd(cmd + ["--count"], env)
+    cnt = int(out.strip()) if rc == 0 and out.strip().isdigit() else None
+    return cnt, (cnt is None or (detached and cnt > 0))
+
+
+def empty_summary(live, review_ttl, general_ttl, max_remove):
+    return {
+        "generated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "mode": "live" if live else "dry-run", "ok": True, "skipped_locked": False,
+        "ttl_hours": {"review": review_ttl, "general": general_ttl}, "max_remove": max_remove,
+        "actions": {k: {"planned": [], "done": [], "failed": [], "deferred_max_remove": []} for k in ACTION_KEYS},
+        "skipped_dirty": [], "skipped_unreachable_detached": [], "skipped_missing": [], "skipped_other": [],
+        "protected_paired_device": [], "protected_active_or_recent": [], "protected_reasons": {}, "errors": [],
+    }
+
+
+def mark_protected(s, path, reason, idle_h=None, source="orca_worktree", wid=None, name=None):
+    rec = {"path": path, "reason": reason, "source": source}
+    if idle_h is not None:
+        rec["idle_hours"] = round(idle_h, 2)
+    rec.update({k: v for k, v in (("id", wid), ("displayName", name)) if v})
+    s["protected_active_or_recent"].append(rec)
+
+
+def skip(s, bucket, path, **kw):
+    s[bucket].append(dict(path=path, **kw))
+
+
+def execute_action(cmd, env):
+    rc, out, err = run_cmd(cmd, env, 180)
+    if rc != 0:
+        return False, f"rc={rc}: {(err or out).strip()[:200]}"
+    try:
+        doc = json.loads(out)
+    except Exception:
+        return True, "ok"
+    if isinstance(doc, dict) and doc.get("ok") is False:
+        return False, str(doc.get("error") or "ok=false")[:200]
+    return True, "ok"
+
+
+def add_candidate(s, key, item, live, env, budget, bkey, limit):
+    act = s["actions"][key]
+    if limit and budget[bkey] >= limit:
+        act["deferred_max_remove"].append(item)
+        return
+    budget[bkey] += 1
+    act["planned"].append(item)
+    if live:
+        ok, msg = execute_action(item["cmd"], env)
+        act["done" if ok else "failed"].append(item if ok else dict(item, error=msg))
+        if not ok:
+            s["errors"].append(f"action_failed:{key}:{item.get('path')}:{msg}")
+
+
+def process_orca_worktrees(
+    s, wl, ps_by_id, repos_by_id, env, orca, now_ms, review_ttl, general_ttl, max_remove, live, budget, extra_roots
+):
+    ws_root = _real(WORKSPACE_ROOT)
+    for wt in wl:
+        if not isinstance(wt, dict):
+            continue
+        wid, path, name = str(wt.get("id") or ""), str(wt.get("path") or ""), str(wt.get("displayName") or "")
+        ps = ps_by_id.get(wid)
+        prov = (wt.get("creatorProvenance") or {}).get("kind")
+        ps_prov = ((ps or {}).get("creatorProvenance") or {}).get("kind")
+        if prov == "paired-device" or ps_prov == "paired-device":
+            s["protected_paired_device"].append({"id": wid, "path": path, "displayName": name})
+            continue
+        eff_prov = prov or ps_prov
+        is_ws_meta = "::workspace:" in wid and _real(path) == ws_root
+        if not is_ws_meta and is_protected_root(path, extra_roots):
+            reason = "main_worktree" if wt.get("isMainWorktree") else "protected_root"
+        elif wt.get("isMainWorktree"):
+            reason = "main_worktree"
+        else:
+            reason = wl_guard_reason(wt, ps)
+        if reason:
+            mark_protected(s, path, reason, wid=wid, name=name)
+            continue
+        if is_ws_meta and ps is None:
+            mark_protected(s, path, "workspace_missing_ps", source="workspace_metadata", wid=wid, name=name)
+            continue
+        last_ts = effective_last_ts(wt, ps, include_dir_mtime=False) if is_ws_meta else effective_last_ts(wt, ps)
+        if last_ts <= 0:
+            mark_protected(s, path, "unknown_last_activity", wid=wid, name=name)
+            continue
+        idle = max(0.0, (now_ms - last_ts) / 3600000.0)
+        ih = round(idle, 2)
+        if is_ws_meta:
+            if eff_prov == "host" and idle >= general_ttl:
+                item = {"id": wid, "path": path, "displayName": name, "idle_hours": ih,
+                        "cmd": [orca, "worktree", "rm", "--worktree", f"id:{wid}", "--json"]}
+                add_candidate(s, "action2_workspace_metadata", item, live, env, budget, "shared", max_remove)
+            else:
+                reason = "workspace_provenance_not_host" if eff_prov != "host" else "below_general_ttl"
+                mark_protected(s, path, reason, idle, "workspace_metadata", wid, name)
+            continue
+        if "::workspace:" in wid:
+            mark_protected(s, path, "workspace_metadata_other_path", idle, "workspace_metadata", wid, name)
+            continue
+        repo = repos_by_id.get(str(wt.get("repoId") or ""), {})
+        if repo.get("kind") != "git" or ps is None or ps.get("workspaceKind") != "git":
+            reason = "not_git_repo" if repo.get("kind") != "git" else "workspace_kind_not_git"
+            mark_protected(s, path, reason, idle, wid=wid, name=name)
+            continue
+        if idle < review_ttl:
+            mark_protected(s, path, "below_review_ttl", idle, wid=wid, name=name)
+            continue
+        if not os.path.isdir(path):
+            skip(s, "skipped_missing", path, id=wid, idle_hours=ih, source="action1")
+            continue
+        if not os.path.isfile(os.path.join(path, ".git")):
+            skip(s, "skipped_other", path, id=wid, reason="not_independent_git_worktree", idle_hours=ih)
+            continue
+        dirty_n, gerr = git_clean(path, env)
+        if gerr:
+            skip(s, "skipped_other", path, id=wid, reason=gerr, idle_hours=ih)
+            continue
+        if dirty_n:
+            skip(s, "skipped_dirty", path, id=wid, dirty_files=dirty_n, idle_hours=ih, source="action1")
+            continue
+        rc, br_out, _ = run_cmd(["git", "-C", path, "symbolic-ref", "-q", "HEAD"], env)
+        branch = br_out.strip()[len("refs/heads/"):] if rc == 0 and br_out.strip().startswith("refs/heads/") else None
+        if rc not in (0, 1) or (rc == 0 and branch is None):
+            skip(s, "skipped_other", path, id=wid, reason=f"git_symbolic_ref_failed_rc{rc}", idle_hours=ih)
+            continue
+        detached = branch is None
+        cnt, bad = git_unpushed_or_unreachable(path, env, detached)
+        if detached and bad:
+            skip(s, "skipped_unreachable_detached", path, id=wid, unreachable=cnt, idle_hours=ih, source="action1")
+            continue
+        if not detached and cnt is None:
+            skip(s, "skipped_other", path, id=wid, reason="unpushed_check_failed", idle_hours=ih)
+            continue
+        unpushed = None if detached else cnt
+        review = is_review_worktree(wt, ps, path, detached)
+        need_ttl = review_ttl if review else general_ttl
+        if idle < need_ttl:
+            mark_protected(s, path, "below_general_ttl", idle, wid=wid, name=name)
+            continue
+        delete_branch = (not detached) and unpushed == 0
+        cmd = [orca, "worktree", "rm", "--worktree", f"id:{wid}"] + (["--delete-branch"] if delete_branch else []) + ["--json"]
+        item = {"id": wid, "path": path, "displayName": name, "idle_hours": ih, "detached": detached, "branch": branch,
+                "unpushed": unpushed, "review": review, "delete_branch": delete_branch, "ttl_hours": need_ttl, "cmd": cmd}
+        add_candidate(s, "action1_git_worktree", item, live, env, budget, "shared", max_remove)
+
+
+def parse_porcelain(out):
+    entries = []
+    for block in out.strip().split("\n\n") if out.strip() else []:
+        entry = {"path": "", "detached": False, "prunable": False, "locked": False, "bare": False, "branch": None}
+        for line in block.splitlines():
+            key = line.split(" ", 1)[0]
+            if key == "worktree":
+                entry["path"] = line[9:]
+            elif key == "branch":
+                entry["branch"] = line[7:]
+            elif key in ("detached", "bare", "prunable", "locked"):
+                entry[key] = True
+        if entry["path"]:
+            entries.append(entry)
+    return entries
+
+
+def process_native_repos(s, wl_paths, env, now_ms, review_ttl, max_remove, live, budget):
+    for repo in MAIN_REPOS:
+        if not os.path.isdir(repo):
+            continue
+        rc, out, err = run_cmd(["git", "-C", repo, "worktree", "list", "--porcelain"], env)
+        if rc != 0:
+            s["errors"].append(f"native_worktree_list_failed:{repo}:rc={rc}:{err.strip()[:120]}")
+            continue
+        entries = parse_porcelain(out)
+        prunable = [e["path"] for e in entries if e["prunable"] and not e["bare"] and _real(e["path"]) != _real(repo) and not os.path.exists(e["path"])]
+        if prunable:
+            item = {"repo": repo, "paths": prunable, "cmd": ["git", "-C", repo, "worktree", "prune"]}
+            act = s["actions"]["action3a_prune"]
+            act["planned"].append(item)
+            if live:
+                ok, msg = execute_action(item["cmd"], env)
+                act["done" if ok else "failed"].append(item if ok else dict(item, error=msg))
+                if not ok:
+                    s["errors"].append(f"action_failed:action3a_prune:{repo}:{msg}")
+        for e in entries:
+            path, rp = e["path"], _real(e["path"])
+            if (e["bare"] or e["prunable"] or rp == _real(repo) or rp in wl_paths
+                    or not rp.startswith(CHAT_SCRATCH + os.sep) or not os.path.isdir(path)):
+                continue
+            if e["locked"] or not os.path.isfile(os.path.join(path, ".git")):
+                reason = "scratch_worktree_locked" if e["locked"] else "not_independent_git_worktree"
+                skip(s, "skipped_other", path, reason=reason, source="action3b")
+                continue
+            chat_id = os.path.relpath(rp, CHAT_SCRATCH).split(os.sep)[0]
+            try:
+                path_mtime = os.stat(path).st_mtime
+                git_mtime = os.stat(os.path.join(path, ".git")).st_mtime
+            except OSError:
+                skip(s, "skipped_other", path, reason="scratch_path_stat_failed", source="action3b")
+                continue
+            try:
+                parent_mtime = os.stat(os.path.dirname(path.rstrip(os.sep))).st_mtime
+                chat_mtime = os.stat(os.path.join(CHAT_SCRATCH, chat_id)).st_mtime
+            except OSError:
+                skip(s, "skipped_other", path, reason="scratch_chat_dir_missing", source="action3b")
+                continue
+            newest = max(path_mtime, git_mtime, parent_mtime, chat_mtime)
+            idle = max(0.0, (now_ms - int(newest * 1000)) / 3600000.0)
+            ih = round(idle, 2)
+            if idle < review_ttl:
+                mark_protected(s, path, "scratch_recent", idle, "scratch_worktree", name=os.path.basename(path))
+                continue
+            if not e["detached"]:
+                skip(s, "skipped_other", path, reason="scratch_not_detached", idle_hours=ih, source="action3b")
+                continue
+            dirty_n, gerr = git_clean(path, env)
+            if gerr:
+                skip(s, "skipped_other", path, reason=gerr, idle_hours=ih, source="action3b")
+                continue
+            if dirty_n:
+                skip(s, "skipped_dirty", path, dirty_files=dirty_n, idle_hours=ih, source="action3b")
+                continue
+            cnt, bad = git_unpushed_or_unreachable(path, env, True)
+            if bad:
+                skip(s, "skipped_unreachable_detached", path, unreachable=cnt, idle_hours=ih, source="action3b")
+                continue
+            item = {"repo": repo, "path": path, "chat_id": chat_id, "detached": True, "unpushed": 0, "review": True,
+                    "ttl_hours": review_ttl, "idle_hours": ih, "cmd": ["git", "-C", repo, "worktree", "remove", path]}
+            add_candidate(s, "action3b_scratch_worktree", item, live, env, budget, "shared", max_remove)
+
+
+def process_zombie_repos(
+    s, repos, wl_by_repo, ps_by_repo, env, orca, now_ms, review_ttl, max_remove, live, budget, extra_roots
+):
+    for repo in repos:
+        if not isinstance(repo, dict) or repo.get("hiddenAt"):
+            continue
+        rid, path, name = str(repo.get("id") or ""), str(repo.get("path") or ""), str(repo.get("displayName") or "")
+        rp = _real(path)
+        if not (rp.startswith("/tmp/") or rp.startswith(CHAT_SCRATCH + os.sep)) or is_protected_root(path, extra_roots):
+            continue
+        entries = {}
+        for wt in wl_by_repo.get(rid, []):
+            entries[str(wt.get("id") or "")] = {"wt": wt, "ps": None}
+        for ps in ps_by_repo.get(rid, []):
+            key = str(ps.get("worktreeId") or "")
+            entries.setdefault(key, {"wt": None, "ps": None})["ps"] = ps
+        if not entries:
+            added = repo.get("addedAt")
+            if not isinstance(added, (int, float)) or isinstance(added, bool) or added <= 0:
+                mark_protected(s, path, "repo_unknown_last_activity", source="repo", name=name)
+                continue
+            idle = max(0.0, (now_ms - int(added)) / 3600000.0)
+            if idle < review_ttl:
+                mark_protected(s, path, "repo_recent", idle, "repo", rid, name)
+                continue
+        else:
+            paired = any(((slot["wt"] or {}).get("creatorProvenance") or {}).get("kind") == "paired-device"
+                         or ((slot["ps"] or {}).get("creatorProvenance") or {}).get("kind") == "paired-device"
+                         for slot in entries.values())
+            if paired:
+                s["protected_paired_device"].append({"id": rid, "path": path, "displayName": name})
+                continue
+            blocked, min_idle = None, None
+            for slot in entries.values():
+                wt_e, ps_e = slot["wt"], slot["ps"]
+                reason = wl_guard_reason(wt_e or {}, ps_e)
+                if reason or ps_e is None:
+                    blocked = "repo_" + reason if reason else "repo_missing_ps"
+                    break
+                last_ts = effective_last_ts(wt_e or {"path": ps_e.get("path") or path}, ps_e)
+                if last_ts <= 0:
+                    blocked = "repo_unknown_last_activity"
+                    break
+                h = max(0.0, (now_ms - last_ts) / 3600000.0)
+                min_idle = h if min_idle is None else min(min_idle, h)
+            if blocked:
+                mark_protected(s, path, blocked, min_idle, "repo", rid, name)
+                continue
+            if min_idle is None or min_idle < review_ttl:
+                mark_protected(s, path, "repo_recent", min_idle, "repo", rid, name)
+                continue
+            idle = min_idle
+        item = {"id": rid, "path": path, "displayName": name, "idle_hours": round(idle, 2), "worktrees": len(entries),
+                "cmd": [orca, "repo", "hide", "--repo", f"id:{rid}", "--json"]}
+        add_candidate(s, "action4_repo_hide", item, live, env, budget, "action4", max_remove)
+
+
+def run_cleanup(args, env):
+    live = bool(args.live)
+    s = empty_summary(live, args.review_ttl_hours, args.general_ttl_hours, args.max_remove)
+    orca = env["ORCA_CLI_COMMAND"]
+    loaded, err = load_orca_state(orca, env)
+    if err:
+        s["ok"] = False
+        s["errors"].append(err)
+        return s
+    wl, ps_rows, repos = loaded
+    ps_by_id = {str(p.get("worktreeId")): p for p in ps_rows if isinstance(p, dict)}
+    repos_by_id = {str(r.get("id")): r for r in repos if isinstance(r, dict)}
+    wl_by_repo, ps_by_repo = {}, {}
+    for wt in wl:
+        if isinstance(wt, dict):
+            wl_by_repo.setdefault(str(wt.get("repoId") or ""), []).append(wt)
+    for ps in ps_rows:
+        if isinstance(ps, dict):
+            ps_by_repo.setdefault(str(ps.get("repoId") or ""), []).append(ps)
+    extra_roots = []
+    for repo in repos:
+        if not isinstance(repo, dict):
+            continue
+        repo_path = str(repo.get("path") or "")
+        if not repo_path:
+            continue
+        real = _real(repo_path)
+        if real == CHAT_SCRATCH or real.startswith("/tmp/") or real.startswith(CHAT_SCRATCH + os.sep):
+            continue
+        extra_roots.append(real)
+    extra_roots = list(dict.fromkeys(extra_roots))
+    now_ms, budget = int(time.time() * 1000), {"shared": 0, "action4": 0}
+    process_orca_worktrees(
+        s, wl, ps_by_id, repos_by_id, env, orca, now_ms,
+        args.review_ttl_hours, args.general_ttl_hours, args.max_remove, live, budget, extra_roots,
+    )
+    wl_paths = {_real(str(w.get("path") or "")) for w in wl if isinstance(w, dict)}
+    process_native_repos(s, wl_paths, env, now_ms, args.review_ttl_hours, args.max_remove, live, budget)
+    process_zombie_repos(
+        s, repos, wl_by_repo, ps_by_repo, env, orca, now_ms,
+        args.review_ttl_hours, args.max_remove, live, budget, extra_roots,
+    )
+    s["ok"] = not s["errors"]
+    s["protected_reasons"] = dict(sorted(Counter(r["reason"] for r in s["protected_active_or_recent"]).items()))
+    return s
+
+
+def has_activity(s):
+    if any(v for a in s["actions"].values() for v in a.values()):
+        return True
+    return any(s[k] for k in ("skipped_dirty", "skipped_unreachable_detached", "skipped_missing", "skipped_other"))
+
+
+def format_line(s):
+    short = {"action1_git_worktree": "act1", "action2_workspace_metadata": "act2", "action3a_prune": "act3a",
+             "action3b_scratch_worktree": "act3b", "action4_repo_hide": "act4"}
+    parts = [f"[{s['generated_at']}] [cron_cleanup_worktrees] mode={s['mode']} ok={str(s['ok']).lower()}",
+             f"locked={str(s['skipped_locked']).lower()}"]
+    for key, label in short.items():
+        act = (s.get("actions") or {}).get(key) or {}
+        counts = "/".join(f"{k[:4]}{len(act.get(k) or [])}" for k in ("planned", "done", "failed", "deferred_max_remove"))
+        parts.append(label + "=" + counts)
+    parts += [f"{k}={len(s.get(k) or [])}" for k in ("skipped_dirty", "skipped_unreachable_detached", "skipped_missing", "skipped_other", "protected_active_or_recent", "protected_paired_device")]
+    if s.get("errors"):
+        parts.append(f"errors={len(s['errors'])}")
+    return " ".join(parts)
+
+
+def append_log(path, line):
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line.rstrip("\n") + "\n")
+    except OSError:
+        pass
+
+
+def write_state_atomic(path, obj):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cron-cleanup-worktrees.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview only (default)")
+    mode.add_argument("--live", action="store_true", help="Execute cleanup")
+    ap.add_argument("--review-ttl-hours", type=float, default=24.0)
+    ap.add_argument("--general-ttl-hours", type=float, default=72.0)
+    ap.add_argument("--max-remove", type=int, default=200, help="Max removals per group (0 = unlimited)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--log-file", default=DEFAULT_LOG_FILE)
+    ap.add_argument("--state-file", default=DEFAULT_STATE_FILE)
+    ap.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
+    args = ap.parse_args()
+    if args.review_ttl_hours < 0 or args.general_ttl_hours < args.review_ttl_hours or args.max_remove < 0:
+        ap.error("TTL hours must be >= 0, general >= review, and --max-remove >= 0")
+    live, env = bool(args.live), build_env()
+    os.makedirs(os.path.dirname(args.lock_file) or "/tmp", exist_ok=True)
+    with open(args.lock_file, "a+", encoding="utf-8") as lock_fp:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            s = empty_summary(live, args.review_ttl_hours, args.general_ttl_hours, args.max_remove)
+            s["skipped_locked"] = True
+            line = format_line(s)
+            print(json.dumps(s, ensure_ascii=False, indent=2) if args.json else line)
+            if live:
+                append_log(args.log_file, line)
+            return 0
+        try:
+            s = run_cleanup(args, env)
+        except Exception as exc:
+            s = empty_summary(live, args.review_ttl_hours, args.general_ttl_hours, args.max_remove)
+            s["ok"] = False
+            s["errors"].append(f"fatal: {exc}")
+        if live:
+            try:
+                write_state_atomic(args.state_file, s)
+            except Exception as exc:
+                s["ok"] = False
+                s["errors"].append(f"state_write_failed: {exc}")
+        line = format_line(s)
+        if args.json:
+            print(json.dumps(s, ensure_ascii=False, indent=2))
+        elif has_activity(s) or not live or not s["ok"]:
+            print(line)
+        if live and (has_activity(s) or not s["ok"]):
+            append_log(args.log_file, line)
+        return 0 if s["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
