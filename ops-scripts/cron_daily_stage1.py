@@ -313,6 +313,12 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None = No
             except Exception as exc:
                 summary.update(ok=False)
                 summary["errors"].append(f"appendix_write_failed: {exc}")
+    ledger_script = os.environ.get("IMPROVEMENT_LEDGER_SCRIPT") or os.path.join(ORCA_ROOT, "bots", "shared-rules", "improvement_ledger.py")
+    ledger_json = os.environ.get("IMPROVEMENT_LEDGER_JSON") or os.path.join(ORCA_ROOT, "state", "improvement_ledger.json")
+    if os.path.isfile(ledger_script) and os.path.isfile(ledger_json):
+        rc_l, out_l, err_l = run_cmd([sys.executable, ledger_script, "render"], timeout=15, env=env)
+        if rc_l != 0:
+            summary["warnings"].append(f"improvement_ledger_render_failed: rc={rc_l}: {(err_l or out_l).strip()[:200]}")
     orca_bin = get_orca_bin(env)
     subject = f"{date_str} 每日复盘事实征集 [Stage1]"
     for bot in TARGET_BOTS:

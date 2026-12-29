@@ -5,7 +5,7 @@
 ## 一、工程防死锁与交付硬门禁
 
 1. **Ready 前冲突实检**：任何 MR 转 Ready 前必须实时校验 `checkNoConflict == true`。
-2. **终态禁轮询与无关既有单测崩溃处置**：原生 CI 或外部任务进入 `failed` / `cancelled` / `timeout` 终态，或 `checkNoConflict == false`，**严禁再建 `--once` 定时回读**；必须在「授权内立即续修 / 无 rebase 重放对齐（`git reset --hard` + `git cherry-pick`）」或「超界立刻回告上游」二选一退出，禁静默空转或退回 Planned。若确认失败源于**与本 MR 无关的仓内既有单测/CI 崩溃**，**本 MR 正常推进、不扩修范围、不因此阻塞评审**，并**单独开只读溯源任务**查清引入提交、作者/MR 与崩溃根因汇报 Owner 决定后续处置。
+2. **终态禁轮询、送审前 CI 全绿硬门禁与无关失败处置**：原生 CI 或外部任务进入 `failed` / `cancelled` / `timeout` 终态，或 `checkNoConflict == false`，**严禁再建 `--once` 定时回读**；必须在「授权内立即续修 / 无 rebase 重放对齐（`git reset --hard` + `git cherry-pick`）」或「超界立刻回告上游」二选一退出，禁静默空转或退回 Planned。**送审人类 Reviewer 的正式 Ready / fix MR 必须先自身原生 CI 全绿，严禁挂着红灯送审或反问 Owner 是否重跑**：遇到疑似无关偶发/flaky 失败（如 GPU/NCCL 偶发崩溃或平台抖动），**立即免请示执行 `cli-tool pipeline pipeline-run retry --run-id <id> --yes`（`from-failure` 仅重跑失败 job）并挂 0-Token `ci_watch` 刷绿**；**仅当重试后仍稳定复现**且确认为与本 MR 无关的仓内既有崩溃时，才保留证据边界、不扩修范围，并**单独开只读溯源任务**查清引入提交、作者/MR 与根因汇报 Owner 决定后续处置。
 3. **同态 3 次熔断**：即便仍处 `running`/排队态，同一提交连续 **3 次**回读无实质进展，强制停止续建定时器并升级上报。
 4. **CI 0-Token 观察器取代定时轮询 & 共享 MR+Item 增量台账**：授权推送后一律用 `~/.orca/bots/shared-rules/ci_watch.py add --repo <owner/repo> --mr <n> --sha <sha> --item <id> --bot <Lead|Planner>` 登记本地 0-Token 巡检（`crontab` 每 8 分钟静默查 `cli-tool ci-platform/pipeline`，排队/正常跑 **0 Token 不唤醒**，仅全绿无冲突/失败/冲突/假 running/超 5h 时一次性唤醒并摘除）；**严禁再为常规 CI 等待创建 30m `--once` Orca 定时轮询**。单点小提交若无 CI 仅回读 1 次状态简报。同次 8 分钟 `ci_watch.py poll --live` 释锁后顺带触发 `~/.orca/bots/shared-rules/mr_ledger.py sync --incremental`（纯 stdlib SQLite WAL，维护 `~/.orca/state/mr_item_ledger.sqlite`；全队只读查询用 `mr_ledger.py query|render [--repo ...] [--mr ...] [--items] [--unacked] [--json|--md]`；Owner 已表态/拍板事项用 `mr_ledger.py ack --repo <r> --mr <n> [--sha <sha>] --note '...'` 或 `ack --item <id> --note '...'` 写入 `owner_ack_sha`/`decided_note`，供播报与巡检物理过滤已决事项，SHA 变动自动重新浮出）。
 5. **跨 Bot 派单带 2～3h SLA 自检**：跨 Bot 派发项目/整改单同步挂 1 次 2～3h 超时自检（收到有效回执即取消）；Planner后台 `:55` 健康度巡检先跑 `detect_stalled_loops.py` 解锁内部假等待，与 `:00` 整点播报彻底解耦。
@@ -23,7 +23,7 @@
 
 | 外部动作 | 是否需逐次请示 | 生效条件与红线 |
 |---|---|---|
-| **已授权个人开发/修复分支更新与转 Ready** | **免逐次请示** | 仅限已获授权的个人任务分支（绝不含 `main`/`master`/他人分支）；留本地旧提交备份 + `--force-with-lease=<ref>:<sha>` 推送、同步 MR 描述并触发 CI；审查收敛 + 原生 CI 全绿 + 实核 `checkNoConflict == true` 后直转 Ready，**完成后一律回传 `Planner` 统一收口送审**（严禁 `Lead`/Worker 自行发IM）。 |
+| **已授权个人开发/修复分支更新、CI 重试与转 Ready** | **免逐次请示** | 仅限已获授权的个人任务分支（绝不含 `main`/`master`/他人分支）；留本地旧提交备份 + `--force-with-lease=<ref>:<sha>` 推送、同步 MR 描述并触发 CI；遇偶发红灯直接 `cli-tool pipeline pipeline-run retry --run-id <id> --yes`（`from-failure`）刷绿（已授权 DEV 构建遇纯平台偶发网络/拉代码故障亦同提交免请示补发一次，再败则停报）；审查收敛 + 原生 CI 全绿 + 实核 `checkNoConflict == true` 后直转 Ready，**完成后一律回传 `Planner` 统一收口送审**（严禁 `Lead`/Worker 自行发IM）。 |
 | **`org-a/project-a` Ready MR 普通评审评论** | **免逐次请示** | 按 Issue #21 v1.0 协议执行：统一 Agent 前缀、同 SHA 去重、≤3 轮；**严禁自动 Approve / Merge**；开放讨论单与 Issue 认领仍须先经 Owner 确认。其余仓库评审一律先私下给 Owner 可定位表格。 |
 | **IM代发通知（`notify-cli`）** | **仅 `Planner` 有权** | **全队仅 `Planner` 拥有对外发IM（`notify-cli`）权限**；`Lead`、`Utility` 及一切 Worker **严禁调用 `notify-cli` 外发任何消息**，MR 完成后一律回传 `Planner` 收口。`Planner` 外发须带 `[Agent: Planner（代Owner发送）]`，仅发给 Owner 明确指定的同事（`org-a/torch` `inference/` 固定找**Reviewer A** `reviewer.a`、**Reviewer B** `reviewer.b`；严禁按 ci-platform `AutoInviteReviewers` / `OWNERS` 自动抽选名单外发）；与 Owner 在「project-a team group」群对话免逐次请示；`chat-cli` 仅只读。 |
 | **公开分享仓 `yyyokata/orca_setups` 同步** | **免逐次请示**（仅 `Utility`） | 仅脱敏同步协作策略/工具配置；保持独立个人身份 `yyyokata <maintainer@example.invalid>`，不含IM/内网/敏感信息，提交推送前必过 `audit-public-safety.py`（`exit=0`），禁 force-push。 |
