@@ -11,8 +11,13 @@ Features:
       2) G1-G4 promotion thresholds reached (deduplicated against patrol: tags)
       3) primary-pool 4h spend > $15/4h
       4) Observation window expired (>= 2026-12-29 22:00 CST)
+      5) A1 0-Token breaker (review_launch/a1_dpsk_prep telemetry, independent of
+         observation-window expiry): 4h calls>=5 & fallback>20%, or >=2 same-day
+         fallback timeouts with timeout>=90s
   - Sends ONE concise structured alert to utility Home ONLY when >=1 canary redline hits;
     otherwise logs silently to memory/archive/cron-canary.log and exits 0 (0 Token).
+  - Keyed alerts (observation expiry + A1 breaker) are deduplicated only after a
+    successful real send; failed sends leave state untouched so the next run retries.
 """
 
 from __future__ import annotations
@@ -70,6 +75,32 @@ SPEND_LABEL = str(_CFG.get("spend_label") or "primary-pool")
 LOG_METRIC_LABEL = str(_CFG.get("log_metric_label") or "primary_pool_4h")
 CALIBRATE_ARGS = list(_CFG.get("calibrate_args") if isinstance(_CFG.get("calibrate_args"), list) else ["--verbose"])
 ORCA_FROM_HANDLE = "cron-canary-gate"
+BACKGROUND_SENDER = "orca:background-tasks"
+ORCA_CALLER_IDENTITY_ENV_KEYS = frozenset({
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_SESSION_ID",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_AGENT_PANE",
+    "ORCA_PANE_KEY",
+    "ORCA_AGENT_LAUNCH",
+    "ORCA_AGENT_LAUNCH_TOKEN",
+    "ORCA_AGENT_SESSION_TOOL_TOKEN",
+    "ORCA_SHARED_TOOL_PROCESS_PROVIDER",
+    "HERMES_SESSION_ID",
+    "HERMES_SESSION_CHAT_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_BOT_TOOLS_TOKEN",
+    "ORCA_CHAT_SCRATCH_DIR",
+    "CLAUDECODE",
+})
+ORCA_CALLER_IDENTITY_ENV_PREFIXES = ("CLAUDE_CODE_",)
+A1_COMPONENT = "review_launch"
+A1_ACTION = "a1_dpsk_prep"
+A1_MIN_CALLS = 5
+A1_MAX_FALLBACK_RATIO = 0.20
+A1_TIMEOUT_MIN_SEC = 90.0
+A1_TIMEOUT90_MIN_COUNT = 2
+A1_ELIGIBLE_STATUSES = frozenset({"ok", "shadow", "fallback"})
 
 CST = dt.timezone(dt.timedelta(hours=8))
 
@@ -84,6 +115,28 @@ def _parse_obs_end(raw: str | None) -> dt.datetime | None:
 
 
 OBS_END_CST = _parse_obs_end(_CFG.get("obs_end") or os.environ.get("CANARY_OBS_END"))
+
+
+
+def _parse_window_hours(args: list[Any]) -> float:
+    hours = 4.0
+    for i, arg in enumerate(args):
+        val: Any = None
+        if arg == "--hours" and i + 1 < len(args):
+            val = args[i + 1]
+        elif isinstance(arg, str) and arg.startswith("--hours="):
+            val = arg.split("=", 1)[1]
+        if val is not None:
+            try:
+                parsed = float(val)
+                if parsed > 0:
+                    hours = parsed
+            except (TypeError, ValueError):
+                pass
+    return hours
+
+
+A1_WINDOW_HOURS = _parse_window_hours(CALIBRATE_ARGS)
 
 CACHE_HIT_MIN_PCT = 90.0
 CACHE_HIT_MIN_CALLS = 50
@@ -145,12 +198,7 @@ def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
     env["ORCA_CLI_COMMAND"] = orca_bin
     if strip_session_id:
         for key in list(env.keys()):
-            if key in {
-                "ORCA_AGENT_SESSION_ID",
-                "ORCA_TERMINAL_HANDLE",
-                "ORCA_STRUCTURED_SESSION",
-                "ORCA_BOT_TOOLS_TOKEN",
-            } or key.startswith("CLAUDE_CODE_"):
+            if key in ORCA_CALLER_IDENTITY_ENV_KEYS or key.startswith(ORCA_CALLER_IDENTITY_ENV_PREFIXES):
                 env.pop(key, None)
     return env
 
@@ -308,12 +356,171 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
     return parsed
 
 
+def _parse_telemetry_ts(raw: Any) -> dt.datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=CST)
+    return parsed.astimezone(CST)
+
+
+def _a1_timeout_threshold_sec(rec: dict[str, Any]) -> float | None:
+    reason = str(rec.get("reason") or "")
+    match = re.search(r"timeout\s*>\s*([0-9]+(?:\.[0-9]+)?)\s*s", reason, re.I)
+    if match:
+        return float(match.group(1))
+    if "timeout" in reason.lower():
+        try:
+            return float(rec.get("duration_sec"))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def evaluate_a1_breaker(
+    now_cst: dt.datetime,
+    *,
+    telemetry_path: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate A1 fallback breaker from review_launch/a1_dpsk_prep telemetry.
+
+    Window semantics match calibrate_canary.py's 4h lookback (bounded at now):
+    records with cutoff <= ts <= now. `skip` rows are gating decisions, not A1
+    calls, so the fallback ratio denominator counts ok/shadow/fallback only.
+    Same-day timeout>=90s counts fallback rows on now's CST calendar date.
+    """
+    now = now_cst if now_cst.tzinfo is not None else now_cst.replace(tzinfo=CST)
+    now = now.astimezone(CST)
+    path = telemetry_path or os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl")
+    cutoff = now - dt.timedelta(hours=A1_WINDOW_HOURS)
+    out: dict[str, Any] = {
+        "present": os.path.isfile(path),
+        "path": path,
+        "windowHours": A1_WINDOW_HOURS,
+        "windowStart": cutoff.isoformat(timespec="seconds"),
+        "windowEnd": now.isoformat(timespec="seconds"),
+        "day": now.strftime("%Y-%m-%d"),
+        "windowCalls": 0,
+        "windowFallback": 0,
+        "fallbackRatio": 0.0,
+        "windowStatuses": {"ok": 0, "shadow": 0, "fallback": 0},
+        "windowFallbackEvents": [],
+        "dayTimeout90": 0,
+        "dayTimeout90Events": [],
+        "parseErrors": 0,
+    }
+    if not out["present"]:
+        return out
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    out["parseErrors"] += 1
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("component") != A1_COMPONENT or rec.get("action") != A1_ACTION:
+                    continue
+                ts = _parse_telemetry_ts(rec.get("ts"))
+                if ts is None or ts > now:
+                    continue
+                status = str(rec.get("status") or "").strip().lower()
+                if cutoff <= ts and status in A1_ELIGIBLE_STATUSES:
+                    out["windowStatuses"][status] = out["windowStatuses"].get(status, 0) + 1
+                    out["windowCalls"] += 1
+                    if status == "fallback":
+                        out["windowFallback"] += 1
+                        out["windowFallbackEvents"].append({
+                            "ts": ts.isoformat(timespec="seconds"),
+                            "reason": str(rec.get("reason") or ""),
+                            "duration_sec": rec.get("duration_sec"),
+                        })
+                if status == "fallback" and ts.strftime("%Y-%m-%d") == out["day"]:
+                    timeout_sec = _a1_timeout_threshold_sec(rec)
+                    if timeout_sec is not None and timeout_sec >= A1_TIMEOUT_MIN_SEC:
+                        out["dayTimeout90"] += 1
+                        out["dayTimeout90Events"].append({
+                            "ts": ts.isoformat(timespec="seconds"),
+                            "reason": str(rec.get("reason") or ""),
+                            "duration_sec": rec.get("duration_sec"),
+                            "timeout_sec": timeout_sec,
+                        })
+    except Exception as exc:
+        out["error"] = str(exc)
+        return out
+    if out["windowCalls"]:
+        out["fallbackRatio"] = out["windowFallback"] / out["windowCalls"]
+    return out
+
+
+def evaluate_a1_triggers(
+    a1_metrics: dict[str, Any] | None,
+    *,
+    now_cst: dt.datetime,
+) -> list[dict[str, str]]:
+    if not isinstance(a1_metrics, dict):
+        return []
+    triggers: list[dict[str, str]] = []
+    day = str(a1_metrics.get("day") or now_cst.strftime("%Y-%m-%d"))
+    calls = int(a1_metrics.get("windowCalls") or 0)
+    fallback = int(a1_metrics.get("windowFallback") or 0)
+    ratio = float(a1_metrics.get("fallbackRatio") or 0.0)
+    if calls >= A1_MIN_CALLS and ratio > A1_MAX_FALLBACK_RATIO:
+        events = ", ".join(
+            f"{e.get('ts')} {e.get('reason')}"
+            for e in (a1_metrics.get("windowFallbackEvents") or [])
+        )
+        triggers.append({
+            "category": "a1_fallback_ratio",
+            "key": f"a1_fallback_ratio:{day}",
+            "detail": (
+                f"A1 fallback 率超红线：近{A1_WINDOW_HOURS:g}h calls={calls}，"
+                f"fallback={fallback}（{ratio * 100:.1f}% > {A1_MAX_FALLBACK_RATIO * 100:.0f}%，"
+                f"阈值 calls>={A1_MIN_CALLS}）"
+                + (f"；事件：{events}" if events else "")
+            ),
+        })
+    day_timeout90 = int(a1_metrics.get("dayTimeout90") or 0)
+    if day_timeout90 >= A1_TIMEOUT90_MIN_COUNT:
+        events = ", ".join(
+            f"{e.get('ts')} {e.get('reason')}"
+            for e in (a1_metrics.get("dayTimeout90Events") or [])
+        )
+        triggers.append({
+            "category": "a1_timeout_90s",
+            "key": f"a1_timeout_90s:{day}",
+            "detail": (
+                f"A1 当日 timeout>={A1_TIMEOUT_MIN_SEC:g}s 达 {day_timeout90} 次"
+                f"（阈值 >={A1_TIMEOUT90_MIN_COUNT}，日期 {day}）"
+                + (f"；事件：{events}" if events else "")
+            ),
+        })
+    return triggers
+
+
 def evaluate_canary_redlines(
     metrics: dict[str, Any],
     *,
     now_cst: dt.datetime,
+    a1_metrics: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Evaluate the 4 canary alert categories and return structured trigger list."""
+    """Evaluate the 4 canary alert categories + permanent A1 breaker triggers."""
+    if now_cst.tzinfo is None:
+        now_cst = now_cst.replace(tzinfo=CST)
+    else:
+        now_cst = now_cst.astimezone(CST)
     triggers: list[dict[str, str]] = []
 
     calls = int(metrics.get("windowCalls") or 0)
@@ -377,6 +584,7 @@ def evaluate_canary_redlines(
         triggers.append(
             {
                 "category": "observation_window_ended",
+                "key": f"observation_window_ended:{OBS_END_CST.strftime('%Y-%m-%d %H:%M:%S')}",
                 "detail": (
                     f"72h 初期高频灰度观察期已届满（当前 {now_cst.strftime('%Y-%m-%d %H:%M CST')} "
                     f">= {OBS_END_CST.strftime('%Y-%m-%d %H:%M CST')}），建议停用每4小时校正并完全并入每日 23:30 KPI 日报。"
@@ -384,72 +592,99 @@ def evaluate_canary_redlines(
             }
         )
 
+    triggers.extend(evaluate_a1_triggers(a1_metrics, now_cst=now_cst))
     return triggers
 
 
 def format_canary_alert_body(
-    metrics: dict[str, Any],
+    metrics: dict[str, Any] | None,
     triggers: list[dict[str, str]],
     now_str: str,
+    *,
+    a1_metrics: dict[str, Any] | None = None,
 ) -> str:
-    primary_str = f"${metrics[METRIC_KEY]:.2f}" if metrics.get(METRIC_KEY) is not None else "N/A"
-    lines = [
-        f"来源：`{SOURCE_TAG}` · 时间：{now_str} CST",
-        f"近 4h 概览：calls={metrics['windowCalls']} · cache_hit={metrics['overallHitPct']:.2f}% · {SPEND_LABEL}={primary_str}",
-        "",
-        "命中红线：",
-    ]
+    lines = [f"来源：`{SOURCE_TAG}` · 时间：{now_str} CST"]
+    if isinstance(metrics, dict):
+        primary_str = f"${metrics[METRIC_KEY]:.2f}" if metrics.get(METRIC_KEY) is not None else "N/A"
+        lines.append(
+            f"近 4h 概览：calls={metrics.get('windowCalls', 0)} · "
+            f"cache_hit={float(metrics.get('overallHitPct') or 0.0):.2f}% · {SPEND_LABEL}={primary_str}"
+        )
+    else:
+        lines.append("近 4h 概览：不可用（calibrate_canary 执行/解析失败，见错误日志）")
+    lines.extend(["", "命中红线："])
     for t in triggers:
         lines.append(f"- [{t['category']}] {t['detail']}")
 
-    if metrics.get("models"):
-        lines.append("")
-        lines.append("近 4h 模型×effort Top 概览：")
-        for m in metrics["models"][:6]:
-            lines.append(
-                f"- {m['model']} [{m['effort']}]: calls={m['calls']} err={m['err']} "
-                f"({m['errPct']}%) hit={m['hitPct']}% ttft_p50={m['ttftP50']}s"
-            )
+    if isinstance(metrics, dict):
+        if metrics.get("models"):
+            lines.append("")
+            lines.append("近 4h 模型×effort Top 概览：")
+            for m in metrics["models"][:6]:
+                lines.append(
+                    f"- {m['model']} [{m['effort']}]: calls={m['calls']} err={m['err']} "
+                    f"({m['errPct']}%) hit={m['hitPct']}% ttft_p50={m['ttftP50']}s"
+                )
 
-    if metrics.get("buckets"):
+        if metrics.get("buckets"):
+            lines.append("")
+            lines.append("灰度桶去重样本：")
+            for b in sorted(metrics["buckets"]):
+                info = metrics["buckets"][b]
+                arm_str = ", ".join(f"{k}={v}" for k, v in sorted(info["arms"].items()))
+                lines.append(f"- {b}: total={info['total']} ({arm_str})")
+
+    if isinstance(a1_metrics, dict):
         lines.append("")
-        lines.append("灰度桶去重样本：")
-        for b in sorted(metrics["buckets"]):
-            info = metrics["buckets"][b]
-            arm_str = ", ".join(f"{k}={v}" for k, v in sorted(info["arms"].items()))
-            lines.append(f"- {b}: total={info['total']} ({arm_str})")
+        lines.append(
+            f"A1 0-Token 熔断观测（component={A1_COMPONENT} action={A1_ACTION}，"
+            f"近 {a1_metrics.get('windowHours', A1_WINDOW_HOURS):g}h @ {a1_metrics.get('day', now_str[:10])}）："
+        )
+        if not a1_metrics.get("present"):
+            lines.append(f"- telemetry 不存在或不可读：{a1_metrics.get('path', 'N/A')}")
+        else:
+            calls = int(a1_metrics.get("windowCalls") or 0)
+            fallback = int(a1_metrics.get("windowFallback") or 0)
+            ratio = float(a1_metrics.get("fallbackRatio") or 0.0)
+            lines.append(
+                f"- 近窗 calls={calls} fallback={fallback}（{ratio * 100:.1f}%），"
+                f"阈值 calls>={A1_MIN_CALLS} 且 fallback>{A1_MAX_FALLBACK_RATIO * 100:.0f}%"
+            )
+            lines.append(
+                f"- 当日 timeout>={A1_TIMEOUT_MIN_SEC:g}s：{int(a1_metrics.get('dayTimeout90') or 0)} 次"
+                f"（阈值 >={A1_TIMEOUT90_MIN_COUNT}）"
+            )
+            if a1_metrics.get("error"):
+                lines.append(f"- telemetry 读取异常：{a1_metrics['error']}")
 
     lines.append("")
     lines.append("本告警由 0-Token cron 门控脚本触发（严格只读，未修改任何配置/代码），请核查并向 Owner 简明汇报建议动作。")
     return "\n".join(lines).strip() + "\n"
 
 
-def _resolve_bot_home_handle(
-    orca_bin: str,
-    bot_name: str,
-    *,
-    env: dict[str, str],
-    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
-) -> str:
-    rc, out, _ = cmd_runner([orca_bin, "bot", "chats", "--bot", bot_name, "--json"], timeout=20, env=env)
-    if rc != 0 or not (out or "").strip():
-        return ""
+def _validate_send_receipt(rc: int, out: str, err: str) -> tuple[bool, str]:
+    if rc != 0:
+        return False, f"rc={rc}: {(err or out).strip()[:300]}"
     try:
-        parsed = json.loads(out)
-        chats = (parsed.get("result") or {}).get("chats") if isinstance(parsed, dict) else None
-        if not isinstance(chats, list):
-            chats = parsed.get("chats") if isinstance(parsed, dict) else []
-        for ch in chats or []:
-            if isinstance(ch, dict) and ch.get("home") is True and not ch.get("closed"):
-                cid = str(ch.get("id") or "").strip()
-                if cid:
-                    return f"orca_session_id:{cid}"
+        parsed = json.loads(out) if out and out.strip() else None
     except Exception:
-        pass
-    return ""
-
-
-ALERT_SENDER_BOT = str(_BOTS_MAP.get("planner") or "planner")
+        return False, f"invalid JSON output: {(out or '').strip()[:200]}"
+    if not isinstance(parsed, dict):
+        return False, f"missing JSON object output: {(out or '').strip()[:200]}"
+    if parsed.get("ok") is not True:
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            err_msg = f"{err_obj.get('code') or ''}: {err_obj.get('message') or ''}".strip(": ")
+        else:
+            err_msg = str(err_obj or parsed)
+        return False, f"not ok: {err_msg[:300]}"
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return False, "missing result object"
+    message_id = result.get("messageId")
+    if not isinstance(message_id, str) or not message_id.strip():
+        return False, "missing result.messageId"
+    return True, f"messageId={message_id.strip()}"
 
 
 def send_handoff(
@@ -462,11 +697,7 @@ def send_handoff(
     env: dict[str, str],
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> tuple[bool, str]:
-    """Send a wake-capable red-line handoff using a real live sender Home handle (no virtual --from)."""
-    del new_chat
-    from_handle = _resolve_bot_home_handle(orca_bin, ALERT_SENDER_BOT, env=env, cmd_runner=cmd_runner)
-    if not from_handle:
-        return False, f"cannot resolve real sender home handle for {ALERT_SENDER_BOT}; refusing virtual --from handoff"
+    """Send a wake-capable red-line handoff via external-cron background sender."""
     tagged_subject = subject if subject.startswith(f"[{ORCA_FROM_HANDLE}]") else f"[{ORCA_FROM_HANDLE}] {subject}"
     fd, tmp_path = tempfile.mkstemp(prefix="orca_canary_alert_", suffix=".md")
     try:
@@ -474,26 +705,59 @@ def send_handoff(
             f.write(body)
         cmd = [
             orca_bin, "orchestration", "send",
-            "--from", from_handle,
+            "--from", BACKGROUND_SENDER,
             "--to", to_addr,
             "--type", "handoff",
             "--subject", tagged_subject,
             "--body-file", tmp_path,
             "--json",
         ]
+        if new_chat:
+            cmd.extend(["--chat", "new"])
         rc, out, err = cmd_runner(cmd, timeout=30, env=env)
-        if rc != 0:
-            return False, f"rc={rc}: {(err or out).strip()[:300]}"
-        try:
-            parsed = json.loads(out) if out and out.strip() else None
-        except Exception:
-            parsed = None
-        if isinstance(parsed, dict) and parsed.get("ok") is False:
-            return False, f"ok=false: {json.dumps(parsed, ensure_ascii=False)[:300]}"
-        return True, out.strip()[:300]
+        return _validate_send_receipt(rc, out, err)
     finally:
         try:
             os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def get_state_path() -> str:
+    env_path = os.environ.get("ORCA_CANARY_GATE_STATE")
+    if env_path:
+        return env_path
+    cfg_path = _CFG.get("state_file")
+    if cfg_path:
+        return str(cfg_path)
+    return os.path.join(ORCA_ROOT, "state", "cron_canary_gate_state.json")
+
+
+def _load_gate_state(path: str) -> dict[str, Any]:
+    try:
+        if not os.path.exists(path):
+            return {"version": 1, "sent": {}}
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        sent = data.get("sent") if isinstance(data, dict) else None
+        return {"version": 1, "sent": dict(sent) if isinstance(sent, dict) else {}}
+    except Exception:
+        return {"version": 1, "sent": {}}
+
+
+def _write_gate_state(path: str, sent: dict[str, Any]) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cron_canary_gate_state_", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "sent": sent}, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
         except OSError:
             pass
 
@@ -508,7 +772,11 @@ def execute_canary_gate(
     run_env = env if env is not None else build_cron_env(strip_session_id=True)
     orca_bin = get_orca_bin(run_env)
     now_dt = now_cst if now_cst is not None else dt.datetime.now(tz=CST)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=CST)
+    now_dt = now_dt.astimezone(CST)
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    state_path = get_state_path()
 
     summary: dict[str, Any] = {
         "ok": True,
@@ -516,48 +784,83 @@ def execute_canary_gate(
         "timestamp": now_str,
         "source": SOURCE_TAG,
         "canaryTriggers": [],
+        "a1Triggers": [],
+        "pendingTriggers": [],
+        "suppressedTriggerKeys": [],
+        "a1Metrics": None,
+        "statePath": state_path,
+        "stateUpdated": False,
         "canaryAlertSent": False,
         "canaryAlertPreview": None,
         "metrics": None,
         "errors": [],
     }
 
-    # 1. Run calibrate_canary.py
+    # Evaluate the permanent A1 breaker first; it must still run after obs window expiry
+    # and even if calibrate_canary fails.
+    a1_metrics = evaluate_a1_breaker(now_dt)
+    summary["a1Metrics"] = a1_metrics
+
     rc_c, out_c, err_c = cmd_runner([sys.executable, CALIBRATE_SCRIPT, *CALIBRATE_ARGS], timeout=90, env=run_env)
+    metrics: dict[str, Any] | None = None
     if rc_c != 0:
         summary["ok"] = False
         summary["errors"].append(
             f"calibrate_canary failed (rc={rc_c}): {(err_c or out_c).strip()[:300]}"
         )
-        return summary
+    else:
+        try:
+            metrics = parse_canary_output(out_c)
+            summary["metrics"] = metrics
+        except Exception as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"parse_canary: {exc}")
 
-    try:
-        metrics = parse_canary_output(out_c)
-        summary["metrics"] = metrics
-    except Exception as exc:
-        summary["ok"] = False
-        summary["errors"].append(f"parse_canary: {exc}")
-        return summary
-
-    # 3. Evaluate 4 canary alert categories
-    triggers = evaluate_canary_redlines(metrics, now_cst=now_dt)
+    trigger_metrics = metrics if metrics is not None else {"windowCalls": 0, "overallHitPct": 0.0, "models": [], "buckets": {}}
+    triggers = evaluate_canary_redlines(trigger_metrics, now_cst=now_dt, a1_metrics=a1_metrics)
     summary["canaryTriggers"] = triggers
+    summary["a1Triggers"] = [t for t in triggers if str(t.get("category") or "").startswith("a1_")]
 
-    if triggers:
-        alert_body = format_canary_alert_body(metrics, triggers, now_str)
+    state = _load_gate_state(state_path)
+    sent_state = state["sent"]
+    pending: list[dict[str, str]] = []
+    suppressed: list[str] = []
+    for t in triggers:
+        key = t.get("key")
+        if key and key in sent_state:
+            suppressed.append(key)
+        else:
+            pending.append(t)
+    summary["pendingTriggers"] = pending
+    summary["suppressedTriggerKeys"] = suppressed
+
+    if pending:
+        alert_body = format_canary_alert_body(metrics, pending, now_str, a1_metrics=a1_metrics)
         summary["canaryAlertPreview"] = alert_body
         if live:
-            sent, detail = send_handoff(
+            sent_ok, detail = send_handoff(
                 orca_bin,
                 UTILITY_ADDR,
-                "4h 灰度校正命中红线告警",
+                "4h 灰度校正 / A1 熔断命中红线告警",
                 alert_body,
                 new_chat=False,
                 env=run_env,
                 cmd_runner=cmd_runner,
             )
-            summary["canaryAlertSent"] = sent
-            if not sent:
+            summary["canaryAlertSent"] = sent_ok
+            if sent_ok:
+                summary["canaryAlertDetail"] = detail
+                keys = [t["key"] for t in pending if t.get("key")]
+                if keys:
+                    try:
+                        for key in keys:
+                            sent_state[key] = now_dt.isoformat(timespec="seconds")
+                        _write_gate_state(state_path, sent_state)
+                        summary["stateUpdated"] = True
+                    except Exception as exc:
+                        summary["ok"] = False
+                        summary["errors"].append(f"dedup_state_write: {exc}")
+            else:
                 summary["ok"] = False
                 summary["errors"].append(f"canary_alert_send: {detail}")
 
@@ -575,14 +878,23 @@ def format_log_entry(summary: dict[str, Any]) -> str:
         )
         or "none"
     )
+    a1 = summary.get("a1Metrics") or {}
+    a1_ratio = float(a1.get("fallbackRatio") or 0.0)
     lines = [
         f"[{summary['timestamp']}] [cron_canary_gate] mode={summary['mode']} ok={summary['ok']} "
         f"calls={m.get('windowCalls', 'N/A')} hit={m.get('overallHitPct', 'N/A')}% "
         f"{LOG_METRIC_LABEL}={primary_s} buckets=({bucket_s}) "
-        f"triggers={len(summary.get('canaryTriggers') or [])} canary_alert_sent={summary['canaryAlertSent']}"
+        f"a1_calls={a1.get('windowCalls', 'N/A')} a1_fallback={a1.get('windowFallback', 'N/A')} "
+        f"a1_ratio={a1_ratio * 100:.1f}% a1_timeout90={a1.get('dayTimeout90', 'N/A')} "
+        f"triggers={len(summary.get('canaryTriggers') or [])} "
+        f"pending={len(summary.get('pendingTriggers') or [])} "
+        f"suppressed={len(summary.get('suppressedTriggerKeys') or [])} "
+        f"canary_alert_sent={summary['canaryAlertSent']} state_updated={summary.get('stateUpdated', False)}"
     ]
     for t in summary.get("canaryTriggers") or []:
         lines.append(f"  TRIGGER [{t['category']}]: {t['detail']}")
+    for key in summary.get("suppressedTriggerKeys") or []:
+        lines.append(f"  SUPPRESSED (already delivered): {key}")
     for e in summary.get("errors") or []:
         lines.append(f"  ERROR: {e}")
     return "\n".join(lines) + "\n"

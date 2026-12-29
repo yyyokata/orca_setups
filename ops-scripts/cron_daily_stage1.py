@@ -59,6 +59,25 @@ REPORT_SCRIPT = os.environ.get(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "daily_topdown_report.mjs"),
 )
 ORCA_FROM_HANDLE = "cron-daily-stage1"
+BACKGROUND_SENDER = "orca:background-tasks"
+ORCA_CALLER_IDENTITY_ENV_KEYS = frozenset({
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_SESSION_ID",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_AGENT_PANE",
+    "ORCA_PANE_KEY",
+    "ORCA_AGENT_LAUNCH",
+    "ORCA_AGENT_LAUNCH_TOKEN",
+    "ORCA_AGENT_SESSION_TOOL_TOKEN",
+    "ORCA_SHARED_TOOL_PROCESS_PROVIDER",
+    "HERMES_SESSION_ID",
+    "HERMES_SESSION_CHAT_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_BOT_TOOLS_TOKEN",
+    "ORCA_CHAT_SCRATCH_DIR",
+    "CLAUDECODE",
+})
+ORCA_CALLER_IDENTITY_ENV_PREFIXES = ("CLAUDE_CODE_",)
 _TARGET_ROLES = _CFG.get("target_roles") if isinstance(_CFG.get("target_roles"), list) else ["planner", "lead"]
 TARGET_BOTS = tuple(str(_BOTS_MAP.get(role) or role) for role in _TARGET_ROLES)
 UTILITY_BOT = str(_BOTS_MAP.get("utility") or "utility")
@@ -90,7 +109,7 @@ def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
     env["ORCA_CLI_COMMAND"] = orca_bin
     if strip_session_id:
         for key in list(env.keys()):
-            if key in {"ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_STRUCTURED_SESSION", "ORCA_BOT_TOOLS_TOKEN"} or key.startswith("CLAUDE_CODE_"):
+            if key in ORCA_CALLER_IDENTITY_ENV_KEYS or key.startswith(ORCA_CALLER_IDENTITY_ENV_PREFIXES):
                 env.pop(key, None)
     return env
 
@@ -209,47 +228,42 @@ def build_handoff_body(
     )
 
 
-def _resolve_bot_home_handle(orca_bin: str, bot_name: str, env: dict[str, str]) -> str:
-    rc, out, _ = run_cmd([orca_bin, "bot", "chats", "--bot", bot_name, "--json"], timeout=20, env=env)
-    if rc != 0 or not (out or "").strip():
-        return ""
+def validate_send_receipt(rc: int, out: str, err: str) -> tuple[bool, str]:
+    if rc != 0:
+        return False, f"rc={rc}: {(err or out).strip()[:300]}"
     try:
-        parsed = json.loads(out)
-        chats = (parsed.get("result") or {}).get("chats") if isinstance(parsed, dict) else None
-        if not isinstance(chats, list):
-            chats = parsed.get("chats") if isinstance(parsed, dict) else []
-        for ch in chats or []:
-            if isinstance(ch, dict) and ch.get("home") is True and not ch.get("closed"):
-                cid = str(ch.get("id") or "").strip()
-                if cid:
-                    return f"orca_session_id:{cid}"
+        parsed = json.loads(out) if out and out.strip() else None
     except Exception:
-        pass
-    return ""
+        return False, f"invalid JSON output: {(out or '').strip()[:200]}"
+    if not isinstance(parsed, dict):
+        return False, f"missing JSON object output: {(out or '').strip()[:200]}"
+    if parsed.get("ok") is not True:
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            err_msg = f"{err_obj.get('code') or ''}: {err_obj.get('message') or ''}".strip(": ")
+        else:
+            err_msg = str(err_obj or parsed)
+        return False, f"not ok: {err_msg[:300]}"
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return False, "missing result object"
+    message_id = result.get("messageId")
+    if not isinstance(message_id, str) or not message_id.strip():
+        return False, "missing result.messageId"
+    return True, f"messageId={message_id.strip()}"
 
 
 def send_handoff(orca_bin: str, to_addr: str, subject: str, body: str, *, new_chat: bool, env: dict[str, str]) -> tuple[bool, str]:
     tagged_subject = subject if subject.startswith(f"[{ORCA_FROM_HANDLE}]") else f"[{ORCA_FROM_HANDLE}] {subject}"
-    from_handle = _resolve_bot_home_handle(orca_bin, UTILITY_BOT, env)
-    if not from_handle:
-        return False, f"cannot resolve real sender home session for {UTILITY_BOT}; refusing virtual --from handoff"
     fd, tmp_path = tempfile.mkstemp(prefix="orca_cron_stage1_", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
-        cmd = [orca_bin, "orchestration", "send", "--from", from_handle, "--to", to_addr, "--type", "handoff", "--subject", tagged_subject, "--body-file", tmp_path, "--json"]
+        cmd = [orca_bin, "orchestration", "send", "--from", BACKGROUND_SENDER, "--to", to_addr, "--type", "handoff", "--subject", tagged_subject, "--body-file", tmp_path, "--json"]
         if new_chat:
             cmd.extend(["--chat", "new"])
         rc, out, err = run_cmd(cmd, timeout=SEND_TIMEOUT_S, env=env)
-        if rc != 0:
-            return False, f"rc={rc}: {(err or out).strip()[:300]}"
-        try:
-            parsed = json.loads(out) if out and out.strip() else None
-        except Exception:
-            parsed = None
-        if isinstance(parsed, dict) and parsed.get("ok") is False:
-            return False, f"ok=false: {json.dumps(parsed, ensure_ascii=False)[:300]}"
-        return True, out.strip()[:300]
+        return validate_send_receipt(rc, out, err)
     finally:
         try:
             os.unlink(tmp_path)
@@ -288,7 +302,7 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None = No
         summary["warnings"].append(f"relay_health_{relay.get('status')}: {relay.get('detail')}")
     if not live:
         summary["plannedRecipients"] = [
-            {"to": f"bot:{bot}", "type": "handoff", "chat": "new", "subject": f"{date_str} 每日复盘事实征集 [Stage1]", "replyPath": reply_path_for(date_str, bot)}
+            {"from": BACKGROUND_SENDER, "to": f"bot:{bot}", "type": "handoff", "chat": "new", "subject": f"{date_str} 每日复盘事实征集 [Stage1]", "replyPath": reply_path_for(date_str, bot)}
             for bot in TARGET_BOTS
         ]
         return summary
@@ -348,7 +362,7 @@ def format_log_entry(summary: dict[str, Any]) -> str:
         lines.append(f"  SEND to={r.get('to')} ok={r.get('ok')} reply={r.get('replyPath')} detail={str(r.get('detail') or '')[:160]}")
     if summary["mode"] == "dry-run":
         for p in summary.get("plannedRecipients") or []:
-            lines.append(f"  PLAN (dry-run, not sent) to={p['to']} type={p['type']} chat={p['chat']} subject={p['subject']}")
+            lines.append(f"  PLAN (dry-run, not sent) from={p.get('from', BACKGROUND_SENDER)} to={p['to']} type={p['type']} chat={p['chat']} subject={p['subject']}")
     for w in summary.get("warnings") or []:
         lines.append(f"  WARNING: {w}")
     for e in summary.get("errors") or []:
