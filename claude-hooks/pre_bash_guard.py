@@ -171,7 +171,7 @@ _REVIEW_HAND = re.compile(r"\[review:(?:l[0-3]|auto)\]", re.I); _SCOPE_EXEMPT = 
 _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
 _OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
-_A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "shadow"
+_A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "enforce"
 
 def _deny(reason: str, logged: bool = False) -> int:
     if not logged: _tel("deny")

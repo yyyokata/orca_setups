@@ -56,6 +56,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/pre_edit_guard.py",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [

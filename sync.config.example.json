@@ -141,7 +141,8 @@
       "mode": "mirror",
       "include": [
         "pre_read_guard.py",
-        "pre_bash_guard.py"
+        "pre_bash_guard.py",
+        "pre_edit_guard.py"
       ],
       "exclude": [
         "tests/**"
