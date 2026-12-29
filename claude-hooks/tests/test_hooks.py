@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1117,6 +1118,113 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
         self.assertNotIn("permissionDecision", obj_o.get("hookSpecificOutput", {}))
         self.assertNotIn("additionalContext", obj_o.get("hookSpecificOutput", {}))
         self.assertEqual(len(self.tel_records()), before)
+
+    def test_item303_consume_home_tail_strip_preambles(self):
+        mod = load_module("pcp_item303_tail", str(HOOK_DIR / "post_compact_pointer.py"))
+        mem = self.dir / "bot_tail" / "memory"
+        mem.mkdir(parents=True)
+        old_jsonl = self.dir / "old_home.jsonl"
+
+        def run(prompt):
+            (mem / "last-home-tail.consumed.md").unlink(missing_ok=True)
+            (mem / "last-home-tail.md").write_text(
+                f"<!-- old_jsonl: {old_jsonl} | ts: now -->\nOwner: 上一轮问题\nBot: 上一轮回答\n",
+                encoding="utf-8",
+            )
+            return mod._consume_home_tail(str(mem.parent), str(self.transcript), prompt)
+
+        cases = [
+            ("owner_orca_block",
+             '[Orca: your other chats active in the last 48 h...]\n<<<\nchat:1 "[自动换新] test"\n>>>\n\n'
+             "<system-reminder>x</system-reminder>\n\n你的home被清空了？",
+             "home_tail:owner", False),
+            ("owner_multi_blocks",
+             "[Orca: your other chats active in the last 48 h...]\n<<<\nchat:1 chat\n>>>\n"
+             "[Your MEMORY.md updated]\nChanged: a\n<<<\nb\n>>>\n\nOwner 提问",
+             "home_tail:owner", False),
+            ("wake_with_orca_prefix",
+             "[Orca: your other chats active in the last 48 h...]\n<<<\nchat:1 chat\n>>>\n\n"
+             "──── From: ORCA:BACKGROUND-TASKS (status) ────\nSubject: [自动换新] 上一轮 Home 交接卡已落盘",
+             "home_tail:wake", True),
+            ("wake_bare_tag", "[自动换新] 上一轮 Home 交接卡已落盘", "home_tail:wake", True),
+            ("wake_side_chat", "ORCA:SIDE-CHAT: 检查状态", "home_tail:wake", True),
+            ("owner_linked_skills",
+             "[The skills from your linked projects are available below.]\nSkills from serving:\n- serving-performance\n\n你的home被清空了？",
+             "home_tail:owner", False),
+            ("owner_soul_no_fence",
+             "[Your SOUL.md was updated; review and follow the new rules]\n# Utility\n核心原则\n"
+             "## Never\n- 禁止越权\n\n你的home被清空了？",
+             "home_tail:owner", False),
+            ("wake_multi_memory_no_tag",
+             "[Orca: your other chats active in the last 48 h...]\n<<<\nchat:1 ordinary\n>>>\n\n"
+             "[Your memory/ files updated]\nChanged: a.md\n<<<\nhello\n>>>\nAdded: b.md\n<<<\nworld\n>>>\n\n"
+             "──── From: ORCA_SESSION_ID:EXAMPLE (status) ────\nSubject: sync done",
+             "home_tail:wake", True),
+            ("owner_multi_memory",
+             "[Orca: your other chats active in the last 48 h...]\n<<<\nchat:1 ordinary\n>>>\n\n"
+             "[Your memory/ files updated]\nChanged: a.md\n<<<\nhello\n>>>\nAdded: b.md\n<<<\nworld\n>>>\n\n"
+             "Owner 提问",
+             "home_tail:owner", False),
+        ]
+        for name, prompt, want_detail, want_marker in cases:
+            with self.subTest(name=name):
+                msg, detail = run(prompt)
+                self.assertEqual(detail, want_detail)
+                self.assertEqual(mod.HOME_TAIL_MARKER in (msg or ""), want_marker)
+
+    def test_item303_post_compact_pointer_home_soft(self):
+        mod = load_module("pcp_item303_soft", str(HOOK_DIR / "post_compact_pointer.py"))
+        with unittest.mock.patch.object(mod, "_is_home_carryover_only", return_value=False):
+            for event, size_bytes, compacts, compact_start in (
+                ("UserPromptSubmit", 4 * 1024 * 1024, 0, False),
+                ("UserPromptSubmit", 1024, 1, False),
+                ("SessionStart", 1024, 0, True),
+            ):
+                with self.subTest(event=event, size_bytes=size_bytes, compacts=compacts):
+                    msg, detail = mod._build_message(
+                        event=event, is_home=True, transcript_path=str(self.transcript),
+                        size_bytes=size_bytes, compacts=compacts, is_compact_start=compact_start)
+                    self.assertTrue(detail.startswith("home_soft:"), detail)
+                    self.assertIn("严禁", msg)
+                    self.assertIn("cron_cleanup_chats.py", msg)
+                    self.assertNotIn("强制执行", msg)
+                    self.assertNotIn("立刻执行 `orca bot new-chat`", msg)
+                    if event == "SessionStart":
+                        self.assertTrue(msg.startswith(f"[post_compact_pointer] Compaction #1 (`{self.transcript}`)."))
+
+    def test_item303_pre_bash_guard_home_reset_gate_removed(self):
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        root = self.dir / "orca_root"
+        bot_dir = root / "bots" / "bot-4"
+        bot_dir.mkdir(parents=True)
+        db = root / "agent-session-domain.db"
+        con = sqlite3.connect(db)
+        try:
+            con.execute("CREATE TABLE agent_session_records (session_id TEXT, record_json TEXT)")
+            con.execute("INSERT INTO agent_session_records VALUES (?, ?)",
+                        ("home_ut", json.dumps({"conversationName": "Home", "launchDirectory": str(bot_dir)})))
+            con.commit()
+        finally:
+            con.close()
+        big = self.dir / "home_big.jsonl"
+        with open(big, "wb") as fh:
+            fh.truncate(8 * 1024 * 1024 + 1)
+        self.guard.write_text(json.dumps({"home_reset_gate": "ENFORCE"}), encoding="utf-8")
+        env = _isolated_env(
+            ORCA_GUARD_ENFORCE_PATH=str(self.guard),
+            ORCA_GUARD_ENFORCE_CONFIG=str(self.guard),
+            ORCA_ROOT=str(root),
+            ORCA_AGENT_SESSION_ID="home_ut",
+            ORCA_AGENT_SESSION_DB=str(db),
+            ORCA_ORCHESTRATION_DB=None,
+            OPS_TELEMETRY_PATH=str(self.telemetry),
+            ORCA_OWNER_OVERRIDE=None,
+        )
+        obj, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                     "transcript_path": str(big), "session_id": "home_ut",
+                                     "tool_input": {"command": "echo ok"}}, env=env)
+        kind = outcome(obj)[0] if obj else "allow"
+        self.assertNotEqual(kind, "deny")
 
 
 if __name__ == "__main__":

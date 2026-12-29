@@ -1,6 +1,6 @@
 # 对话噪音治理与低开销运行纪律 v1.1
 
-> 更新日期：2026-12-27（统一全队 Rollover 与 Home 换新唯一阈值：1 次自动压缩 / >5 MB / 24–48h / >100k 且静默 >30 min，交割干净后免逐次请示自执行 `new-chat`）
+> 更新日期：2026-12-29（统一 Home 换新阈值为 `≥ 4 MB` 或 `≥ 1 次` 自动压缩，换新执行权唯一收敛至 `cron_cleanup_chats.py`；严禁 Bot 在回复 Owner 真人对话的同一轮内自执行 `orca bot new-chat`）
 > 适用范围：全队 3 个 Bot（Planner / Lead / Utility）及所有 Worker / 定时自动化。
 > 原则：**零额外模型开销优先**；`SOUL.md` 与 `MEMORY.md` 均严控 `≤ 8 KB`，本规范通过一句话索引引用，不撑大常驻 System Prompt。
 
@@ -11,9 +11,10 @@
    - 读取大文件（`> 15 KB` 的 artifact、报告、patch、长日志）**禁止不带 `offset/limit` 整文件 `Read`**：结构化文件先用 `jq` / `rg -n` 切片；非结构化长文本确需提炼时，可用 `fast-model` 抽取**纯客观事实 + `error/warning` 原文 + `file:line` 锚点**（禁止下主观定性结论），强模型看索引后按需定点 `Read` 核验。
    - 高危源码与终裁评审遵循两步定点读：先 `diff --stat` / 符号定位，再 `Read(offset, limit)`。
 
-2. **高水位 × 跨 TTL 主动 Rollover 与 Home 换新（唯一阈值，免请示自执行）**
-   - **唯一触发阈值**（任一命中即触发）：① 已触发 **1 次**自动压缩；② 会话文件 `> 5 MB`；③ Home 连续运行 `24–48h`；④ 上下文 `> 100k` 且静默超过缓存 TTL（`> 30 min`）。
-   - **执行动作**：先将未完结事项交割至独立 `--chat new` 并用 `extract_handoff_card.py` 浓缩标准交接单（`≤40` 行，详见 `handoff-protocol.md`），确认无活跃 Worker 与在途回执后，子对话换新续跑、各 Bot 在各自 Home **直接自执行 `orca bot new-chat`（免逐次请示 Owner，不替其他 Bot 执行）**。Home 换新前统一执行 `extract_handoff_card.py --jsonl <path> --scene rollover` 将上一轮最后 3 句真实人机对话原子落盘至 `memory/last-home-tail.md`，新 Home 首轮由 `post_compact_pointer.py` 一次性消费并面向 Owner 可见展示（全队 3 Bot 通用，保持文件 `<= 8KB`）。
+2. **高水位 × 跨 TTL 主动 Rollover 与 Home 换新（唯一阈值，按角色分工执行）**
+   - **唯一触发阈值**（任一命中即触发）：① 已触发 **1 次**自动压缩；② 会话文件 `≥ 4 MB`；③ Home 连续运行 `24–48h`；④ 上下文 `> 100k` 且静默超过缓存 TTL（`> 30 min`）。
+   - **执行动作**：先将未完结事项交割至独立 `--chat new` 并用 `extract_handoff_card.py` 浓缩标准交接单（`≤40` 行，详见 `handoff-protocol.md`）；子对话/Worker 换新继续按交接卡切 `--chat new` 或新 Worker。**Home 换新执行权唯一收敛至 `cron_cleanup_chats.py`**：在空闲 `≥ 15 min` 且无活跃 Worker/未闭环回执/未回复用户消息时，自动执行 `extract_handoff_card.py --jsonl <path> --scene rollover` 落盘 `memory/last-home-tail.md` → `orca bot new-chat` → 自动唤醒展示最后 3 句（新 Home 首轮由 `post_compact_pointer.py` 一次性消费并对 Owner 可见，全队 3 Bot 通用，保持文件 `<= 8KB`）。
+   - **硬禁止**：**严禁 Bot 在回复 Owner 真人对话的同一轮内自执行 `orca bot new-chat`**（会当场 SIGKILL 吞掉本轮回复并留下空窗口）；Home 超限时本轮只须完整回复 Owner，由 cron 在空闲窗口安全换新。
 
 3. **只读探测合批 / 并行（消减碎步串行 Bash）**
    - 信息探测、多状态查询（`orca` / `cli-tool` / `git` / `grep` / `sed`）尽量在**单轮并行发多个 tool_use**，或合并为一次只读复合脚本输出，避免把 1~2 轮能拿齐的事实拆成 6~10 轮单发 `Bash`（每多一轮都重复支付整段历史上下文 `cache_read` + TTFT）。

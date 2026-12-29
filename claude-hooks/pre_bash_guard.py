@@ -23,9 +23,6 @@ import os
 import re
 import secrets
 import shlex
-import shutil
-import sqlite3
-import subprocess
 import sys
 import time
 
@@ -188,17 +185,7 @@ _READONLY_PROGS = {"cd", "pwd", "echo", "printf", "ls", "wc", "stat", "true", "c
 _HEAD_TAIL = {"head", "tail"}
 _CTRL_KEYWORDS = {"for", "while", "until", "if", "case"}
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_HOME_ALLOW_RE = re.compile(r"extract_handoff_card\.py|\bbot\s+(?:new-chat|memory|work\s+list|item\b)|\borchestration\s+reply\b|handoff-cards/|/memory/", re.I)
-_HOME_BYTES = 8 * 1024 * 1024
-_ACTIVE_DC_JS = (
-    "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});"
-    "try{db.exec('PRAGMA busy_timeout=1000');"
-    "const r=db.prepare(\"SELECT count(*) c FROM dispatch_contexts d JOIN runs u ON u.id=d.run_id "
-    "WHERE lower(u.coordinator_orca_session_id)=lower(?) AND d.status IN ('pending','dispatched')\").get(process.argv[2]);"
-    "console.log(r?r.c:0);}finally{db.close();}"
-)
 _SHADOW_REASONS = {
-    "home_reset_gate": "Home 对话已超限（>=8MB 或 >=2 次压缩）且无在途 Worker，请先落盘交接卡并立刻执行 `orca bot new-chat`！",
     "bash_pure_read_gate": "纯文件读取（sed -n 区间 / 单文件 cat）请改用原生 Read(file_path, offset, limit)，避免走 Bash 包装开销！",
     "bash_py_json_gate": "纯 JSON 提取请改用 jq，避免用 python3 -c 解析 JSON！",
     "a1_a2_model_route": _DENY_E,
@@ -286,63 +273,6 @@ def _invocations(toks: list[str], sub: str):
 def _first_line(s: str) -> str: return s.split("\n", 1)[0]
 
 def _head(seg: list[str]) -> str: return "\n".join(_flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")] + [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")])
-
-def _save_cache(cp: str, cache: dict) -> None:
-    try:
-        os.makedirs(OUT_DIR, exist_ok=True)
-        with open(cp, "w", encoding="utf-8") as f: json.dump(cache, f)
-    except Exception: pass
-
-def _home_over_limit_idle(payload: dict) -> str | None:
-    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
-    if not sid: return None
-    root = os.path.realpath(os.path.expanduser(os.environ.get("ORCA_ROOT") or "~/.orca"))
-    bots_dir, adb = os.path.join(root, "bots") + os.sep, os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(root, "agent-session-domain.db")
-    tp = str(payload.get("transcript_path") or "").strip()
-    if not (os.path.isfile(adb) and tp and os.path.isfile(tp)): return None
-    try:
-        con = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=0.5)
-        try: row = con.execute("SELECT json_extract(record_json,'$.conversationName'),json_extract(record_json,'$.launchDirectory') FROM agent_session_records WHERE session_id IN (?,?) LIMIT 1", (sid, sid.lower())).fetchone()
-        finally: con.close()
-        if not row or str(row[0] or "") != "Home" or not os.path.realpath(str(row[1] or "")).startswith(bots_dir): return None
-        st = os.stat(tp); sz = st.st_size
-    except Exception: return None
-    cp = os.path.join(OUT_DIR, f".pbg_home_{re.sub(r'[^a-zA-Z0-9_-]', '', sid)[:40] or 'x'}.json")
-    try: cache = json.load(open(cp, encoding="utf-8"))
-    except Exception: cache = {}
-    dirty, compacts = False, 0
-    if sz < _HOME_BYTES:
-        if cache.get("p") == tp and cache.get("sz") == sz and cache.get("mt") == st.st_mtime_ns: compacts = int(cache.get("c") or 0)
-        else:
-            try:
-                with open(tp, "rb") as f:
-                    for ln in f:
-                        if b'"compact_boundary"' in ln and b'"subtype"' in ln:
-                            try:
-                                if (o := json.loads(ln)) and isinstance(o, dict) and o.get("subtype") == "compact_boundary": compacts += 1
-                            except Exception: pass
-            except OSError: return None
-            cache.update({"p": tp, "sz": sz, "mt": st.st_mtime_ns, "c": compacts}); dirty = True
-        if compacts < 2:
-            if dirty: _save_cache(cp, cache)
-            return None
-    odb = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.join(root, "orchestration.db")
-    if os.path.isfile(odb):
-        try: omt, now = os.stat(odb).st_mtime_ns, time.time()
-        except OSError: return None
-        if cache.get("omt") == omt and now - float(cache.get("ots") or 0) < 15.0: dc = int(cache.get("dc") or 0)
-        else:
-            nb = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/lib/node/bin/node")
-            try:
-                p = subprocess.run([nb, "-e", _ACTIVE_DC_JS, odb, sid], capture_output=True, text=True, timeout=1.5)
-                if p.returncode != 0: return None
-                dc = int((p.stdout or "1").strip() or "1"); cache.update({"omt": omt, "ots": now, "dc": dc}); dirty = True
-            except Exception: return None
-        if dc > 0:
-            if dirty: _save_cache(cp, cache)
-            return None
-    if dirty: _save_cache(cp, cache)
-    return f"home_size={sz/(1024*1024):.1f}MB" if sz >= _HOME_BYTES else f"home_size={sz/(1024*1024):.1f}MB,compacts={compacts}"
 
 def _preclean_cmd(cmd: str) -> str | None:
     if "<<" in cmd or "$(" in cmd or "`" in cmd or "\x00" in cmd: return None
@@ -456,7 +386,6 @@ def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd): return None
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
     hits: list[tuple[str, str]] = []
-    if not _HOME_ALLOW_RE.search(cmd) and (d := _home_over_limit_idle(payload)): hits.append(("home_reset_gate", d))
     if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
     if d := _check_py_json(cmd): hits.append(("bash_py_json_gate", d))
     if "orchestration" in cmd and "worker-start" in cmd:

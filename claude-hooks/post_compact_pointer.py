@@ -2,8 +2,9 @@
 """SessionStart(compact) + UserPromptSubmit hook for transcript rollover enforcement.
 
 Injects additionalContext:
-  - Home Chat (compacts >= 1 or .jsonl >= 4MB): hard directive to finish the current
-    turn, verify no active workers/open receipts, and immediately run `orca bot new-chat`.
+  - Home Chat (compacts >= 1 or .jsonl >= 4MB): gentle reminder to finish the current
+    turn and answer Owner normally; never run `orca bot new-chat` in the same turn as
+    an Owner reply (idle >= 15m cron auto-rollover handles it safely, showing last 3 lines).
   - Sub-chat / Worker (compacts >= 2 or .jsonl >= 15MB): strong convergence directive
     to produce a handoff card via `extract_handoff_card.py --jsonl ...` and hand off
     to a fresh `--chat new` or worker.
@@ -224,13 +225,13 @@ def _build_message(
             _tel("skip", "home_carryover_only")
         else:
             msg = (
-                f"🚨 [强制执行·禁止口头拖延] Home 对话已超限（当前 {size_mb:.2f}MB / 压缩 {effective_compacts} 次，"
-                "阈值 >=4MB 或 >=1 次压缩）。本轮回复完毕并核实无在途 Worker/未闭环回执后，必须**立刻执行**：\n"
-                f"1) 换新前必须先执行 `{handoff_cmd}`（会自动将上一轮最后 3 句对话落盘至 `memory/last-home-tail.md`，并在有在途事项时留存交接卡）；\n"
-                "2) 立刻执行 `orca bot new-chat` 换新 Home 对话。\n"
-                "严禁只口头回复“收到/稍后换/下轮换”而不执行 `orca bot new-chat`！"
+                f"⚠️ [Home 换新提醒] Home 已达换新阈值（当前 {size_mb:.2f}MB / 压缩 {effective_compacts} 次，"
+                "阈值 >=4MB 或 >=1 次压缩）。本轮请正常完整回复 Owner，**严禁在回复真人对话的同一轮调用 `orca bot new-chat`**"
+                "（会当场 SIGKILL 吞掉本轮回复并留下空窗口）；空闲 >=15 分钟后将由 `cron_cleanup_chats.py` 自动安全换新并回显最后 3 句。"
             )
-            return msg, f"home_hard:{size_mb:.1f}MB:c{effective_compacts}"
+            if event == "SessionStart" and transcript_path:
+                msg = f"[post_compact_pointer] Compaction #{effective_compacts} (`{transcript_path}`).\n" + msg
+            return msg, f"home_soft:{size_mb:.1f}MB:c{effective_compacts}"
 
     if (not is_home) and (effective_compacts >= WORKER_COMPACT_MIN or size_bytes >= WORKER_SIZE_BYTES):
         msg = (
@@ -254,6 +255,18 @@ def _build_message(
         return "\n".join(parts), f"compact_pointer:c{effective_compacts}"
 
     return None, ""
+
+
+def _strip_prompt_preambles(prompt: str) -> str:
+    """Strip leading Orca system preamble blocks and injected system-reminders from a prompt."""
+    text = prompt or ""
+    mod = _load_handoff_module()
+    strip_sr = getattr(mod, "_strip_system_reminders", None) if mod is not None else None
+    strip_op = getattr(mod, "_strip_orca_preambles", None) if mod is not None else None
+    text = strip_sr(text) if callable(strip_sr) else re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
+    if callable(strip_op):
+        text = strip_op(text)
+    return text.strip()
 
 
 def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple[str | None, str]:
@@ -285,8 +298,8 @@ def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple
     body = "\n".join(lines[1:]).strip()
     if not body:
         return None, ""
-    p = prompt or ""
-    if "ORCA:SIDE-CHAT" in p or "[自动换新]" in p or p.lstrip().startswith(("[Orca:", "──── From:")):
+    clean = _strip_prompt_preambles(prompt)
+    if "ORCA:SIDE-CHAT" in clean or "[自动换新]" in clean or clean.startswith(("──── From:", "---- From:")):
         if not body.rstrip().endswith(HOME_TAIL_MARKER):
             body = body.rstrip() + "\n" + HOME_TAIL_MARKER
         note = (

@@ -13,7 +13,7 @@ Features:
   - Classifies >24h refused zombies into 3 categories (open_bot_request_replyable /
     virtual_handle_terminal_not_found / orphan_blocked_task_fenced); auto-settles only
     open_bot_request_replyable and skips fruitless close retries on the other two
-  - Auto-rolls over idle over-limit Bot Home chats (>=6MB or >=2 compacts, idle >=15m,
+  - Auto-rolls over idle over-limit Bot Home chats (>=4MB or >=1 compact, idle >=15m,
     0 running workers, no unanswered user turn/unread mail) via extract_handoff_card.py
     + `orca bot new-chat` + 1-line status pointer
   - Batch closes <=100 chat IDs per call in --live mode only and aggregates refused reasons
@@ -113,8 +113,8 @@ BROADCAST_MIN_PROTECT_MS = 2 * 60 * 60 * 1000
 BROADCAST_UNREAD_MAX_PROTECT_MS = 6 * 60 * 60 * 1000
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> zombie classification / auto-settle
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
-HOME_AUTO_RESET_BYTES = 6 * 1024 * 1024
-HOME_AUTO_RESET_COMPACTS = 2
+HOME_AUTO_RESET_BYTES = 4 * 1024 * 1024
+HOME_AUTO_RESET_COMPACTS = 1
 HOME_AUTO_RESET_IDLE_MS = 15 * 60 * 1000
 ZOMBIE_SETTLE_BODY = "超24h无活动且无在途Worker，自动归档销账"
 CLOSE_BATCH_SIZE = 100
@@ -1743,7 +1743,7 @@ def plan_and_execute_home_auto_resets(
     session_db_path: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Auto-rollover idle over-limit Bot Home chats (>=6MB or >=2 compacts, idle >=15m)."""
+    """Auto-rollover idle over-limit Bot Home chats (>=4MB or >=1 compact, idle >=15m)."""
     resolver, results, errors = session_meta_resolver or _default_session_meta_resolver(session_db_path), [], []
     r2c, launch_dirs = (snapshot or {}).get("runToCoord") or {}, (snapshot or {}).get("launchDirs") or {}
     open_turn_sids = (snapshot or {}).get("openTurnSessions") or {}
@@ -2131,7 +2131,7 @@ def execute_cleanup(
             })
     summary["zombieDiagnostics"] = zombie_diagnostics
 
-    # 4c. Idle over-limit Home auto new-chat (>=6MB or >=2 compacts, idle >=15m, safe gates)
+    # 4c. Idle over-limit Home auto new-chat (>=4MB or >=1 compact, idle >=15m, safe gates)
     home_now_ms = int(time.time() * 1000) if now_ms is None else now_ts_ms
     home_resets, home_errs = plan_and_execute_home_auto_resets(
         [b for b in bots if b not in failed_bots],

@@ -6,7 +6,7 @@
 
 | 场景 | 触发条件 | 交接动作 |
 |---|---|---|
-| **长会话换新（Rollover）** | 任一命中即触发（与 `context-noise-rules.md` 唯一对齐）：触发 **1 次**自动压缩；或会话文件 `>5 MB`；或 Home 连续运行 `24–48h`；或上下文 `>100k` 且静默 `>30 min` | 先跑提取脚本生成草稿 → 补全「禁止回退点 / 下一步」 → 确认无活跃 Worker/在途回执后转 `--chat new` 或在各自 Home 直接自执行 `orca bot new-chat`（**免逐次请示 Owner**） |
+| **长会话换新（Rollover）** | 任一命中即触发（与 `context-noise-rules.md` 唯一对齐）：触发 **1 次**自动压缩；或会话文件 `≥ 4 MB`（Home 换新阈值 `≥ 4 MB` 或 `≥ 1` 次压缩）；或 Home 连续运行 `24–48h`；或上下文 `>100k` 且静默 `>30 min` | 先跑提取脚本生成草稿 → 补全「禁止回退点 / 下一步」 → 确认无活跃 Worker/在途回执后子对话转 `--chat new` 或新 Worker；**Home 换新统一由 `cron_cleanup_chats.py` 在空闲 `≥ 15 min` 自动安全执行**（落盘 `last-home-tail.md` → `orca bot new-chat` → 回显最后 3 句），**严禁 Bot 在回复真人对话的同一轮内自执行 `orca bot new-chat`** |
 | **跨 Bot 交割（Cross-Bot）** | Planner ↔ Lead / Utility 移交专题、验收或治理单（已废除 `Lead↔Coder` 内部转包） | 交割消息正文直接附标准交接单（`≤40` 行），禁止转发大段聊天记录或全文日志 |
 | **Worker 停滞接力（Worker Relay）** | Worker 命中停滞门控 / `detect_stalled_loops.py` 告警 / 需换模型或新 Worktree 接力 | 从原 Worker `.jsonl` 提取交接单并写入新 Worker `--spec`，明确已验证基线与禁止重复试错点 |
 
