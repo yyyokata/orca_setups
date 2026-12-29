@@ -1681,8 +1681,10 @@ def _extract_needs_human_sessions(wt_res: dict[str, Any]) -> set[str]:
     return out
 
 
-def _send_home_pointer_status(orca_bin: str, new_home_id: str, card_path: str, *, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default) -> tuple[bool, str]:
+def _send_home_pointer_status(orca_bin: str, new_home_id: str, card_path: str, *, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default, tail_text: str = "") -> tuple[bool, str]:
     body = f"[自动换新交接卡] 上一轮 Home 已自动换新，交接卡落盘于 `{card_path}`，按需 Read 接续。"
+    if tail_text:
+        body += f"\n\n{tail_text}"
     rc, out, err = cmd_runner([orca_bin, "orchestration", "send", "--from", "orca:background-tasks", "--to", f"orca_session_id:{new_home_id}", "--type", "status", "--subject", "[自动换新] 上一轮 Home 交接卡已落盘", "--body", body, "--json"], timeout=30, env=env)
     if rc != 0: return False, f"rc={rc}: {(err or out).strip()[:200]}"
     try:
@@ -1750,9 +1752,17 @@ def plan_and_execute_home_auto_resets(
             bot_dir = str(launch_dirs.get(cid_l) or "")
             if not bot_dir or not os.path.isfile(HANDOFF_CARD_SCRIPT):
                 entry["status"] = "failed:missing_bot_dir_or_extractor"; errors.append(f"home_auto_reset({bot}): missing bot_dir/extractor"); results.append(entry); continue
-            rc_c, out_c, err_c = cmd_runner([sys.executable, HANDOFF_CARD_SCRIPT, "--jsonl", path, "--scene", "rollover"], timeout=30, env=send_env)
+            rc_c, out_c, err_c = cmd_runner([sys.executable, HANDOFF_CARD_SCRIPT, "--jsonl", path, "--scene", "rollover", "--bot-dir", bot_dir], timeout=30, env=send_env)
             if rc_c != 0 or not (out_c or "").strip():
                 entry["status"] = "failed:extract_handoff_card"; errors.append(f"home_auto_reset({bot}): extract rc={rc_c} {(err_c or out_c).strip()[:160]}"); results.append(entry); continue
+            tail_text = ""
+            try:
+                tail_path = os.path.join(bot_dir, "memory", "last-home-tail.md")
+                if os.path.isfile(tail_path) and 0 < os.path.getsize(tail_path) <= 4096:
+                    with open(tail_path, encoding="utf-8", errors="replace") as fh: tail_lines = fh.read().splitlines()
+                    tail_text = "\n".join(tail_lines[1:] if tail_lines and tail_lines[0].strip().startswith("<!--") else tail_lines).strip()
+            except Exception:
+                tail_text = ""
             card_path = os.path.join(bot_dir, "memory", "handoff-cards", f"home-rollover-{stamp}.md")
             try:
                 os.makedirs(os.path.dirname(card_path), exist_ok=True)
@@ -1783,7 +1793,7 @@ def plan_and_execute_home_auto_resets(
             if not new_home_id or new_home_id == cid:
                 entry["status"] = "failed:new_chat_unconfirmed"; errors.append(f"home_auto_reset({bot}): new home chat id unconfirmed"); results.append(entry); continue
             entry["newChatId"] = new_home_id
-            ok_p, detail_p = _send_home_pointer_status(orca_bin, new_home_id, card_path, env=send_env, cmd_runner=cmd_runner)
+            ok_p, detail_p = _send_home_pointer_status(orca_bin, new_home_id, card_path, env=send_env, cmd_runner=cmd_runner, tail_text=tail_text)
             entry["pointerSent"] = ok_p
             if not ok_p: errors.append(f"home_auto_reset({bot}): pointer_send {detail_p}")
             entry["status"] = "reset_ok"; _tel("home_auto_new_chat")

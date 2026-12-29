@@ -8,10 +8,13 @@ Pure Python stdlib. Streams line-by-line so large transcripts (>30MB) finish in 
 Guaranteed output <= --max-lines (default 40).
 """
 import argparse
+import datetime as dt
 import json
 import os
 import re
+import sqlite3
 import sys
+import tempfile
 from collections import OrderedDict
 from pathlib import Path
 
@@ -24,6 +27,9 @@ VERIFY_CMD_RE = re.compile(
 )
 COMMIT_SHA_RE = re.compile(r"\[([A-Za-z0-9_./-]+)\s+([0-9a-f]{7,40})\]")
 FAIL_HINT_RE = re.compile(r"(Exit code [1-9]|FAILED|AssertionError|Traceback|ERROR:|exit=[1-9])")
+NOISE_PREFIXES = ("──── From:", "---- From:", "[Orca:", "[Orca sent ", "This session is being continued", "You are working inside Orca")
+PREAMBLE_PREFIXES = ("[Orca:", "[Orca rules update]", "[Your memory/", "[Your MEMORY.md", "[Your SOUL.md",
+                     "[The skills from your linked projects")
 
 
 def _clean_one_line(text: str, limit: int = 110) -> str:
@@ -54,6 +60,82 @@ def _strip_system_tags(text: str) -> str:
     return t.strip()
 
 
+def _strip_system_reminders(text: str) -> str:
+    return re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
+
+
+def _strip_orca_preambles(text: str) -> str:
+    lines = text.splitlines()
+    n, i = len(lines), 0
+
+    def skip_fence(k: int) -> int:
+        while True:
+            while k < n and not lines[k].strip(): k += 1
+            if k < n and lines[k].strip().startswith("<<<"):
+                k += 1
+                while k < n and lines[k].strip() != ">>>": k += 1
+                if k < n: k += 1
+            else:
+                return k
+
+    while i < n:
+        while i < n and not lines[i].strip(): i += 1
+        if i >= n: return ""
+        head = lines[i].strip()
+        if not head.startswith(PREAMBLE_PREFIXES): break
+        skills = head.startswith("[The skills from your linked projects")
+        soul = head.startswith("[Your SOUL.md")
+        mem = head.startswith(("[Your memory/", "[Your MEMORY.md"))
+        i += 1
+        if skills:
+            while i < n and not lines[i].strip(): i += 1
+            if i < n and lines[i].strip() == "## Skills from linked projects": i += 1
+            while i < n and not lines[i].strip(): i += 1
+            while i < n and lines[i].strip().startswith("Skills from "):
+                i += 1
+                while i < n and (not lines[i].strip() or lines[i].strip().startswith("- ")): i += 1
+                while i < n and not lines[i].strip(): i += 1
+        elif soul:
+            while i < n:
+                cur = lines[i].strip()
+                if cur.startswith(PREAMBLE_PREFIXES + NOISE_PREFIXES): break
+                if cur.startswith("<<<"):
+                    i = skip_fence(i); break
+                if cur == "## Never":
+                    i += 1
+                    while i < n and (not lines[i].strip() or lines[i].strip().startswith("- ")): i += 1
+                    break
+                i += 1
+        elif mem:
+            while i < n:
+                cur = lines[i].strip()
+                if not cur or cur.startswith(("Changed:", "Added:", "Removed:")):
+                    i += 1
+                elif cur.startswith("<<<"):
+                    i = skip_fence(i)
+                else:
+                    break
+        else:
+            while True:
+                j = i
+                while j < n and not lines[j].strip(): j += 1
+                if j < n and lines[j].strip().startswith("<<<"):
+                    i = skip_fence(j)
+                else:
+                    break
+    return "\n".join(lines[i:]).strip()
+
+
+def _turn_hhmm(ts) -> str:
+    try: return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+    except Exception: return "--:--"
+
+
+def _text_blocks(content) -> list:
+    if isinstance(content, str): return [content]
+    return [b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text"] if isinstance(content, list) else []
+
+
 def parse_transcript(jsonl_path: Path) -> dict:
     session_id = jsonl_path.stem
     cwd = ""
@@ -69,6 +151,8 @@ def parse_transcript(jsonl_path: Path) -> dict:
     failed_checks = []  # (seq, cmd_short, hint)
     seq = 0
     last_assistant_texts = []
+    last_turns = []
+    first_raw_user = ""
 
     with jsonl_path.open("r", encoding="utf-8", errors="ignore") as fp:
         for raw_line in fp:
@@ -98,6 +182,21 @@ def parse_transcript(jsonl_path: Path) -> dict:
             role = msg.get("role")
             content = msg.get("content")
 
+            if not obj.get("isSidechain") and obj.get("type") in ("user", "assistant"):
+                hhmm = _turn_hhmm(obj.get("timestamp"))
+                if role == "user":
+                    keep = []
+                    for t in _text_blocks(content):
+                        c = _strip_system_reminders(t)
+                        if not c: continue
+                        c = _strip_orca_preambles(c)
+                        if not c: continue
+                        first_raw_user = first_raw_user or c[:120]
+                        if not c.startswith(NOISE_PREFIXES): keep.append(c)
+                    if keep: last_turns[:] = (last_turns + [(hhmm, "Owner", "\n".join(keep))])[-3:]
+                elif role == "assistant":
+                    text = "\n".join(t.strip() for t in _text_blocks(content) if t.strip())
+                    if text and re.sub(r"[`\s]+", "", text) != "NO_REPLY": last_turns[:] = (last_turns + [(hhmm, "__BOT__", text)])[-3:]
             if role == "user":
                 has_human_text = False
                 if isinstance(content, str) and _strip_system_tags(content):
@@ -182,6 +281,8 @@ def parse_transcript(jsonl_path: Path) -> dict:
         "passed_checks": passed_checks[-5:],
         "failed_checks": failed_checks[-5:],
         "last_assistant_texts": last_assistant_texts,
+        "last_turns": last_turns,
+        "first_raw_user": first_raw_user,
     }
 
 
@@ -212,6 +313,77 @@ def _extract_bullets(texts: list, limit: int = 3) -> list:
         if last_ln:
             bullets.append(last_ln)
     return bullets
+
+
+def _trunc_utf8(s: str, n: int) -> str:
+    b = s.encode("utf-8")
+    return s if len(b) <= n else (b[: n - 3].decode("utf-8", "ignore").rstrip() + "…" if n > 3 else "")
+def render_home_tail(data: dict, jsonl_path: Path, bot_dir: str, limit_bytes: int = 1800) -> str:
+    turns = data.get("last_turns") or []
+    if not turns: return ""
+    try: bot_name = str(json.loads(Path(os.path.join(bot_dir, "bot.json")).read_text(encoding="utf-8")).get("name") or "").strip() or "Bot"
+    except Exception: bot_name = "Bot"
+    stamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    head = f"<!-- old_jsonl: {jsonl_path} | generated_at: {stamp} -->\n## 上一轮 Home 最后 3 句\n"
+    rows = [(f"- [{h}] **{bot_name if w == '__BOT__' else w}**：", re.sub(r"\s+", " ", t).strip()) for h, w, t in turns]
+    per = max(0, (limit_bytes - len(head.encode("utf-8")) - sum(len(p.encode("utf-8")) + 1 for p, _ in rows)) // len(rows))
+    out = head + "".join(p + _trunc_utf8(t, per) + "\n" for p, t in rows)
+    assert len(out.encode("utf-8")) <= limit_bytes
+    return out
+def _db_home_identity(stem: str, db_path: str):
+    if not db_path or not os.path.isfile(db_path): return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            sql = ("SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.providerHandleChain') "
+                   "FROM agent_session_records WHERE adopted_native_id = ? OR session_id = ?")
+            try: rows = conn.execute(sql, (stem, stem)).fetchall()
+            except sqlite3.OperationalError:
+                rows = conn.execute("SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.providerHandleChain') "
+                                    "FROM agent_session_records WHERE session_id = ? OR record_json LIKE ?", (stem, f"%{stem}%")).fetchall()
+            if not rows:
+                sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
+                if sid:
+                    srows = conn.execute("SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.providerHandleChain') "
+                                         "FROM agent_session_records WHERE session_id IN (?, ?)", (sid, sid.lower())).fetchall()
+                    rows = [r for r in srows if not r[1] or stem in str(r[1])]
+            if not rows and os.path.getsize(db_path) <= 64 * 1024 * 1024:
+                rows = conn.execute("SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.providerHandleChain') "
+                                    "FROM agent_session_records WHERE record_json LIKE ?", (f'%"{stem}"%',)).fetchall()
+        finally: conn.close()
+    except Exception:
+        return None
+    return any(str(conv or "").strip() == "Home" for conv, _ in rows) if rows else None
+def _maybe_write_home_tail(data: dict, jsonl_path: Path, scene: str, explicit_bot_dir: str) -> None:
+    if scene != "rollover" or not data.get("last_turns"): return
+    try:
+        bot_dir = os.path.expanduser((explicit_bot_dir or "").strip())
+        if not bot_dir:
+            cwd, root = str(data.get("cwd") or ""), os.path.realpath(os.path.expanduser(os.environ.get("ORCA_ROOT") or "~/.orca"))
+            rc = os.path.realpath(cwd) if cwd and cwd != "(unknown)" else ""
+            if not (rc.startswith(os.path.join(root, "bots") + os.sep) and os.path.isfile(os.path.join(rc, "bot.json"))): return
+            db_path = os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(root, "agent-session-domain.db")
+            verdict = _db_home_identity(jsonl_path.stem, db_path)
+            if verdict is None:
+                fu = str(data.get("first_raw_user") or "").lstrip()
+                if fu.startswith("You are working inside Orca") or (
+                    fu.startswith(("──── From:", "---- From:")) and "ORCA:SIDE-CHAT" not in fu and "[自动换新]" not in fu
+                ): return
+            elif not verdict: return
+            bot_dir = rc
+        content, mem_dir = render_home_tail(data, jsonl_path, bot_dir).encode("utf-8"), os.path.join(bot_dir, "memory")
+        os.makedirs(mem_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".last_home_tail_", dir=mem_dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content); fh.flush(); os.fsync(fh.fileno())
+            os.replace(tmp_path, os.path.join(mem_dir, "last-home-tail.md"))
+        except Exception:
+            try: os.unlink(tmp_path)
+            except OSError: pass
+            raise
+    except Exception as exc:
+        print(f"WARN: last-home-tail write skipped: {exc}", file=sys.stderr)
 
 
 def render_card(data: dict, jsonl_path: Path, scene: str, goal_override: str, max_lines: int) -> str:
@@ -298,6 +470,7 @@ def main() -> int:
         help="Handoff scenario tag",
     )
     ap.add_argument("--max-lines", type=int, default=40, help="Hard line cap (default 40)")
+    ap.add_argument("--bot-dir", default="", help="Optional Orca bot dir for memory/last-home-tail.md")
     args = ap.parse_args()
 
     jp = Path(args.jsonl).expanduser().resolve()
@@ -308,6 +481,7 @@ def main() -> int:
     data = parse_transcript(jp)
     card = render_card(data, jp, args.scene, args.goal, max(12, args.max_lines))
     print(card)
+    _maybe_write_home_tail(data, jp, args.scene, args.bot_dir)
     return 0
 
 

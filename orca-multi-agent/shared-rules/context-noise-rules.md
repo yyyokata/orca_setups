@@ -13,7 +13,7 @@
 
 2. **高水位 × 跨 TTL 主动 Rollover 与 Home 换新（唯一阈值，免请示自执行）**
    - **唯一触发阈值**（任一命中即触发）：① 已触发 **1 次**自动压缩；② 会话文件 `> 5 MB`；③ Home 连续运行 `24–48h`；④ 上下文 `> 100k` 且静默超过缓存 TTL（`> 30 min`）。
-   - **执行动作**：先将未完结事项交割至独立 `--chat new` 并用 `extract_handoff_card.py` 浓缩标准交接单（`≤40` 行，详见 `handoff-protocol.md`），确认无活跃 Worker 与在途回执后，子对话换新续跑、各 Bot 在各自 Home **直接自执行 `orca bot new-chat`（免逐次请示 Owner，不替其他 Bot 执行）**。
+   - **执行动作**：先将未完结事项交割至独立 `--chat new` 并用 `extract_handoff_card.py` 浓缩标准交接单（`≤40` 行，详见 `handoff-protocol.md`），确认无活跃 Worker 与在途回执后，子对话换新续跑、各 Bot 在各自 Home **直接自执行 `orca bot new-chat`（免逐次请示 Owner，不替其他 Bot 执行）**。Home 换新前统一执行 `extract_handoff_card.py --jsonl <path> --scene rollover` 将上一轮最后 3 句真实人机对话原子落盘至 `memory/last-home-tail.md`，新 Home 首轮由 `post_compact_pointer.py` 一次性消费并面向 Owner 可见展示（全队 3 Bot 通用，保持文件 `<= 8KB`）。
 
 3. **只读探测合批 / 并行（消减碎步串行 Bash）**
    - 信息探测、多状态查询（`orca` / `cli-tool` / `git` / `grep` / `sed`）尽量在**单轮并行发多个 tool_use**，或合并为一次只读复合脚本输出，避免把 1~2 轮能拿齐的事实拆成 6~10 轮单发 `Bash`（每多一轮都重复支付整段历史上下文 `cache_read` + TTFT）。
