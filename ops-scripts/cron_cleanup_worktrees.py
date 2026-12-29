@@ -773,6 +773,39 @@ def write_state_atomic(path, obj):
         raise
 
 
+CLI_HELP_TARGETS = {"cli-tool": "ci-platform mr get|ci-platform mr status|ci-platform mr close|ci-platform mr comment|ci-platform mr list|ci-platform pipeline runs get|pipeline pipeline-run list|lg-admin torch release package get|scm repo version get".split("|"), "orca": "orchestration send|orchestration worker-start|bot item|bot item set|bot chats".split("|")}
+
+def _refresh_cli_help_cache(live, cache_dir=None, env=None):
+    env = os.environ if env is None else env; cdir = os.path.abspath(os.path.expanduser(str(cache_dir or env.get("CLI_HELP_CACHE_DIR") or "~/.orca/state/cli-help-cache"))); vpath = os.path.join(cdir, "versions.json")
+    try: versions = json.load(open(vpath, encoding="utf-8")); versions = versions if isinstance(versions, dict) else {}
+    except Exception: versions = {}
+    def _run(argv):
+        try: p = subprocess.run(argv, capture_output=True, text=True, timeout=10, env=env); return p.returncode, (p.stdout or "").strip() or (p.stderr or "").strip()
+        except Exception as exc: return -1, str(exc)
+    def _atomic(path, text):
+        d = os.path.dirname(path) or "."; os.makedirs(d, exist_ok=True); fd, tmp = tempfile.mkstemp(prefix=".cli-help-", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh: fh.write(text)
+            os.replace(tmp, path)
+        except Exception: os.path.exists(tmp) and os.unlink(tmp); raise
+    env = dict(env, PATH=os.pathsep.join([env.get("PATH", ""), "/usr/local/bin", os.path.expanduser("~/.local/bin"), os.path.join(ORCA_ROOT, "cli", "bin")])); pending, refreshed = [], []
+    for tool, subs in CLI_HELP_TARGETS.items():
+        name = (env.get("ORCA_CLI_COMMAND") or "orca") if tool == "orca" else tool; binary = shutil.which(name, path=env["PATH"]); rc, out = _run([binary, "--version"]) if binary else (-1, "")
+        if not (ver := out.splitlines()[0].strip() if rc == 0 and out else ""): print(f"[cli-help-cache] WARN {tool}: unavailable ({name}, rc={rc})", file=sys.stderr); continue
+        if versions.get(tool) != ver or any(not os.path.isfile(f) or os.path.getsize(f) <= 0 for f in (os.path.join(cdir, f"{tool}__{'_'.join(s.split())}.txt") for s in subs)): pending.append((tool, binary, ver, subs))
+    if not pending: return {"refreshed": [], "pending": []}
+    if not live: print("[cli-help-cache] DRY-RUN would refresh: " + ", ".join(f"{t}={v}" for t, _, v, _ in pending), file=sys.stderr); return {"refreshed": [], "pending": [p[0] for p in pending]}
+    def _cache_one(tool, binary, sub):
+        rc, out = _run([binary, *sub.split(), "--help"])
+        if rc != 0 or not out: print(f"[cli-help-cache] WARN {tool} {sub}: rc={rc} empty={not out}", file=sys.stderr); return False
+        try: _atomic(os.path.join(cdir, f"{tool}__{'_'.join(sub.split())}.txt"), out); return True
+        except Exception as exc: print(f"[cli-help-cache] WARN {tool} {sub}: write failed: {exc}", file=sys.stderr); return False
+    for tool, binary, ver, subs in pending:
+        if all([_cache_one(tool, binary, sub) for sub in subs]): versions[tool] = ver; refreshed.append(tool)
+    try: _atomic(vpath, json.dumps(versions, ensure_ascii=False, indent=2))
+    except Exception as exc: print(f"[cli-help-cache] WARN versions.json write failed: {exc}", file=sys.stderr)
+    return {"refreshed": refreshed, "pending": [t for t, *_ in pending if t not in refreshed]}
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     mode = ap.add_mutually_exclusive_group()
@@ -801,6 +834,8 @@ def main():
             if live:
                 append_log(args.log_file, line)
             return 0
+        try: _refresh_cli_help_cache(live, env=env)
+        except Exception as exc: print(f"[cli-help-cache] WARN {type(exc).__name__}: {exc}", file=sys.stderr)
         try:
             s = run_cleanup(args, env)
         except Exception as exc:

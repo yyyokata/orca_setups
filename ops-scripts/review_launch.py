@@ -161,6 +161,29 @@ def _launch(cmd, dry_run, pack_dir, role, level, round_, scope):
     if m:
         _register(m.group(1), {"pack_dir": str(pack_dir), "role": role, "level": level, "round": round_, "scope": scope, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")})
     return p.returncode
+def _run_smoke_gate(args, out_dir):
+    epath = os.path.join(out_dir, "smoke_evidence.json")
+    try: g = subprocess.run(["git", "-C", args.repo, "rev-parse", "--verify", f"{args.head}^{{commit}}"], capture_output=True, text=True, timeout=10); cur = g.stdout.strip() if g.returncode == 0 else ""
+    except Exception: cur = ""
+    if args.smoke_cmd is not None:
+        if not args.smoke_cmd.strip(): print("[smoke-gate][BLOCK] empty --smoke-cmd", file=sys.stderr); sys.exit(2)
+        try:
+            p = subprocess.run(args.smoke_cmd, shell=True, cwd=args.repo, capture_output=True, text=True, timeout=120); rc, so, se = p.returncode, p.stdout or "", p.stderr or ""
+        except Exception as exc:
+            rc, so, se = (124 if isinstance(exc, subprocess.TimeoutExpired) else -1), "", str(exc)
+        rec = {"cmd": args.smoke_cmd, "exit_code": rc, "head_sha": cur, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "stdout_tail": so[-500:], "stderr_tail": se[-500:]}
+        fd, tmp = tempfile.mkstemp(prefix=".smoke_evidence.", dir=out_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(rec, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, epath)
+        except Exception: os.path.exists(tmp) and os.unlink(tmp); raise
+        if rc != 0 or not cur: print(f"[smoke-gate][BLOCK] smoke-cmd rc={rc} head_sha={cur or 'invalid'} evidence={epath}", file=sys.stderr); sys.exit(2)
+        print(f"[smoke-gate][OK] smoke-cmd rc=0 head_sha={cur} evidence={epath}"); return
+    if args.round != 1 or args.no_smoke_gate: return
+    try: ev = json.load(open(epath, encoding="utf-8"))
+    except Exception: ev = {}
+    if isinstance(ev, dict) and ev.get("exit_code") == 0 and cur and ev.get("head_sha") == cur: print(f"[smoke-gate][OK] evidence={epath} head_sha={cur}"); return
+    print(f"[smoke-gate][BLOCK] missing/stale smoke_evidence.json expected_sha={cur or 'invalid'} evidence={epath}", file=sys.stderr); sys.exit(2)
 def _cmd_start(args):
     if not args.scope:
         print("ERROR: 必须显式提供 --scope small|medium|large（不得以 --max-net/--no-bloat-gate 或缺省代替；无标输入请报告缺失，禁止猜分档）", file=sys.stderr); return 2
@@ -174,6 +197,7 @@ def _cmd_start(args):
             print("BLOCKED: prev-pack verdict.json 缺失/非法/缺字段", file=sys.stderr); return 2
         if v["p0"] == 0 and v["p1"] == 0 and not v["blocking"]:
             print("BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审", file=sys.stderr); return 2
+    os.makedirs(args.out, exist_ok=True); _run_smoke_gate(args, args.out)
     prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", args.out, "--role", "a4" if args.round >= 2 else "a3"]
     prep += ["--scope", args.scope]
     if args.min_level: prep += ["--min-level", args.min_level]
@@ -260,6 +284,7 @@ def main(argv=None):
     s.add_argument("--min-level", type=_level_arg, default=None)
     s.add_argument("--max-net", type=int, default=None); s.add_argument("--no-bloat-gate", action="store_true")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--smoke-cmd", default=None); s.add_argument("--no-smoke-gate", action="store_true")
     v = sub.add_parser("verify")
     v.add_argument("--pack", required=True); v.add_argument("--findings", action="append", required=True)
     v.add_argument("--worktree", required=True); v.add_argument("--repo-project", default=None)
