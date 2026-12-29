@@ -71,7 +71,7 @@
     },
     {
       "name": "relay-source",
-      "path": "~/Workspace/orca-session-relay",
+      "path": "~/Workspace/environment/orca-session-relay",
       "ignore": [
         "state.json",
         "tokens.json"
@@ -195,7 +195,7 @@
     },
     {
       "name": "relay-source",
-      "source": "~/Workspace/orca-session-relay",
+      "source": "~/Workspace/environment/orca-session-relay",
       "target": "relay",
       "kind": "dir",
       "mode": "transform",
