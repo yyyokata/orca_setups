@@ -179,6 +179,7 @@ _REVIEW_HAND = re.compile(r"\[review:(?:l[0-3]|auto)\]", re.I); _SCOPE_EXEMPT = 
 _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
 _OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
+def _owner_override(cmd: str = "") -> bool: return os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or bool(_OWNER.search(cmd))
 _A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "enforce"; _A12_EXPECTED_MODEL = "provider-primary/fast-model[1m]"
 _SED_RANGE_RE = re.compile(r"^\d+(?:,(?:\d+|\$))?p(?:;\d+(?:,(?:\d+|\$))?p)*$")
 _READONLY_PROGS = {"cd", "pwd", "echo", "printf", "ls", "wc", "stat", "true", "cat", "nl", "head", "tail", "sed"}
@@ -242,8 +243,8 @@ def _perf_bash_pattern(cmd: str) -> str | None:
             if _POLL_SLEEP_RE.search(frag) and (_POLL_TARGET_RE.search(frag) or (scoped and _POLL_GENERIC_RE.search(frag))): return "manual_poll"
     if "jump_session.py" in cmd and _PERF_JUMP_RE.search(cmd) and (_JS_CALL_RE.search(cmd) or _JS_VAR_RE.search(cmd)): return "unread_perf_jump"
     return None
-def _perf_bash_mode() -> str:
-    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1": return "OFF"
+def _perf_bash_mode(cmd: str = "") -> str:
+    if _owner_override(cmd): return "OFF"
     path = os.environ.get("ORCA_GUARD_ENFORCE_PATH") or os.environ.get("ORCA_GUARD_ENFORCE_CONFIG") or os.path.expanduser("~/.orca/state/guard_enforce.json")
     mode = str(_load_json(path).get("perf_skill_bash_gate") or "SHADOW").strip().upper()
     return mode if mode in ("SHADOW", "ENFORCE", "OFF") else "SHADOW"
@@ -383,7 +384,7 @@ def _check_py_json(cmd: str) -> str | None:
         hit = True
     return "python -c 纯 JSON 提取" if hit else None
 def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
-    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd): return None
+    if _owner_override(cmd): return None
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
     hits: list[tuple[str, str]] = []
     if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
@@ -403,7 +404,7 @@ def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     return None
 
 def _hard_gate(cmd: str) -> str | None:
-    if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd) or "orchestration" not in cmd: return None
+    if _owner_override(cmd) or "orchestration" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
     for seg in _invocations(toks, "worker-start"):
         if "--help" in seg or "-h" in seg: continue
@@ -425,6 +426,49 @@ def _hard_gate(cmd: str) -> str | None:
                 vd = _load_json(os.path.join(str(ent.get("pack_dir") or ""), "verdict.json"))
                 if vd and vd.get("p0") == 0 and vd.get("p1") == 0 and not vd.get("blocking"): return _DENY_D
     return None
+
+
+_CLI_HELP_TARGETS = {
+    "cli-tool": {("ci-platform", "mr", "get"), ("ci-platform", "mr", "status"), ("ci-platform", "mr", "close"), ("ci-platform", "mr", "comment"), ("ci-platform", "mr", "list"), ("ci-platform", "pipeline", "runs", "get"), ("pipeline", "pipeline-run", "list"), ("lg-admin", "torch", "release", "package", "get"), ("scm", "repo", "version", "get")},
+    "orca": {("orchestration", "send"), ("orchestration", "worker-start"), ("bot", "item"), ("bot", "item", "set"), ("bot", "chats")},
+}
+_HELP_FILTERS = {"cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "sed", "cut", "sort", "uniq", "wc", "tr", "nl", "column", "jq", "awk"}
+def _help_filter_ok(seg: list[str]) -> bool:
+    if not seg: return False
+    b, a = os.path.basename(seg[0]), seg[1:]
+    if b not in _HELP_FILTERS: return False
+    if b == "sed" and any(x == "--in-place" or x.startswith("--in-place=") or (x.startswith("-") and not x.startswith("--") and "i" in x[1:]) for x in a): return False
+    if b == "sort" and any(x in ("-o", "--output", "--compress-program") or x.startswith(("--output=", "--compress-program=")) for x in a): return False
+    if b == "rg" and any(x == "--pre" or x.startswith("--pre=") for x in a): return False
+    if b == "uniq" and len([x for x in a if not x.startswith("-")]) > 1: return False
+    if b == "awk" and any("system" in x or ">" in x or "|" in x for x in a): return False
+    return True
+def _cli_help_gate(cmd: str) -> str | None:
+    if _owner_override(cmd): return None
+    try:
+        s = _preclean_cmd(cmd.strip())
+        if not s: return None
+        lex = shlex.shlex(s, posix=True, punctuation_chars=";&|\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
+        stages, cur = [], []
+        for t in lex:
+            if t == "|":
+                if not cur: return None
+                stages.append(cur); cur = []
+            elif t and set(t) <= _SEP_CHARS: return None
+            else: cur.append(t)
+        if cur: stages.append(cur)
+        if not stages: return None
+        first = stages[0]; tool = "orca" if first and first[0] == "${ORCA_CLI_COMMAND:-orca}" else (first[0] if first else "")
+        if tool not in _CLI_HELP_TARGETS or "--help" not in first: return None
+        rest = first[1:]; core = [(i, t) for i, t in enumerate(rest) if t not in ("--help", "--json")]; sub = tuple(t for _, t in core)
+        if not core or sub not in _CLI_HELP_TARGETS[tool] or rest.index("--help") <= core[-1][0]: return None
+        if not all(_help_filter_ok(st) for st in stages[1:]): return None
+        cdir = os.path.abspath(os.path.expanduser(os.environ.get("CLI_HELP_CACHE_DIR") or "~/.orca/state/cli-help-cache"))
+        path = os.path.join(cdir, f"{tool}__{'_'.join(sub)}.txt")
+        if not (os.path.isfile(path) and os.path.getsize(path) > 0): return None
+        return f"[cli-help-cache] 命中已缓存帮助（{tool} {' '.join(sub)} --help）：请用 Read(file_path={path}) 读取该缓存，勿重跑 --help。"
+    except Exception:
+        return None
 
 
 def main() -> int:
@@ -453,8 +497,11 @@ def main() -> int:
             if hit := _shadow_gates(cmd, payload):
                 tel_done = True
                 return _deny(hit[0], hit[1])
+            if reason := _cli_help_gate(cmd):
+                tel_done = True
+                return _deny(reason)
         pat = _perf_bash_pattern(cmd) if isinstance(cmd, str) else None
-        mode = ("OFF" if _OWNER.search(cmd) else _perf_bash_mode()) if pat else "OFF"
+        mode = _perf_bash_mode(cmd) if pat else "OFF"
         if pat and mode != "OFF":
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import post_compact_pointer as pcp
             if pat == "unread_perf_jump" and pcp._read_skills(str(payload.get("transcript_path") or ""), _PERF_SKILLS, any_one=True): pat = None
