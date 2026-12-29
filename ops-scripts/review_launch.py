@@ -189,7 +189,7 @@ def _cmd_start(args):
     if args.min_level and LEVEL_RANK.get(m.get("effective_level"), -1) < LEVEL_RANK[args.min_level]:
         print(f"ERROR: prep effective_level={m.get('effective_level')!r} 低于 --min-level {args.min_level}（单向升档未生效）", file=sys.stderr); return 2
     level, gate = m.get("effective_level"), m.get("gate")
-    a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "shadow")  # Item 297: default shadow (observe only, no inject); override via --a1-prep/ORCA_A1_PREP_MODE (off=rollback)
+    a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "auto")  # Item 297: default auto (non-blocking, fallback on error); rollback via --a1-prep off|shadow or ORCA_A1_PREP_MODE=off|shadow
     if a1.get("status") not in ("skip", "dry-run"):
         m["a1_prep"] = a1["status"]
         with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f: json.dump(m, f, ensure_ascii=False, indent=2)
