@@ -26,10 +26,12 @@ import shlex
 import sys
 import time
 
-def _tel(action, saved=0, code=0):
+def _tel(action, saved=0, code=0, **extra):
     try:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps({"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_bash_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}, ensure_ascii=False) + "\n")
+        rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "pre_bash_guard", "action": action, "bytes_saved": int(saved), "exit": int(code)}
+        rec.update(extra)
+        with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
 
 SMALL_OUTPUT_BYTES = 16320  # 16KB budget minus 64B headroom for `Exit code N\n`
@@ -164,13 +166,15 @@ _DENY_A = "开发派单已废弃 [review:auto] 且禁手写 [review:L?]；请改
 _DENY_B = "跨 Bot 审查类 handoff 必须携带 [scope:small|medium|large]（或 [review:none]/[review:design]），禁止漏标规模！"
 _DENY_C = "禁止手写 orca orchestration worker-start 绕过审查入口，必须使用 ~/.orca/bots/shared-rules/review_launch.py start|verify！"
 _DENY_D = "A4 已 0 P0/0 P1 放行或达 3 轮上限，严禁为 P2/P3 自动续审；Owner 明确点名可用 ORCA_OWNER_OVERRIDE=1！"
+_DENY_E = "A1/A2 Worker 必须显式传 --model provider-primary/fast-model[1m] --effort max；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1！"
 _REVIEW_HAND = re.compile(r"\[review:(?:l[0-3]|auto)\]", re.I); _SCOPE_EXEMPT = re.compile(r"\[scope:(?:small|medium|large)\]|\[review:(?:none|design)\]", re.I)
 _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
 _OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
+_A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "shadow"
 
-def _deny(reason: str) -> int:
-    _tel("deny")
+def _deny(reason: str, logged: bool = False) -> int:
+    if not logged: _tel("deny")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False))
     return 0
 
@@ -204,15 +208,28 @@ def _invocations(toks: list[str], sub: str):
 
 def _first_line(s: str) -> str: return s.split("\n", 1)[0]
 
+def _head(seg: list[str]) -> str: return "\n".join(_flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")] + [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")])
+
 def _hard_gate(cmd: str) -> str | None:
     if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER.search(cmd) or "orchestration" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
+    nlex = shlex.shlex(re.sub(r"\\\r?\n", " ", cmd), posix=True, punctuation_chars="();<>|&\n"); nlex.whitespace = " \t\r"; nlex.whitespace_split = True; nlex.commenters = ""; ntoks = list(nlex)
     for seg in _invocations(toks, "worker-start"):
-        head = _flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")]
-        head += [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")]
-        text = "\n".join(head)
+        if "--help" in seg or "-h" in seg: continue
+        text = _head(seg)
         if _G2_EXEMPT.search(text): continue
         if _G2_REVIEW.search(text): return _DENY_C
+    for seg in _invocations(ntoks, "worker-start"):
+        if "--help" in seg or "-h" in seg or "--terminal" in seg: continue
+        text = _head(seg)
+        if _A12_RE.search(text) and not _A34_RE.search(text):
+            if not ("--retry-of" in seg and not _flags(seg, "--model") and not _flags(seg, "--effort")):
+                if _flags(seg, "--model") != ["provider-primary/fast-model[1m]"] or [e.lower() for e in _flags(seg, "--effort")] != ["max"]:
+                    m = os.environ.get("ORCA_A1A2_GUARD_MODE", DEFAULT_A12_MODE).strip().lower(); mode = m if m in ("shadow", "enforce") else DEFAULT_A12_MODE
+                    if mode == "shadow":
+                        _tel("shadow_hit", rule="a1_a2_model_route", mode="shadow")
+                    else:
+                        _tel("deny", rule="a1_a2_model_route", mode="enforce"); return _DENY_E
     for seg in _invocations(toks, "send"):
         tos = [v.strip().lower() for v in _flags(seg, "--to")]
         if any(v in ("bot:Lead", "bot:Utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
@@ -251,7 +268,7 @@ def main() -> int:
         cmd = tool_input.get("command")
         if isinstance(cmd, str) and (reason := _hard_gate(cmd)):
             tel_done = True
-            return _deny(reason)
+            return _deny(reason, reason == _DENY_E)
         if tool_input.get("run_in_background") or not isinstance(cmd, str) or not should_wrap(cmd):
             print("{}")
             return 0

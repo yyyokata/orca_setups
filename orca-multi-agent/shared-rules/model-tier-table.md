@@ -42,6 +42,7 @@
 | **Utility** | 非项目日常与元治理 | 工具/环境排查、A0 静态脚本与 SSOT 一致性治理、Token/缓存/返工率度量与每日 `23:30` 轻量复盘、`orca_setups` 脱敏同步；**凡涉及脚本/同步/配置代码改动一律按 `code-review-protocol.md` 在内部走独立强模型 A3/A4 审阅门禁（L1 ≥1 席强模型、L2 异构双强，严禁 `fast-model:max` 单席写完直推 `crontab` 或公开仓）** | 不介入业务方案与业务仓代码审阅裁决；不跳过强模型审阅直推运维代码 |
 
 > **写席位与盲审隔离**：写任务一律独立 `new-child` worktree，同仓每批 3～4 写席位；只读审查不占写席位，且绝不复用实现者上下文。
+> **实机压测与环境准备拆档**：装包、清盘、下模型、启停服务、轮询等待与矩阵采集等机械步骤一律走 `fast-model:max` + `local-debug-helper`/`serving-performance`/`jump-remote-session` 既有脚本（禁止用 `reasoning-model`/`frontier-model` 手敲百轮 SSH/`sleep`）；强模型仅在采集落盘后用 1–5 轮做指标归因与裁决。
 
 ## 五、任务分级（T0–T4）与灰度实验矩阵（G1–G4）
 
