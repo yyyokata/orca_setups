@@ -43,6 +43,7 @@
 
 > **写席位与盲审隔离**：写任务一律独立 `new-child` worktree，同仓每批 3～4 写席位；只读审查不占写席位，且绝不复用实现者上下文。
 > **实机压测与环境准备拆档**：装包、清盘、下模型、启停服务、轮询等待与矩阵采集等机械步骤一律走 `fast-model:max` + `local-debug-helper`/`serving-performance`/`jump-remote-session` 既有脚本（禁止用 `reasoning-model`/`frontier-model` 手敲百轮 SSH/`sleep`）；强模型仅在采集落盘后用 1–5 轮做指标归因与裁决。
+> **A2 两段打包交卷与机械自动化原生降档（全队复用）**：① `Lead` / `Utility` 的 A2（`fast-model:max`）在单轮内打包完成「编码 + 语法/单测/最小烟测 + commit 回报 `BASE..HEAD`」；过审后交付段同样单轮打包完成（Utility侧：`deploy_script.py` + `cron_sync_setups.py` + 线上只读烟测；Lead侧：推分支 + 建/更 Draft MR + 挂 0-Token `ci_watch.py`），禁止协调者拆多轮手跑；② 所有 `+2h` 验活、台账核对、CI 终态回查类自动化创建时一律显式传 `--model`/`--effort` 为 `fast-model:max`（纯机械）或 `reasoning-model:medium`（轻判断），不得默认继承 `reasoning-model:high`。
 
 ## 五、任务分级（T0–T4）与灰度实验矩阵（G1–G4）
 
