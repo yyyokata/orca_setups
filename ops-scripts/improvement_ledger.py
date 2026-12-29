@@ -14,12 +14,22 @@ MR_LEDGER_DB_PATH = os.environ.get("ORCA_MR_LEDGER_DB") or os.path.expanduser("~
 DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{2}:\d{2})"); MMDD_RE = re.compile(r"(?<!\d)(\d{2}-\d{2})\s+(\d{2}:\d{2})")
 TIME_RE = re.compile(r"(?<![\d:+\-])(\d{2}):(\d{2})(?![\d:])"); DEPLOY_RE = re.compile(r"已上线|原子上线|原子部署|已部署|SHADOW|Shadow|Enforce|ENFORCE"); FREEZE_RE = re.compile(r"冻结|暂停|重启后|等待重启")
 UNTIL_RE = re.compile(r"(?i)\b(?:until|check|sla|by)\s*[:=]\s*(?:\d{4}-)?(\d{2}-\d{2})[T\s]+(\d{2}:\d{2})"); SINCE_RE = re.compile(r"(?i)\bsince\s*[:=]\s*[^\s|\]]+")
+# 语义实盘真伪由Planner/Owner 复审裁决并通过 --reviewed-by 落库，脚本仅守结构门禁。
+PAIRED_AB_RE = re.compile(r"(?:->|→|\bvs\.?\b|对比|较基线|较改前|A\([^)]*\).*B\()", re.I)
+PENDING_RE = re.compile(r"待(?:[\+\d]|实盘|复核|验|观察|首跑|今晚|Planner)|回溯中|验收中")
 
 def parse_ts(v):
     try: t = dt.datetime.fromisoformat(str(v or "")); return (t if t.tzinfo else t.replace(tzinfo=CST)).astimezone(CST)
     except Exception: return None
 def clean(t):
     return re.sub(r"\s+", " ", re.sub(r"(?<!\w)#\d+", "", str(t or "")).replace("|", "/")).strip()
+def validate_write(a, stage, ab, it=None):
+    if stage in ("ab", "verified") and (a.cmd == "add" or a.stage is not None or a.ab_metrics is not None):
+        s = clean(ab)
+        if not s or not PAIRED_AB_RE.search(s): raise ValueError(f"cannot set stage={stage} (missing_paired_ab): ab_metrics requires paired A->B contrast")
+        if stage == "verified" and PENDING_RE.search(s): raise ValueError("cannot set stage=verified (pending_or_unmet): ab_metrics contains pending/unmet marker")
+    if stage == "verified" and (a.cmd == "add" or a.stage == "verified") and not clean(a.reviewed_by or (it or {}).get("reviewed_by")):
+        raise ValueError("verified requires --reviewed-by <reviewer> (e.g. Planner)")
 def cut(t, n):
     raw = t.encode("utf-8"); return t if len(raw) <= n else raw[:max(0, n - 3)].decode("utf-8", "ignore") + "…"
 def write_atomic(path, text):
@@ -105,26 +115,24 @@ def cmd_sync(a):
     os.makedirs(os.path.dirname(os.path.abspath(a.json)) or ".", exist_ok=True)
     with open(a.json + ".lock", "a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        data = load_json(a.json); items = data["items"]; now = dt.datetime.now(CST); changed, closed, active = False, [], []
+        data = load_json(a.json); items = data["items"]; now = dt.datetime.now(CST); changed, closed, active, stale = False, [], [], []
         states, db_ok = load_item_states([iid(it) for it in items if it.get("stage") not in CLOSED], a.items_db, a.ledger_db)
         for it in items if db_ok else []:
             row = states.get(iid(it))
             if it.get("stage") in CLOSED or not row: continue
-            st = row["status"]; entry = parse_ts(it.get("updated_at")); upd = ms_ts(row.get("updated_at"))
-            if st in ("done", "canceled") and (cts := ms_ts(row.get("closed_at")) or upd) and (entry is None or cts > entry) and ((st == "done" and it.get("stage") in ("apply", "ab")) or (st == "canceled" and it.get("stage") != "plan")):
-                it["stage"] = "verified" if st == "done" else "canceled"; it["next_check"] = "已闭环" if st == "done" else "已取消"; cn = clean(row.get("close_note"))
-                if st == "done" and not clean(it.get("ab_metrics")) and cn: it["ab_metrics"] = cut(cn, 80)
-                it["updated_at"] = cts.isoformat(timespec="seconds"); closed.append(it.get("id")); changed = True
+            st = row["status"]; entry = parse_ts(it.get("updated_at")); upd = ms_ts(row.get("updated_at")); cts = ms_ts(row.get("closed_at")) or upd
+            if st == "done" and cts and (entry is None or cts > entry) and it.get("stage") in ("apply", "ab"): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "done_needs_review"})
+            elif st == "canceled" and cts and (entry is None or cts > entry) and it.get("stage") != "plan": it["stage"] = "canceled"; it["next_check"] = "已取消"; it["updated_at"] = cts.isoformat(timespec="seconds"); closed.append(it.get("id")); changed = True
             elif st == "waiting" and upd and (entry is None or upd > entry):
                 note = row.get("wait_note") or ""; win = extract_window(note, ref=upd, roll_midnight=True) or extract_window(row.get("wait_until") or "", ref=upd, roll_midnight=True); touched = False
                 if win and extract_window(it.get("next_check"), ref=entry, roll_midnight=False) != win: it["next_check"] = f"{win}验收"; touched = True
-                if it.get("stage") == "code" and DEPLOY_RE.search(note) and not FREEZE_RE.search(note): it["stage"] = "ab"; touched = True
+                if it.get("stage") == "code" and DEPLOY_RE.search(note) and not FREEZE_RE.search(note): it["stage"] = "apply"; touched = True
                 if touched: it["updated_at"] = upd.isoformat(timespec="seconds"); active.append(it.get("id")); changed = True
             elif st == "working" and upd and (entry is None or upd > entry) and it.get("stage") in ("apply", "ab"):
                 wt = win_ts(extract_window(it.get("next_check"), ref=entry, roll_midnight=False), now)
                 if wt and (now - wt) > dt.timedelta(minutes=30): it["next_check"] = "验收/推进中"; it["updated_at"] = upd.isoformat(timespec="seconds"); active.append(it.get("id")); changed = True
-        stale = []
-        for it in [x for x in items if x.get("stage") not in CLOSED]:
+        seen = {s["id"] for s in stale}
+        for it in [x for x in items if x.get("stage") not in CLOSED and x.get("id") not in seen]:
             row = states.get(iid(it)); upd = ms_ts(row.get("updated_at")) if row else None; entry = parse_ts(it.get("updated_at")); st = row["status"] if row else ""; cts = (ms_ts(row.get("closed_at")) or upd) if row else None
             mismatch = row and cts and (entry is None or cts > entry) and ((st == "done" and it["stage"] in ("plan", "code")) or (st == "canceled" and it["stage"] == "plan"))
             wt = win_ts(extract_window(it.get("next_check"), ref=entry, roll_midnight=False), now)
@@ -145,6 +153,7 @@ def main():
         if name == "set": q.add_argument("id", type=int); q.add_argument("--title")
         else: q.add_argument("--title", required=True); q.add_argument("--id", type=int)
         for f in FIELDS[3:]: q.add_argument("--" + f.replace("_", "-"), dest=f)
+        q.add_argument("--reviewed-by")
     a = p.parse_args()
     try:
         if a.cmd == "sync": print(json.dumps(cmd_sync(a), ensure_ascii=False)); return 0
@@ -157,12 +166,15 @@ def main():
             if a.cmd == "add":
                 ids = [int(i["id"]) for i in items]; nid = a.id if a.id is not None else (max(ids) + 1 if ids else 1)
                 if nid in ids: raise ValueError(f"duplicate id: {nid}")
-                items.append({"id": nid, "title": a.title, "item_id": a.item_id, "stage": a.stage, "plan_note": a.plan_note or "", "code_note": a.code_note or "", "apply_note": a.apply_note or "", "ab_metrics": a.ab_metrics or "", "next_check": a.next_check or "", "updated_at": now_iso})
+                validate_write(a, a.stage, a.ab_metrics or "")
+                items.append({"id": nid, "title": a.title, "item_id": a.item_id, "stage": a.stage, "plan_note": a.plan_note or "", "code_note": a.code_note or "", "apply_note": a.apply_note or "", "ab_metrics": a.ab_metrics or "", "next_check": a.next_check or "", "updated_at": now_iso, "reviewed_by": clean(a.reviewed_by or "")})
             else:
                 it = next((i for i in items if int(i.get("id", -1)) == a.id), None)
                 if it is None: raise ValueError(f"id not found: {a.id}")
+                validate_write(a, a.stage if a.stage is not None else it.get("stage"), a.ab_metrics if a.ab_metrics is not None else it.get("ab_metrics"), it)
                 for f in FIELDS:
                     if getattr(a, f, None) is not None: it[f] = getattr(a, f)
+                if a.reviewed_by is not None: it["reviewed_by"] = clean(a.reviewed_by)
                 it["updated_at"] = now_iso
             data["updated_at"] = now_iso
             write_atomic(a.json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
