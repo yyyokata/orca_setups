@@ -176,12 +176,8 @@ L2_INFRA_PATTERNS = (
     re.compile(r'(^|/)prep[_-]?review[_-]?pack([/._-]|$)', re.I),
     re.compile(r'(^|/)(?:(?:python|cpp)[_-])?static[_-]review([/._-]|$)', re.I),
 )
-DEFAULT_L3_PATH_PATTERNS = (
-    re.compile(
-        r'(?:^|/)csrc/inference/([^/]+)/.+\.(?:cc|h|cu|cuh|cpp|hpp|c|py|thrift|proto)$',
-        re.I,
-    ),
-)
+# No implicit path-pattern fallback: only explicit local-profile.json l3_path_patterns apply.
+DEFAULT_L3_PATH_PATTERNS = ()
 L3_PATH_PATTERNS = _sanitize_l3_path_patterns(_CFG.get('l3_path_patterns')) or DEFAULT_L3_PATH_PATTERNS
 
 ANCHOR_ORDER = {
