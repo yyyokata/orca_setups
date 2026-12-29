@@ -10,7 +10,8 @@ Two-layer rule design:
 
 The audit checks:
   * tracked files (default), staged files (`--staged`), or explicit paths (`--path`);
-  * commit author/committer names and emails in `git log --all`;
+  * commit author/committer names and emails in `git log --all`, excluding
+    local `refs/orca/checkpoints/*` refs as scan starting points;
   * effective `git config user.name` / `git config user.email`.
 
 Exit codes:
@@ -417,14 +418,23 @@ def check_git_identity(repo_root: Path, rules, blocked, identity_cfg, counter):
             rules=rules, blocked=blocked, identity_cfg=identity_cfg, counter=counter,
         ))
 
-    # 2) All commit identities in history.
-    proc = run_git(repo_root, "log", "--all", "--format=%H%x09%an%x09%ae%x09%cn%x09%ce")
+    # 2) All commit identities in history. Local Orca checkpoint refs are only
+    #    excluded as scan starting points; commits reachable from any other ref
+    #    or HEAD remain audited.
+    proc = run_git(
+        repo_root, "log", "--exclude=refs/orca/checkpoints/*", "--all",
+        "--format=%H%x09%an%x09%ae%x09%cn%x09%ce",
+    )
     commits = []
-    if proc is not None and proc.returncode == 0:
-        for line in proc.stdout.decode("utf-8", "replace").splitlines():
-            parts = line.split("\t")
-            if len(parts) == 5 and parts[0]:
-                commits.append(parts)
+    if proc is None or proc.returncode != 0:
+        detail = "git log failed" if proc is None else f"git log failed (rc={proc.returncode})"
+        findings.append(("git-identity", f"{scope_repo} commit history", "git-log-failed", detail))
+        counter["git-log-failed"] += 1
+        return findings, 0
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 5 and parts[0]:
+            commits.append(parts)
 
     for sha, author_name, author_email, committer_name, committer_email in commits:
         short = sha[:12]
