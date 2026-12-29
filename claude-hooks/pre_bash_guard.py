@@ -222,7 +222,7 @@ _POLL_TARGET_RE = re.compile(r"nvidia-smi|\bcnmon\b", re.I); _POLL_GENERIC_RE = 
 _JS_PATH = r"""(?:"[^"\n]*/|'[^'\n]*/|[^\s;&|()"']*/)jump_session\.py["']?"""
 _JS_CALL_RE = re.compile(r"""(?:^|[;&|(\n])\s*(?:(?:[^\s;&|()]*python[0-9.]*|bash|sh|env)\s+(?:-\S*\s+)*""" + _JS_PATH + r"""|""" + _JS_PATH + r""")""")
 _JS_VAR_RE = re.compile(r"""(?:^|[;&|\n])\s*[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\n]*/jump_session\.py[^"\n]*"|'[^'\n]*/jump_session\.py[^'\n]*'|[^\s;&|]*/jump_session\.py)(?=[\s;&|]|$)""")
-_MLUrelay-host_RE = re.compile(r"(?:--session(?:\s+|=)['\"]?|SESSION=['\"]?)mlurelay-host(?:['\"]|\b)")
+_MLUrelay_host_RE = re.compile(r"(?:--session(?:\s+|=)['\"]?|SESSION=['\"]?)mlurelay_host(?:['\"]|\b)")
 _PERF_HINT = "[perf-skill-route] 检测到压测/起服类 Bash 操作，实操前先 Read：\n- serving-performance: {root}/serving-performance/SKILL.md\n- local-debug-helper: {root}/local-debug-helper/SKILL.md"
 _POLL_HINT = "[perf-skill-route] 禁止在 Bash 中用 while/for + sleep 手动轮询压测/起服任务；请改用压测/起服 Skill 内置工具或单次采样：\n- serving-performance: {root}/serving-performance/SKILL.md\n- local-debug-helper: {root}/local-debug-helper/SKILL.md\n紧急跳过：仅 Owner 明确授权时设置 ORCA_OWNER_OVERRIDE=1。"
 def _poll_loops(cmd: str) -> list[str]:
@@ -236,7 +236,7 @@ def _poll_loops(cmd: str) -> list[str]:
             if not active: out.append(clean[start:m.end()]); pending.clear()
     return out
 def _perf_bash_pattern(cmd: str) -> str | None:
-    if _MLUrelay-host_RE.search(cmd): return None
+    if _MLUrelay_host_RE.search(cmd): return None
     if "sleep" in cmd.lower() and not _INLINE_CODE_RE.match(cmd):
         scoped = "jump_session.py" in cmd or bool(_PERF_JUMP_RE.search(cmd))
         for frag in _poll_loops(cmd):

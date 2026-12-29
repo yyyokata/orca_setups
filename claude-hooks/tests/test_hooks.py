@@ -849,7 +849,7 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
         lines = [{"type": "assistant", "message": {"content": [u]}} for u in uses]
         self.transcript.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
 
-    def test_channel_b_hit_read_skill_perf-platformperf_and_zero_io(self):
+    def test_channel_b_hit_read_skill_perf_platformperf_and_zero_io(self):
         pcp_hook = str(HOOK_DIR / "post_compact_pointer.py")
         payload = {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
                    "prompt": "请按 GPU6 同卡对称 ABBA 实机压测方案执行"}
@@ -882,10 +882,10 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
 
         self.transcript.write_text("", encoding="utf-8")
         obj3, _ = run_hook(pcp_hook, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
-                                      "prompt": "用 perf-platformperf 查 PilotBench 的 GPU6 ABBA 数据"}, env=self.env)
+                                      "prompt": "用 perf_platformperf 查 PilotBench 的 GPU6 ABBA 数据"}, env=self.env)
         ctx = obj3["hookSpecificOutput"]["additionalContext"]
         self.assertIn("serving-performance", ctx)
-        self.assertNotIn("perf-platform-cli:", ctx)
+        self.assertNotIn("perf_platform-cli:", ctx)
 
         before = len(self.tel_records())
         obj4, _ = run_hook(pcp_hook, {"hook_event_name": "UserPromptSubmit", "transcript_path": str(self.transcript),
@@ -963,7 +963,7 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
             self.assertIn(("inject", "home_tail:owner"),
                           [(r["action"], r.get("detail")) for r in self.tel_records()])
 
-    def test_channel_c_manual_poll_shadow_and_relay-host_health_allow(self):
+    def test_channel_c_manual_poll_shadow_and_relay_host_health_allow(self):
         pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
         cmd = "while true; do sleep 1; nvidia-smi; done"
         obj, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
@@ -982,7 +982,7 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
         self.assertIn("additionalContext", obj_bg["hookSpecificOutput"])
         self.assertNotIn("permissionDecision", obj_bg["hookSpecificOutput"])
         for safe in (
-            "python3 /x/jump_session.py exec --session mlurelay-host --command 'bench qps nsys docker run component-a'",
+            "python3 /x/jump_session.py exec --session mlurelay_host --command 'bench qps nsys docker run component-a'",
             "sleep 2 && ps -ef",
         ):
             obj_s, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
@@ -990,7 +990,7 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
             self.assertNotIn("permissionDecision", obj_s.get("hookSpecificOutput", {}))
             self.assertNotIn("additionalContext", obj_s.get("hookSpecificOutput", {}))
 
-    def test_channel_c_manual_poll_enforce_hint_scope_and_mlurelay-host(self):
+    def test_channel_c_manual_poll_enforce_hint_scope_and_mlurelay_host(self):
         pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
         self.set_guard("ENFORCE")
         poll_payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "transcript_path": str(self.transcript),
@@ -1047,7 +1047,7 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
                                       "transcript_path": str(self.transcript), "tool_input": {"command": generic}}, env=self.env)
         self.assertEqual(outcome(obj3)[0], "rewrite")
         self.assertNotIn("additionalContext", obj3["hookSpecificOutput"])
-        for session in ("--session=mlurelay-host", "--session mlurelay-host"):
+        for session in ("--session=mlurelay_host", "--session mlurelay_host"):
             for cmd in (
                 f'python3 /x/jump_session.py exec {session} --command "while true; do sleep 5; nvidia-smi; done"',
                 f"python3 /x/jump_session.py exec {session} --command 'while true; do sleep 5; nvidia-smi; done'",

@@ -35,10 +35,10 @@ SKILL_ROOT = "~/Workspace/performance/.claude/skills"
 SKILL_RULES = (
     ("local-debug-helper", r"local-debug-helper|开发机起服|nova_serving_toolbox|构建\s*Snapshot"), ("serving-performance", r"serving-performance|实机压测|对称压测|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])(?:GPU[467]|n017)(?![A-Za-z0-9_])"),
     ("metrics-guide", r"metrics-guide|指标前缀|线上指标|打点口径"), ("vendor-pilot-diff", r"pilot[\s_-]*diff|Pilot\s+job|test_platform|pass\s+rule|score\s+diff"),
-    ("perf-platform-cli", r"(?<![A-Za-z0-9_-])perf-platform-cli(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])PilotBench(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Perf\s+(?:Dataset|Task)(?![A-Za-z0-9_])"), ("snapshot-optimization-selector", r"snapshot-optimization|Snapshot\s*优化|Snapshot\s*开关|MLU\s+Snapshot\s+bitmap"),
+    ("perf_platform-cli", r"(?<![A-Za-z0-9_-])perf_platform-cli(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])PilotBench(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Perf\s+(?:Dataset|Task)(?![A-Za-z0-9_])"), ("snapshot-optimization-selector", r"snapshot-optimization|Snapshot\s*优化|Snapshot\s*开关|MLU\s+Snapshot\s+bitmap"),
     ("tune-component-a-serving", r"tune-component-a|component-a\s*调优|serving\s+tuning|maximum\s+stable\s+QPS|(?<![A-Za-z0-9_])infcli(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Pareto(?![A-Za-z0-9_])"),
 )
-SKILL_RES = [(n, re.compile(p, re.I)) for n, p in SKILL_RULES]; _perf-platformPERF_RE = re.compile(r"(?<![A-Za-z0-9_])perf-platformperf(?![A-Za-z0-9_])", re.I)
+SKILL_RES = [(n, re.compile(p, re.I)) for n, p in SKILL_RULES]; _perf_platformPERF_RE = re.compile(r"(?<![A-Za-z0-9_])perf_platformperf(?![A-Za-z0-9_])", re.I)
 ALL_SKILLS = tuple(n for n, _ in SKILL_RULES); SKILL_REAL = {n: os.path.realpath(f"{SKILL_ROOT}/{n}/SKILL.md") for n in ALL_SKILLS}
 
 
@@ -100,7 +100,7 @@ def _match_skills(prompt: str) -> list[str]:
     low = prompt.lower(); extra = {
         "local-debug-helper": "mps" in low and "numa" in low and "component-a" in low, "serving-performance": "压测" in prompt and any(k in low for k in ("qps", "p99", "吞吐", "nsys", "profiler")),
         "metrics-guide": re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", low) and "模型" in prompt}
-    return [n for n, rx in SKILL_RES if (extra.get(n) or rx.search(prompt)) and (n != "perf-platform-cli" or not _perf-platformPERF_RE.search(prompt))]
+    return [n for n, rx in SKILL_RES if (extra.get(n) or rx.search(prompt)) and (n != "perf_platform-cli" or not _perf_platformPERF_RE.search(prompt))]
 
 def _scan_read_line(line: bytes, found: set[str], names: tuple[str, ...] = ALL_SKILLS) -> None:
     if b'"tool_use"' not in line: return

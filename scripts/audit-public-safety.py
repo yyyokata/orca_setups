@@ -23,12 +23,16 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
+import py_compile
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -373,6 +377,38 @@ def scan_bytes(label: str, data: bytes, rules, counter: Counter):
     return scan_text(text, rules, label, counter), False
 
 
+def check_syntax(entries):
+    """Validate Python/JSON/MJS syntax without writing bytecode into the repo."""
+    findings = []
+    def add(rel, exc, kind):
+        findings.append((rel, getattr(exc, "lineno", 0) or 0, kind,
+                         f"{type(exc).__name__}: {getattr(exc, 'msg', exc)}"))
+    with tempfile.TemporaryDirectory(prefix="audit-syntax-") as tmp:
+        tmp, node = Path(tmp), shutil.which("node")
+        for rel, data in entries:
+            suffix = Path(rel).suffix
+            if suffix == ".py":
+                src = tmp / "s.py"; src.write_bytes(data)
+                try:
+                    py_compile.compile(str(src), cfile=str(tmp / "s.pyc"), dfile=rel, doraise=True)
+                except py_compile.PyCompileError as exc:
+                    add(rel, exc.exc_value, "python-syntax")
+            elif suffix == ".json":
+                try:
+                    json.load(io.BytesIO(data))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    add(rel, exc, "json-syntax")
+            elif suffix == ".mjs" and node:
+                src = tmp / "s.mjs"; src.write_bytes(data)
+                proc = subprocess.run([node, "--check", str(src)], capture_output=True)
+                if proc.returncode:
+                    text = proc.stderr.decode("utf-8", "replace").replace(str(src), rel)
+                    hit = re.search(rf"{re.escape(rel)}:(\d+)", text)
+                    findings.append((rel, int(hit.group(1)) if hit else 0, "mjs-syntax",
+                                     " ".join(text.split())[:MAX_SNIPPET] or "node --check failed"))
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Git identity checks
 # ---------------------------------------------------------------------------
@@ -497,6 +533,7 @@ def main(argv=None):
     scanned_files = 0
     binary_files = 0
     git_roots = []
+    syntax_entries = []
 
     if args.path:
         for label, abs_path in walk_paths(args.path):
@@ -504,6 +541,7 @@ def main(argv=None):
             findings, is_bin = scan_bytes(label, data, rules, counter)
             file_findings.extend(findings)
             scanned_files += 1
+            syntax_entries.append((label, data))
             if is_bin:
                 binary_files += 1
             root = find_git_root(abs_path if abs_path.is_dir() else abs_path.parent)
@@ -521,12 +559,21 @@ def main(argv=None):
             repo_root = find_git_root(REPO_ROOT) or REPO_ROOT
             entries = collect_repo_files(repo_root, staged=False)
             git_roots = [repo_root]
+        syntax_entries = entries
         for rel, data in entries:
             findings, is_bin = scan_bytes(rel, data, rules, counter)
             file_findings.extend(findings)
             scanned_files += 1
             if is_bin:
                 binary_files += 1
+
+    file_findings.extend(check_syntax(syntax_entries))
+    node_missing = shutil.which("node") is None
+    mjs_total = sum(rel.endswith(".mjs") for rel, _ in syntax_entries)
+    print(f"syntax_checked: py={sum(r.endswith('.py') for r, _ in syntax_entries)} "
+          f"json={sum(r.endswith('.json') for r, _ in syntax_entries)} mjs={mjs_total} "
+          f"mjs_unverified={mjs_total if node_missing else 0} "
+          f"({'node not found' if node_missing else 'node=ok'})")
 
     identity_findings = []
     commits_checked = 0
