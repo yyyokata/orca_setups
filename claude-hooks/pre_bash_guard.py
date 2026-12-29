@@ -198,9 +198,10 @@ _SHADOW_REASONS = {
     "a1_a2_model_route": _DENY_E,
 }
 
-def _deny(reason: str, extra: dict | None = None) -> int:
-    if extra: _tel("enforce_block" if extra.get("mode") == "ENFORCE" else "deny", 0, 2, **extra)
-    else: _tel("deny")
+def _deny(reason: str, extra: dict | None = None, tel: bool = True) -> int:
+    if tel:
+        if extra: _tel("enforce_block" if extra.get("mode") == "ENFORCE" else "deny", 0, 2, **extra)
+        else: _tel("deny")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False))
     return 0
 
@@ -222,15 +223,264 @@ def _load_json(path: str) -> dict:
 _PERF_SKILLS = ("serving-performance", "local-debug-helper")
 _INLINE_CODE_RE = re.compile(r"^\s*(?:cd\s+[^;&|\n]+&&\s*)?(?:python3?|node)\s+(?:-\S*\s+)*(?:<<|-c\b|-e\b)", re.I)
 _ECHO_RE = re.compile(r"\b(?:echo|printf)\b[^\n;|&]*", re.I)
-_POLL_SLEEP_RE = re.compile(r"\bsleep\b", re.I)
 _POLL_TOKEN_RE = re.compile(r"""(?P<do>(?:;|\n|\s)do(?=$|[;&|\s]))|(?P<done>(?:^|[;&|\n])\s*done(?=$|[;&|\s)'"]))|(?P<start>(?<![A-Za-z0-9_.-])(?:while|for)(?![A-Za-z0-9_.-]))""")
-_POLL_TARGET_RE = re.compile(r"nvidia-smi|\bcnmon\b", re.I); _POLL_GENERIC_RE = re.compile(r"\bps\b|\btail\b", re.I); _PERF_JUMP_RE = re.compile(r"bench|qps|nsys|docker\s+run|(?<![A-Za-z0-9_])component-a(?![A-Za-z0-9_])", re.I)
+_PERF_JUMP_RE = re.compile(r"bench|qps|nsys|docker\s+run|(?<![A-Za-z0-9_])component-a(?![A-Za-z0-9_])", re.I)
 _JS_PATH = r"""(?:"[^"\n]*/|'[^'\n]*/|[^\s;&|()"']*/)jump_session\.py["']?"""
 _JS_CALL_RE = re.compile(r"""(?:^|[;&|(\n])\s*(?:(?:[^\s;&|()]*python[0-9.]*|bash|sh|env)\s+(?:-\S*\s+)*""" + _JS_PATH + r"""|""" + _JS_PATH + r""")""")
 _JS_VAR_RE = re.compile(r"""(?:^|[;&|\n])\s*[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\n]*/jump_session\.py[^"\n]*"|'[^'\n]*/jump_session\.py[^'\n]*'|[^\s;&|]*/jump_session\.py)(?=[\s;&|]|$)""")
 _MLUrelay_host_RE = re.compile(r"(?:--session(?:\s+|=)['\"]?|SESSION=['\"]?)mlurelay_host(?:['\"]|\b)")
 _PERF_HINT = "[perf-skill-route] 检测到压测/起服类 Bash 操作，实操前先 Read：\n- serving-performance: {root}/serving-performance/SKILL.md\n- local-debug-helper: {root}/local-debug-helper/SKILL.md"
 _POLL_HINT = "[perf-skill-route] 禁止在 Bash 中用 while/for + sleep 手动轮询压测/起服任务；请改用压测/起服 Skill 内置工具或单次采样：\n- serving-performance: {root}/serving-performance/SKILL.md\n- local-debug-helper: {root}/local-debug-helper/SKILL.md\n紧急跳过：仅 Owner 明确授权时设置 ORCA_OWNER_OVERRIDE=1。"
+_CTRL_LEADS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{", "}", "command", "builtin", "exec"}
+_ARTIFACT_RE = re.compile(r"""(?ix)(?:^|[/\s])[^\s/]*(?:poll|watch)[^\s/]*\.(?:sh|log|out|txt)(?=$|[\s'\";&|])""")
+_QC_STATUS_RE = re.compile(r"""(?ix)(?:^|[/\s])qc-[^\s/]*status\.(?:log|out|txt)(?=$|[\s'\";&|])""")
+_HEREDOC_RE = re.compile(r"(?<!<)<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+
+def _heredoc_tags(line: str) -> list[str]:
+    """Find heredoc tags on one line, ignoring quoted string literals."""
+    tags = []
+    i, n, q = 0, len(line), ""
+    while i < n:
+        c = line[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < n:
+                i += 2; continue
+            if c == q: q = ""
+            i += 1; continue
+        if c in "'\"":
+            q = c; i += 1; continue
+        if c == "#" and (i == 0 or line[i - 1] in " \t\r\n;&|()"):
+            break
+        if c == "<" and line.startswith("<<", i) and not line.startswith("<<<", i):
+            j = i + 2
+            if j < n and line[j] == "-": j += 1
+            while j < n and line[j] in " \t": j += 1
+            m = re.match(r"(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))", line[j:])
+            if m:
+                tags.append(next(g for g in m.groups() if g))
+                i = j + m.end(); continue
+        i += 1
+    return tags
+
+def _strip_heredocs(cmd: str) -> str:
+    lines = cmd.splitlines(keepends=True); out = []; i = 0; n = len(lines)
+    while i < n:
+        line = lines[i]; out.append(line)
+        tags = _heredoc_tags(line)
+        if tags:
+            for tag in tags:
+                i += 1
+                while i < n and lines[i].strip() != tag:
+                    i += 1
+        i += 1
+    return "".join(out)
+
+def _unquoted_skeleton(text: str) -> str:
+    """Replace quoted string contents and comments with spaces; keep shell syntax."""
+    out = []; i = 0; n = len(text); q = ""
+    while i < n:
+        c = text[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < n:
+                out.append(" "); out.append(" "); i += 2; continue
+            if c == q:
+                q = ""; out.append(" "); i += 1; continue
+            out.append(" "); i += 1; continue
+        if c in "'\"":
+            q = c; out.append(" "); i += 1; continue
+        if c == "\\" and i + 1 < n:
+            out.append(c); out.append(text[i + 1]); i += 2; continue
+        if c == "#" and (i == 0 or text[i - 1] in " \t\r\n;&|()"):
+            while i < n and text[i] != "\n":
+                out.append(" "); i += 1
+            continue
+        out.append(c); i += 1
+    return "".join(out)
+
+def _lex_segments(text: str) -> list[list[str]] | None:
+    try:
+        lex = shlex.shlex(_argus_shell_text(text), posix=True, punctuation_chars=";&|\n()")
+        lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
+        toks = list(lex)
+    except Exception:
+        return None
+    segs, cur = [], []
+    for t in toks:
+        if t and set(t) <= _SEP_CHARS:
+            if cur: segs.append(cur); cur = []
+        else: cur.append(t)
+    if cur: segs.append(cur)
+    return segs
+
+def _exec_tokens(seg: list[str]) -> list[str]:
+    i = 0
+    while i < len(seg) and (_ASSIGN_RE.match(seg[i]) or seg[i] in _CTRL_LEADS):
+        i += 1
+    return seg[i:]
+
+def _has_local_sleep(segs: list[list[str]]) -> bool:
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if ex and os.path.basename(ex[0]) == "sleep":
+            return True
+    return False
+
+def _jump_vars(segs: list[list[str]]) -> set[str]:
+    out = set()
+    for seg in segs:
+        i = 0
+        while i < len(seg) and seg[i] in _CTRL_LEADS:
+            i += 1
+        while i < len(seg) and _ASSIGN_RE.match(seg[i]):
+            t = seg[i]
+            if "jump_session.py" in t:
+                out.add(t.split("=", 1)[0])
+            i += 1
+    return out
+
+def _is_jump_token(t: str, jump_vars: set[str]) -> bool:
+    if t.endswith("jump_session.py") or t.endswith("/jump_session.py"):
+        return True
+    m = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", t or "")
+    return bool(m and m.group(1) in jump_vars)
+
+def _jump_head_index(ex: list[str], jump_vars: set[str]) -> int | None:
+    if not ex:
+        return None
+    if _is_jump_token(ex[0], jump_vars):
+        return 0
+    base = os.path.basename(ex[0]).lower()
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?|bash|sh|zsh", base):
+        j = 1
+        while j < len(ex) and ex[j].startswith("-") and ex[j] != "-":
+            f = ex[j]
+            if not f.startswith("--") and ("c" in f[1:] or ("m" in f[1:] and base.startswith("python"))):
+                return None
+            j += 1
+        if j < len(ex) and _is_jump_token(ex[j], jump_vars):
+            return j
+    return None
+
+def _iter_jump_commands(segs: list[list[str]]):
+    jump_vars = _jump_vars(segs)
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        idx = _jump_head_index(ex, jump_vars)
+        if idx is None:
+            continue
+        for j in range(idx + 1, len(ex)):
+            if ex[j] == "--command" and j + 1 < len(ex):
+                yield ex[j + 1]
+            elif ex[j].startswith("--command="):
+                yield ex[j].split("=", 1)[1]
+
+def _nested_commands(segs: list[list[str]]):
+    yield from _iter_jump_commands(segs)
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if not ex or os.path.basename(ex[0]) not in ("bash", "sh", "zsh"):
+            continue
+        flags = []; j = 1
+        while j < len(ex) and ex[j].startswith("-") and ex[j] != "-":
+            flags.append(ex[j]); j += 1
+        if any(("n" in f[1:] and not f.startswith("--")) for f in flags if f.startswith("-") and not f.startswith("--")):
+            continue
+        cflag = any(("c" in f[1:]) for f in flags if f.startswith("-") and not f.startswith("--"))
+        if cflag and j < len(ex):
+            yield ex[j]
+
+def _has_js(segs: list[list[str]]) -> bool:
+    jump_vars = _jump_vars(segs)
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if _jump_head_index(ex, jump_vars) is not None:
+            return True
+    return False
+
+def _has_gpu(segs: list[list[str]]) -> bool:
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if ex and os.path.basename(ex[0]) in ("nvidia-smi", "cnmon"):
+            return True
+    return False
+
+def _has_poll_generic(segs: list[list[str]]) -> bool:
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if ex and os.path.basename(ex[0]) in ("ps", "tail"):
+            return True
+    return False
+
+def _has_readiness_cmd(segs: list[list[str]]) -> bool:
+    readiness = {"tail", "head", "cat", "grep", "egrep", "fgrep", "pgrep", "ps", "ls"}
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if ex and os.path.basename(ex[0]) in readiness:
+            return True
+    return False
+
+def _has_artifact(segs: list[list[str]]) -> bool:
+    for seg in segs:
+        for t in seg:
+            low = t.lower()
+            if "ci-watch" in low or "ci_watch" in low:
+                continue
+            if _ARTIFACT_RE.search(t) or _QC_STATUS_RE.search(t):
+                return True
+    return False
+
+def _nested_readiness_poll(segs: list[list[str]]) -> bool:
+    for nested in _iter_jump_commands(segs):
+        text = _strip_heredocs(nested)
+        nsegs = _lex_segments(text)
+        if nsegs is None or not _has_local_sleep(nsegs):
+            continue
+        if _has_gpu(nsegs) or _has_readiness_cmd(nsegs):
+            return True
+    return False
+
+def _nested_has_probe(text: str, depth: int = 0) -> bool:
+    if depth > 2:
+        return False
+    segs = _lex_segments(_strip_heredocs(text))
+    if segs is None:
+        return False
+    if _has_gpu(segs) or _has_js(segs) or _has_artifact(segs):
+        return True
+    return _has_local_sleep(segs) and any(True for _ in _nested_commands(segs))
+
+def _manual_poll(cmd: str, depth: int = 0) -> bool:
+    if depth > 2:
+        return False
+    text = _argus_shell_text(_strip_heredocs(cmd))
+    if _MLUrelay_host_RE.search(text):
+        return False
+    low = text.lower()
+    if "sleep" not in low and not re.search(r"nvidia-smi|\bcnmon\b", low):
+        return False
+    skel = _unquoted_skeleton(text)
+    segs = _lex_segments(text)
+    if segs is None:
+        return False
+    scoped = _has_js(segs) or bool(_PERF_JUMP_RE.search(skel)) or _has_artifact(segs)
+    for frag in _poll_loops(skel):
+        fsegs = _lex_segments(frag)
+        if fsegs is None or not _has_local_sleep(fsegs):
+            continue
+        if _has_gpu(fsegs) or (scoped and (_has_poll_generic(fsegs) or _has_js(fsegs))):
+            return True
+    if _has_local_sleep(segs):
+        if _has_js(segs) or _has_gpu(segs) or _has_artifact(segs):
+            return True
+        for nested in _nested_commands(segs):
+            if _nested_has_probe(nested, depth + 1):
+                return True
+    for nested in _nested_commands(segs):
+        if _manual_poll(nested, depth + 1):
+            return True
+    return _nested_readiness_poll(segs)
+
+
 def _poll_loops(cmd: str) -> list[str]:
     clean = _ECHO_RE.sub("", cmd); pending = []; active = []; out = []
     for m in _POLL_TOKEN_RE.finditer(clean):
@@ -242,13 +492,15 @@ def _poll_loops(cmd: str) -> list[str]:
             if not active: out.append(clean[start:m.end()]); pending.clear()
     return out
 def _perf_bash_pattern(cmd: str) -> str | None:
-    if _MLUrelay_host_RE.search(cmd): return None
-    if "sleep" in cmd.lower() and not _INLINE_CODE_RE.match(cmd):
-        scoped = "jump_session.py" in cmd or bool(_PERF_JUMP_RE.search(cmd))
-        for frag in _poll_loops(cmd):
-            if _POLL_SLEEP_RE.search(frag) and (_POLL_TARGET_RE.search(frag) or (scoped and _POLL_GENERIC_RE.search(frag))): return "manual_poll"
-    if "jump_session.py" in cmd and _PERF_JUMP_RE.search(cmd) and (_JS_CALL_RE.search(cmd) or _JS_VAR_RE.search(cmd)): return "unread_perf_jump"
+    if _MLUrelay_host_RE.search(cmd):
+        return None
+    if _manual_poll(cmd):
+        return "manual_poll"
+    if "jump_session.py" in cmd and _PERF_JUMP_RE.search(cmd) and (_JS_CALL_RE.search(cmd) or _JS_VAR_RE.search(cmd)):
+        return "unread_perf_jump"
     return None
+
+
 def _perf_bash_mode(cmd: str = "") -> str:
     if _owner_override(cmd): return "OFF"
     path = os.environ.get("ORCA_GUARD_ENFORCE_PATH") or os.environ.get("ORCA_GUARD_ENFORCE_CONFIG") or os.path.expanduser("~/.orca/state/guard_enforce.json")
@@ -596,30 +848,75 @@ def _help_filter_ok(seg: list[str]) -> bool:
     if b == "uniq" and len([x for x in a if not x.startswith("-")]) > 1: return False
     if b == "awk" and any("system" in x or ">" in x or "|" in x for x in a): return False
     return True
+def _cli_help_pipelines(tokens: list[str]) -> list[list[list[str]]] | None:
+    pipelines, stages, stage = [], [], []
+    for t in tokens:
+        if t == "|":
+            if not stage: return None
+            stages.append(stage); stage = []
+        elif t and set(t) <= _SEP_CHARS:
+            if stage: stages.append(stage); stage = []
+            if stages: pipelines.append(stages); stages = []
+        else:
+            stage.append(t)
+    if stage: stages.append(stage)
+    if stages: pipelines.append(stages)
+    return pipelines
+
 def _cli_help_gate(cmd: str) -> str | None:
-    if _owner_override(cmd): return None
     try:
-        s = _preclean_cmd(cmd.strip())
-        if not s: return None
-        lex = shlex.shlex(s, posix=True, punctuation_chars=";&|\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
-        stages, cur = [], []
-        for t in lex:
-            if t == "|":
-                if not cur: return None
-                stages.append(cur); cur = []
-            elif t and set(t) <= _SEP_CHARS: return None
-            else: cur.append(t)
-        if cur: stages.append(cur)
-        if not stages: return None
-        first = stages[0]; tool = "orca" if first and first[0] == "${ORCA_CLI_COMMAND:-orca}" else (first[0] if first else "")
-        if tool not in _CLI_HELP_TARGETS or "--help" not in first: return None
-        rest = first[1:]; core = [(i, t) for i, t in enumerate(rest) if t not in ("--help", "--json")]; sub = tuple(t for _, t in core)
-        if not core or sub not in _CLI_HELP_TARGETS[tool] or rest.index("--help") <= core[-1][0]: return None
-        if not all(_help_filter_ok(st) for st in stages[1:]): return None
+        norm = _argus_shell_text(_strip_heredocs(cmd.strip()))
         cdir = os.path.abspath(os.path.expanduser(os.environ.get("CLI_HELP_CACHE_DIR") or "~/.orca/state/cli-help-cache"))
-        path = os.path.join(cdir, f"{tool}__{'_'.join(sub)}.txt")
-        if not (os.path.isfile(path) and os.path.getsize(path) > 0): return None
-        return f"[cli-help-cache] 命中已缓存帮助（{tool} {' '.join(sub)} --help）：请用 Read(file_path={path}) 读取该缓存，勿重跑 --help。"
+        all_hits: list[tuple[str, tuple[str, ...], bool, str]] = []
+        seen: set[tuple[str, tuple[str, ...]]] = set()
+        cleaned = _preclean_cmd(norm)
+        if not cleaned:
+            return None
+        lex = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|\n()")
+        lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
+        pipelines = _cli_help_pipelines(list(lex))
+        if not pipelines:
+            return None
+        for pl in pipelines:
+            if not pl or not pl[0]:
+                continue
+            first = _exec_tokens(pl[0])
+            if not first:
+                continue
+            raw_tool = first[0]
+            tool = "orca" if raw_tool == "${ORCA_CLI_COMMAND:-orca}" else os.path.basename(raw_tool)
+            if tool not in _CLI_HELP_TARGETS or "--help" not in first:
+                continue
+            rest = first[1:]
+            core = [(i, t) for i, t in enumerate(rest) if t not in ("--help", "--json")]
+            sub = tuple(t for _, t in core)
+            if not core or sub not in _CLI_HELP_TARGETS[tool] or rest.index("--help") <= core[-1][0]:
+                continue
+            if not all(_help_filter_ok(st) for st in pl[1:]):
+                continue
+            path = os.path.join(cdir, f"{tool}__{'_'.join(sub)}.txt")
+            cached = os.path.isfile(path) and os.path.getsize(path) > 0
+            key = (tool, sub)
+            if key not in seen:
+                seen.add(key)
+                all_hits.append((tool, sub, cached, path))
+        if not all_hits:
+            return None
+        target_names = [f"{tool} {' '.join(sub)}" for tool, sub, _, _ in all_hits]
+        if _owner_override(norm):
+            _tel("cli_help_cache_gate", 0, 0, rule="cli_help_cache_gate", decision="allow", reason="owner_override", targets=target_names)
+            return None
+        cached_hits = [(tool, sub, path) for tool, sub, cached, path in all_hits if cached]
+        if not cached_hits:
+            _tel("cli_help_cache_gate", 0, 0, rule="cli_help_cache_gate", decision="allow", reason="uncached", targets=target_names)
+            return None
+        cached_names = [f"{tool} {' '.join(sub)}" for tool, sub, _ in cached_hits]
+        reason = "\n".join(
+            f"[cli-help-cache] 命中已缓存帮助（{tool} {' '.join(sub)} --help）：请用 Read(file_path={path}) 读取该缓存，勿重跑 --help。"
+            for tool, sub, path in cached_hits
+        )
+        _tel("deny", 0, 2, rule="cli_help_cache_gate", decision="deny", targets=cached_names)
+        return reason
     except Exception:
         return None
 
@@ -652,7 +949,7 @@ def main() -> int:
                 return _deny(hit[0], hit[1])
             if reason := _cli_help_gate(cmd):
                 tel_done = True
-                return _deny(reason)
+                return _deny(reason, tel=False)
         pat = _perf_bash_pattern(cmd) if isinstance(cmd, str) else None
         mode = _perf_bash_mode(cmd) if pat else "OFF"
         if pat and mode != "OFF":
