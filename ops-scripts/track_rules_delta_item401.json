@@ -1,0 +1,30 @@
+{
+  "schema": "orca.mr_ledger.track_rules_delta.v1",
+  "item": 401,
+  "description": "Item 401 播报二期规则增量：Erdos Pilot 测试包/双 Draft 与 cli-help-cache/研发 CLI 自动升级关键词",
+  "merge": {
+    "target": "mr_ledger.track_rules",
+    "strategy": "append_missing_keywords_by_id",
+    "conflict": "fail_and_report"
+  },
+  "requires_track_catalog": {
+    "erdos-pilot": "Erdos Pilot 超时丢弃与过载保护",
+    "team-ops": "全队治理、播报与效率基建"
+  },
+  "track_rules_add": [
+    {
+      "id": "erdos-pilot-item",
+      "scope": "item",
+      "track": "erdos-pilot",
+      "keywords_add": ["Pilot", "SCM 测试包", "双 Draft"],
+      "note": "Item 401: Erdos Pilot 1.6 双 GPU SCM 测试包交割、Pilot 双 Draft 零新增配置收口等事项归类"
+    },
+    {
+      "id": "team-ops-item-tools",
+      "scope": "item",
+      "track": "team-ops",
+      "keywords_add": ["cli-help-cache", "研发 CLI", "自动升级", "内嵌 Skill"],
+      "note": "Item 401: 定时 cli-help-cache 联动自动升级本机研发 CLI 与内嵌 Skill 链路归类"
+    }
+  ]
+}
