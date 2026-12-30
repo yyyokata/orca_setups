@@ -1041,7 +1041,9 @@ function parsePrepShadow() {
     if (!repo || UNIT_TMP_RE.test(repo)) { out.filteredTmp++; continue; }
     if (Boolean(j.shadow_error)) { out.shadowErrors++; continue; }
     out.realCount++;
-    if (j.caller_passed_scope === true) out.scopePassed++;
+    const hasCallerScope = Object.prototype.hasOwnProperty.call(j, 'caller_passed_scope');
+    const legacyV2Scope = j.routing_line === 'v2' && ['small', 'medium', 'large'].includes(j.scope);
+    if (hasCallerScope ? j.caller_passed_scope === true : legacyV2Scope) out.scopePassed++;
     else out.scopeMissed.push({ ts: fmtLocalTs(ts), repo, aLevel: j.a_level || '-', bLevel: j.b_level || '-' });
     const aL = j.a_level, bL = j.b_level;
     const aRej = String(j.a_gate || '').startsWith('REJECT'), bRej = !bL || String(j.b_gate || '').startsWith('REJECT');

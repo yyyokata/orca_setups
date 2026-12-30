@@ -1229,7 +1229,12 @@ def _a_line_estimate(rows, stats, args, repo, patch, gate):
     return a_gate, a_level
 
 
-def _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, patch):
+def _caller_passed_scope(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    return any(a == '--scope' or a.startswith('--scope=') for a in argv)
+
+
+def _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, patch, argv=None):
     try:
         if _shadow_log_isolated(repo):
             return
@@ -1239,7 +1244,8 @@ def _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, tri
         record = {
             'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
             'repo': str(repo), 'base': base, 'head': head, 'routing_line': 'v2', 'scenario': d['scenario'],
-            'scope': args.scope, 'net_prod': d['net_prod'], 'effective_max_net': d['effective_max_net'],
+            'scope': args.scope, 'caller_passed_scope': _caller_passed_scope(argv),
+            'net_prod': d['net_prod'], 'effective_max_net': d['effective_max_net'],
             'no_bloat_gate': bool(args.no_bloat_gate), 'a_gate': a_gate, 'a_level': a_level,
             'b_gate': gate, 'b_level': final_level, 'b_net_prod': d['net_prod'],
             'b_triage_fallback': bool(triage.get('triage_fallback')),
@@ -1264,7 +1270,7 @@ def _row_stats(rows):
     return stats
 
 
-def _run_v2_line(repo, out, base, head, args, v2, commits):
+def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
     arch = topo = neighbors = ''
     static = {'status': 'skipped', 'reason': 'pre-entry gate rejected'}
     bundle = {}
@@ -1364,11 +1370,12 @@ def _run_v2_line(repo, out, base, head, args, v2, commits):
     (out / 'review-pack.md').write_text(
         render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full), encoding='utf-8')
     print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
-    _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, d['patch'])
+    _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, d['patch'], argv)
     return 0 if gate == 'PASS' else 2
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path)
     parser.add_argument('--base')
@@ -1453,7 +1460,7 @@ def main(argv=None):
         scenario = _detect_scenario(v2, repo, rows)
         enabled = _v2_enabled_scenarios()
         if v2 is not None and (scenario in enabled or '*' in enabled):
-            return _run_v2_line(repo, out, base, head, args, v2, commits)
+            return _run_v2_line(repo, out, base, head, args, v2, commits, argv)
         patch = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '-M', base, head, '--')
         gate, reason = 'PASS', 'snapshot accepted; semantic review still required'
         if not rows:
@@ -1538,8 +1545,7 @@ def main(argv=None):
         print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
         try:
             if not _shadow_log_isolated(repo):
-                argv = sys.argv[1:]
-                passed_scope = any(a == '--scope' or a.startswith('--scope=') for a in argv)
+                passed_scope = _caller_passed_scope(argv)
                 explicit = passed_scope or '--no-bloat-gate' in argv or any(a == '--max-net' or a.startswith('--max-net=') for a in argv)
                 level_flag = next((a.split('=', 1)[1] for a in argv if a.startswith('--level=')), None) or next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == '--level'), None)
                 payload = json.dumps({'repo': str(repo), 'base': base, 'head': head, 'a_gate': gate,
