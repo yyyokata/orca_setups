@@ -994,10 +994,8 @@ def _hard_gate(cmd: str) -> str | None:
     return None
 
 
-_CLI_HELP_TARGETS = {
-    "cli-tool": {("ci-platform", "mr", "get"), ("ci-platform", "mr", "status"), ("ci-platform", "mr", "close"), ("ci-platform", "mr", "comment"), ("ci-platform", "mr", "list"), ("ci-platform", "pipeline", "runs", "get"), ("pipeline", "pipeline-run", "list"), ("lg-admin", "torch", "release", "package", "get"), ("scm", "repo", "version", "get")},
-    "orca": {("orchestration", "send"), ("orchestration", "worker-start"), ("bot", "item"), ("bot", "item", "set"), ("bot", "chats")},
-}
+_CLI_HELP_TOOLS = {"cli-tool", "orca", "admin-cli", "perf_platform-cli", "tool-a"}
+_CLI_HELP_SUB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _HELP_FILTERS = {"cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "sed", "cut", "sort", "uniq", "wc", "tr", "nl", "column", "jq", "awk"}
 def _help_filter_ok(seg: list[str]) -> bool:
     if not seg: return False
@@ -1046,12 +1044,12 @@ def _cli_help_gate(cmd: str) -> str | None:
                 continue
             raw_tool = first[0]
             tool = "orca" if raw_tool == "${ORCA_CLI_COMMAND:-orca}" else os.path.basename(raw_tool)
-            if tool not in _CLI_HELP_TARGETS or "--help" not in first:
+            if tool not in _CLI_HELP_TOOLS or "--help" not in first:
                 continue
             rest = first[1:]
             core = [(i, t) for i, t in enumerate(rest) if t not in ("--help", "--json")]
             sub = tuple(t for _, t in core)
-            if not core or sub not in _CLI_HELP_TARGETS[tool] or rest.index("--help") <= core[-1][0]:
+            if not core or not all(_CLI_HELP_SUB_RE.match(t) for t in sub) or rest.index("--help") <= core[-1][0]:
                 continue
             if not all(_help_filter_ok(st) for st in pl[1:]):
                 continue

@@ -1122,30 +1122,215 @@ def write_state_atomic(path, obj):
         raise
 
 
-CLI_HELP_TARGETS = {"cli-tool": "ci-platform mr get|ci-platform mr status|ci-platform mr close|ci-platform mr comment|ci-platform mr list|ci-platform pipeline runs get|pipeline pipeline-run list|lg-admin torch release package get|scm repo version get".split("|"), "orca": "orchestration send|orchestration worker-start|bot item|bot item set|bot chats".split("|")}
+CLI_HELP_TARGETS = {
+    "cli-tool": "ci-platform mr get|ci-platform mr status|ci-platform mr close|ci-platform mr comment|ci-platform mr list|ci-platform pipeline runs get|pipeline pipeline-run list|lg-admin torch release package get|scm repo version get".split("|"),
+    "orca": "orchestration send|orchestration worker-start|bot item|bot item set|bot chats".split("|"),
+    "admin-cli": "serving quota query|serving scale|perf_platform engine-job|perf_platform open-perf|oneop ticket".split("|"),
+    "perf_platform-cli": "perf-task list|perf-task get|perf-task compare|runtime get".split("|"),
+    "tool-a": "serving deployment list|serving deployment get|job list|code compile".split("|"),
+}
+_CLI_VERSION_ARGS = {"cli-tool": ("--version",), "orca": ("--version",), "admin-cli": ("version",), "perf_platform-cli": ("version",), "tool-a": ("--version",)}
+_CLI_TIMEOUTS = {"default": 60.0, "cli-tool": 120.0, "skill": 30.0}
+_UPGRADE_TOOLS = ("admin-cli", "cli-tool", "perf_platform-cli", "tool-a")
+# cli-tool uses an npm global replacement with a second-level window (not a Go single-inode atomic rename); the 24h throttle limits exposure.
+_UPGRADE_SPECS = {
+    "admin-cli": (None, ("upgrade",), "admin"),
+    "cli-tool": (("self", "update", "--check"), ("self", "update"), "cli-tool"),
+    "perf_platform-cli": (("upgrade", "--dry-run"), ("upgrade",), "none"),
+    "tool-a": (("upgrade", "--check"), ("upgrade",), "none"),
+}
+_RECORD_KEYS = ("last_attempt_ts", "last_status", "prev_version", "curr_version", "skill_sync", "error")
+
+def _cli_ctx(env, cache_dir=None):
+    env = dict(os.environ if env is None else env); home = os.path.expanduser(str(env.get("HOME") or HOME)); env["HOME"] = home
+    orca_root = os.path.abspath(str(env.get("ORCA_ROOT") or ORCA_ROOT))
+    extra = [os.path.join(home, ".local", "bin"), os.path.join(home, ".local", "lib", "node", "bin"), "/usr/local/bin", os.path.join(orca_root, "cli", "bin")]
+    env["PATH"] = os.pathsep.join(dict.fromkeys(extra + [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]))
+    raw = str(cache_dir or env.get("CLI_HELP_CACHE_DIR") or "~/.orca/state/cli-help-cache")
+    if raw == "~" or raw.startswith("~/"): raw = os.path.join(home, raw[2:])
+    return env, os.path.abspath(os.path.expanduser(raw))
+
+def _cli_run(argv, env, timeout):
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=float(timeout), env=env)
+        return p.returncode, p.stdout or "", p.stderr or "", ""
+    except subprocess.TimeoutExpired: return None, "", "", "timeout"
+    except Exception as exc: return None, "", "", f"{type(exc).__name__}: {exc}"
+
+def _cli_version(tool, binary, env):
+    rc, out, _err, failure = _cli_run([binary, *(_CLI_VERSION_ARGS.get(tool) or ("--version",))], env, _CLI_TIMEOUTS.get(tool, _CLI_TIMEOUTS["default"]))
+    if failure: return "", failure
+    if rc != 0: return "", f"rc={rc}"
+    try:
+        doc = json.loads(out)
+        if isinstance(doc, dict) and isinstance(doc.get("version"), str) and doc["version"].strip(): return doc["version"].strip(), ""
+    except Exception: pass
+    line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+    return (line, "") if line else ("", "empty_version")
+
+def _upgrade_record(status, ts=None, prev=None, curr=None, skill_sync=None, error="", **extra):
+    rec = {"last_attempt_ts": ts, "last_status": status, "prev_version": prev, "curr_version": curr, "skill_sync": skill_sync, "error": error or ""}
+    rec.update(extra); return rec
+
+def _emit_upgrade(level, tool, rec):
+    print(f"[cli-auto-upgrade] {level} " + json.dumps({"tool": tool, **rec}, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+
+def _upgrade_throttled(rec, now, interval_hours, force, env):
+    if force: return False
+    raw = env.get("CLI_UPGRADE_INTERVAL_HOURS") if interval_hours is None else interval_hours
+    try: interval = 24.0 if raw is None or str(raw).strip() == "" else float(raw)
+    except (TypeError, ValueError): interval = 24.0
+    if interval <= 0: return False
+    try: last = float(rec.get("last_attempt_ts"))
+    except (TypeError, ValueError): return False
+    return last > 0 and 0 <= now - last < interval * 3600.0
+
+def _skill_version(skill_dir):
+    try:
+        with open(os.path.join(skill_dir, "SKILL.md"), encoding="utf-8") as fh: lines = fh.read().splitlines()
+    except OSError: return ""
+    if not lines or lines[0].strip() != "---": return ""
+    for line in lines[1:]:
+        if line.strip() == "---": break
+        key, sep, val = line.partition(":")
+        if sep and key.strip() == "version": return val.strip().strip("'\"")
+    return ""
+
+def _git_dirty(path, env):
+    try:
+        p = subprocess.run(["git", "-C", path, "rev-parse", "--is-inside-work-tree"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=float(_CLI_TIMEOUTS["default"]), env=env)
+        if p.returncode != 0 or (p.stdout or "").strip() != "true": return False
+        q = subprocess.run(["git", "-C", path, "status", "--porcelain"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=float(_CLI_TIMEOUTS["default"]), env=env)
+        return q.returncode != 0 or bool((q.stdout or "").strip())
+    except Exception: return True
+
+def _sync_admin_skill(binary, env, binary_version, upgrade_ok):
+    skill_path = os.path.join(env["HOME"], ".claude", "skills", "admin-cli-test")
+    if not os.path.lexists(skill_path): return "skipped_missing", ""
+    real_dir = os.path.realpath(skill_path) if os.path.islink(skill_path) else skill_path
+    if not os.path.isdir(real_dir): return "skipped_missing_target", f"skill dir missing: {skill_path}"
+    skill_ver = _skill_version(real_dir)
+    if not upgrade_ok and not (skill_ver and binary_version and skill_ver != binary_version): return "skipped_current", ""
+    skill_env = env
+    if os.path.islink(skill_path):
+        if _git_dirty(real_dir, env): return "skipped_dirty_repo", f"skill repo dirty: {real_dir}"
+        skill_env = {**env, "ADMIN_CLI_SKILL_DIR": real_dir}
+    rc, out, err, failure = _cli_run([binary, "skill", "upgrade"], skill_env, _CLI_TIMEOUTS["skill"])
+    if failure: return "failed", f"skill upgrade {failure}"
+    if rc != 0: return "failed", f"skill upgrade rc={rc}: {(err or out).strip()[:160]}"
+    return "ok", ""
+
+def _upgrade_one(tool, live, env, now):
+    dry_args, live_args, skill_mode = _UPGRADE_SPECS[tool]
+    skill_init = "not_applicable" if skill_mode == "none" else "not_run"
+    binary = shutil.which(tool, path=env["PATH"])
+    if not binary: return _upgrade_record("missing", ts=now if live else None, skill_sync=skill_init, error="binary not found")
+    prev, ver_err = _cli_version(tool, binary, env); timeout = _CLI_TIMEOUTS.get(tool, _CLI_TIMEOUTS["default"])
+    if not live:
+        if tool == "admin-cli":
+            try:
+                with open(os.path.join(env["HOME"], ".config", "admin-cli", "upgrade_check.json"), encoding="utf-8") as fh: chk = json.load(fh)
+                if not isinstance(chk, dict): chk, chk_err = {}, "upgrade_check invalid"
+                else: chk_err = ""
+            except Exception as exc: chk, chk_err = {}, f"upgrade_check unavailable: {type(exc).__name__}"
+            return _upgrade_record("dry_run", prev=prev or None, curr=prev or None, skill_sync=skill_init, error=chk_err, latest_version=chk.get("latest_version"), newer_available=chk.get("newer_available"))
+        rc, out, err, failure = _cli_run([binary, *dry_args], env, timeout)
+        status = "timeout" if failure == "timeout" else ("error" if failure else ("failed" if rc != 0 else "dry_run"))
+        error = f"dry-run check {failure}" if failure else (f"dry-run check rc={rc}: {(err or out).strip()[:160]}" if rc != 0 else "")
+        detail = next((ln.strip() for ln in out.splitlines() if ln.strip()), "") if not failure and rc == 0 else ""
+        return _upgrade_record(status, prev=prev or None, curr=prev or None, skill_sync=skill_init, error=error, detail=detail[:160])
+    if ver_err: return _upgrade_record("timeout" if ver_err == "timeout" else "error", ts=now, skill_sync=skill_init, error=f"version probe: {ver_err}")
+    if skill_mode == "admin":
+        # Isolate upgrade's automatic post-install skill deploy; _sync_admin_skill owns skill policy.
+        with tempfile.TemporaryDirectory(prefix="cli-skill-") as tmp_skill:
+            rc, out, err, failure = _cli_run([binary, *live_args], {**env, "ADMIN_CLI_SKILL_DIR": tmp_skill}, timeout)
+    else:
+        rc, out, err, failure = _cli_run([binary, *live_args], env, timeout)
+    upgrade_ok = not failure and rc == 0
+    after, after_err = (_cli_version(tool, binary, env) if upgrade_ok else ("", ""))
+    curr = after or prev or None
+    status = "upgraded" if after and prev and after != prev else ("up_to_date" if after and prev else "ok")
+    errors, skill_sync = [], skill_init
+    if failure:
+        status = "timeout" if failure == "timeout" else "error"; errors.append(f"upgrade: {failure}")
+    elif rc != 0:
+        status = "failed"; detail = (err or out or "").strip()[:160]; errors.append(f"upgrade rc={rc}" + (f": {detail}" if detail else ""))
+    if after_err:
+        errors.append(f"after_version: {after_err}")
+        if upgrade_ok: status = "timeout" if after_err == "timeout" else "error"
+    if skill_mode == "admin":
+        skill_sync, skill_err = _sync_admin_skill(binary, env, after or prev or "", upgrade_ok)
+        if skill_err: errors.append(skill_err)
+    elif skill_mode == "cli-tool":
+        if upgrade_ok and after and after != prev:
+            rc2, out2, err2, failure2 = _cli_run([binary, "self", "skill", "update", "-g", "--quiet"], env, _CLI_TIMEOUTS["skill"])
+            if failure2: skill_sync, skill_err = "failed", f"skill update {failure2}"
+            elif rc2 != 0: skill_sync, skill_err = "failed", f"skill update rc={rc2}: {(err2 or out2).strip()[:160]}"
+            else: skill_sync, skill_err = "ok", ""
+            if skill_err: errors.append(skill_err)
+        else: skill_sync = "skipped_unchanged"
+    return _upgrade_record(status, ts=now, prev=prev or None, curr=curr, skill_sync=skill_sync, error="; ".join(errors))
+
+def _auto_upgrade_dev_clis(live, cache_dir=None, env=None, interval_hours=None, force=False):
+    env, cdir = _cli_ctx(env, cache_dir)
+    summary = {"mode": "live" if live else "dry-run", "locked": False, "results": {}}
+    try:
+        os.makedirs(cdir, exist_ok=True)
+        with open(os.path.join(cdir, ".cli-upgrade.lock"), "a+", encoding="utf-8") as lock_fp:
+            try: fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                summary["locked"] = True; _emit_upgrade("WARN", "lock", {"last_status": "skipped_locked", "error": "cli upgrade lock busy"}); return summary
+            state_path = os.path.join(cdir, "upgrade-state.json")
+            try:
+                with open(state_path, encoding="utf-8") as fh: raw = json.load(fh)
+                state = raw if isinstance(raw, dict) else {}
+            except Exception: state = {}
+            now = time.time()
+            for tool in _UPGRADE_TOOLS:
+                old = state.get(tool) if isinstance(state.get(tool), dict) else {}
+                if _upgrade_throttled(old, now, interval_hours, force, env):
+                    rec = {k: old.get(k) for k in _RECORD_KEYS}; rec["last_status"] = "skipped_throttled"; rec["error"] = rec.get("error") or ""
+                    if live: state[tool] = rec
+                    summary["results"][tool] = rec; _emit_upgrade("DRY-RUN" if not live else "LIVE", tool, rec); continue
+                try: rec = _upgrade_one(tool, live, env, now)
+                except Exception as exc: rec = _upgrade_record("error", ts=now if live else None, error=f"{type(exc).__name__}: {exc}")
+                if live: state[tool] = {k: rec.get(k) for k in _RECORD_KEYS}
+                summary["results"][tool] = rec
+                bad = rec.get("last_status") in ("missing", "timeout", "failed", "error") or rec.get("skill_sync") in ("failed", "skipped_dirty_repo", "skipped_missing_target") or bool(rec.get("error"))
+                _emit_upgrade("WARN" if bad else ("DRY-RUN" if not live else "LIVE"), tool, rec)
+            if live:
+                try: write_state_atomic(state_path, state)
+                except Exception as exc: _emit_upgrade("WARN", "state", {"last_status": "state_write_failed", "error": f"{type(exc).__name__}: {exc}"})
+    except Exception as exc:
+        summary["error"] = f"{type(exc).__name__}: {exc}"; _emit_upgrade("WARN", "auto_upgrade", {"last_status": "error", "error": summary["error"]})
+    return summary
 
 def _refresh_cli_help_cache(live, cache_dir=None, env=None):
-    env = os.environ if env is None else env; cdir = os.path.abspath(os.path.expanduser(str(cache_dir or env.get("CLI_HELP_CACHE_DIR") or "~/.orca/state/cli-help-cache"))); vpath = os.path.join(cdir, "versions.json")
-    try: versions = json.load(open(vpath, encoding="utf-8")); versions = versions if isinstance(versions, dict) else {}
+    env, cdir = _cli_ctx(env, cache_dir); vpath = os.path.join(cdir, "versions.json")
+    try:
+        with open(vpath, encoding="utf-8") as fh: versions = json.load(fh)
+        versions = versions if isinstance(versions, dict) else {}
     except Exception: versions = {}
-    def _run(argv):
-        try: p = subprocess.run(argv, capture_output=True, text=True, timeout=10, env=env); return p.returncode, (p.stdout or "").strip() or (p.stderr or "").strip()
-        except Exception as exc: return -1, str(exc)
+    def _run(argv, timeout=10):
+        rc, out, err, failure = _cli_run(argv, env, timeout)
+        return (-1, failure) if failure else (rc, out.strip() or err.strip())
     def _atomic(path, text):
         d = os.path.dirname(path) or "."; os.makedirs(d, exist_ok=True); fd, tmp = tempfile.mkstemp(prefix=".cli-help-", dir=d)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh: fh.write(text)
             os.replace(tmp, path)
         except Exception: os.path.exists(tmp) and os.unlink(tmp); raise
-    env = dict(env, PATH=os.pathsep.join([env.get("PATH", ""), "/usr/local/bin", os.path.expanduser("~/.local/bin"), os.path.join(ORCA_ROOT, "cli", "bin")])); pending, refreshed = [], []
+    pending, refreshed = [], []
     for tool, subs in CLI_HELP_TARGETS.items():
-        name = (env.get("ORCA_CLI_COMMAND") or "orca") if tool == "orca" else tool; binary = shutil.which(name, path=env["PATH"]); rc, out = _run([binary, "--version"]) if binary else (-1, "")
-        if not (ver := out.splitlines()[0].strip() if rc == 0 and out else ""): print(f"[cli-help-cache] WARN {tool}: unavailable ({name}, rc={rc})", file=sys.stderr); continue
+        name = (env.get("ORCA_CLI_COMMAND") or "orca") if tool == "orca" else tool; binary = shutil.which(name, path=env["PATH"])
+        if not binary: print(f"[cli-help-cache] WARN {tool}: unavailable ({name}, rc=-1)", file=sys.stderr); continue
+        ver, ver_err = _cli_version(tool, binary, env)
+        if not ver: print(f"[cli-help-cache] WARN {tool}: unavailable ({name}, {ver_err})", file=sys.stderr); continue
         if versions.get(tool) != ver or any(not os.path.isfile(f) or os.path.getsize(f) <= 0 for f in (os.path.join(cdir, f"{tool}__{'_'.join(s.split())}.txt") for s in subs)): pending.append((tool, binary, ver, subs))
     if not pending: return {"refreshed": [], "pending": []}
     if not live: print("[cli-help-cache] DRY-RUN would refresh: " + ", ".join(f"{t}={v}" for t, _, v, _ in pending), file=sys.stderr); return {"refreshed": [], "pending": [p[0] for p in pending]}
     def _cache_one(tool, binary, sub):
-        rc, out = _run([binary, *sub.split(), "--help"])
+        rc, out = _run([binary, *sub.split(), "--help"], timeout=float(_CLI_TIMEOUTS.get(tool, _CLI_TIMEOUTS["default"])))
         if rc != 0 or not out: print(f"[cli-help-cache] WARN {tool} {sub}: rc={rc} empty={not out}", file=sys.stderr); return False
         try: _atomic(os.path.join(cdir, f"{tool}__{'_'.join(sub.split())}.txt"), out); return True
         except Exception as exc: print(f"[cli-help-cache] WARN {tool} {sub}: write failed: {exc}", file=sys.stderr); return False
@@ -1168,6 +1353,8 @@ def main():
     ap.add_argument("--log-file", default=DEFAULT_LOG_FILE)
     ap.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     ap.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
+    ap.add_argument("--cli-upgrade-interval-hours", type=float, default=None)
+    ap.add_argument("--force-cli-upgrade", action="store_true")
     args = ap.parse_args()
     if args.review_ttl_hours < 0 or args.completed_ttl_hours < 0 or args.general_ttl_hours < args.review_ttl_hours or args.max_remove < 0:
         ap.error("TTL hours must be >= 0, general >= review, and --max-remove >= 0")
@@ -1184,6 +1371,8 @@ def main():
             if live:
                 append_log(args.log_file, line)
             return 0
+        try: _auto_upgrade_dev_clis(live, env=env, interval_hours=args.cli_upgrade_interval_hours, force=args.force_cli_upgrade)
+        except Exception as exc: print(f"[cli-auto-upgrade] WARN {type(exc).__name__}: {exc}", file=sys.stderr)
         try: _refresh_cli_help_cache(live, env=env)
         except Exception as exc: print(f"[cli-help-cache] WARN {type(exc).__name__}: {exc}", file=sys.stderr)
         try:
