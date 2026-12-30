@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Single review launcher: `start` runs prep_review_pack + static seats; `verify` runs A4 verdict."""
-import argparse, datetime, json, os, re, shlex, subprocess, sys, tempfile, time
+import argparse, datetime, fcntl, json, os, re, shlex, subprocess, sys, tempfile, time
 PREP_SCRIPT = os.environ.get("ORCA_PREP_SCRIPT", os.path.expanduser("~/.orca/bots/shared-rules/prep_review_pack.py"))
 DISPATCH_REG = os.environ.get("ORCA_REVIEW_DISPATCHES", os.path.expanduser("~/.orca/state/review_dispatches.json"))
 ORCA_BIN = os.environ.get("ORCA_CLI_COMMAND", "orca")
@@ -14,6 +14,8 @@ A1_PROMPT_HEAD = "你是 A1 预整理助手，仅做客观事实整理，不做�
 VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "..."}'
 BLOCKING_RULE = "blocking = (p0 > 0 or p1 > 0 or ESCALATE_TO_L2 or REJECT_DESIGN)"
 LEVELS = ("L0", "L1", "L2", "L3"); LEVEL_RANK = {name: idx for idx, name in enumerate(LEVELS)}
+ROUND_CAP = 3; ROUND_WINDOW = 24 * 3600; ROUND_RETENTION = 7 * 24 * 3600
+ITEM_RE = re.compile(r"(?:^|[^a-z0-9])item[-_ ]?(\d+)(?=$|[^0-9])", re.IGNORECASE)
 def _level_arg(value):
     level = str(value).strip().upper()
     if level not in ("L1", "L2", "L3"):
@@ -30,20 +32,86 @@ def _default_artifact_out(repo_root, base_sha, head_sha):
     repo_name = _safe_slug_part(os.path.basename(os.path.normpath(str(repo_root))), "repo")
     slug = f"{_safe_slug_part(str(base_sha)[:12], 'base')}-{_safe_slug_part(str(head_sha)[:12], 'head')}"
     return os.path.join(os.path.expanduser("~/.orca/review-artifacts"), repo_name, slug)
-def _resolve_default_out(repo, base, head):
-    root, b, h = repo, base, head
+def _git(repo, *argv):
+    try: p = subprocess.run(["git", "-C", repo, *argv], capture_output=True, text=True, timeout=10); return p.stdout.strip() if p.returncode == 0 else None
+    except Exception: return None
+def _rev_commit(repo, ref): return _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}") or ref
+def _ref_branch(full):
+    if full.startswith("refs/heads/"): return full[11:]
+    rest = full[13:] if full.startswith("refs/remotes/") else None
+    return None if rest is None or "/" not in rest or rest.endswith("/HEAD") else rest.split("/", 1)[1]
+def _round_key(args, rid, head_sha):
+    if args.item is not None: return f"{rid}|item:{args.item}"
+    for text in (args.out, args.prev_pack, args.repo):
+        m = ITEM_RE.search(str(text)) if text else None
+        if m: return f"{rid}|item:{m.group(1)}"
+    full = _git(args.repo, "rev-parse", "--symbolic-full-name", args.head) or ""; branch = _ref_branch(full)
+    if branch: return f"{rid}|branch:{branch}"
+    if full.startswith("refs/"): return f"{rid}|ref:{full}"
+    head_ref = _git(args.repo, "symbolic-ref", "-q", "--short", "HEAD")
+    if head_ref and _git(args.repo, "rev-parse", "--verify", "HEAD") == head_sha: return f"{rid}|branch:{head_ref}"
+    base_branch = _ref_branch(_git(args.repo, "rev-parse", "--symbolic-full-name", args.base) or "")
+    raw = _git(args.repo, "for-each-ref", f"--points-at={head_sha}", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes") or ""
+    cands = {b for ref, _, sym in (ln.partition("\t") for ln in raw.splitlines()) if not sym and (b := _ref_branch(ref)) and b != base_branch}
+    return f"{rid}|branch:{next(iter(cands))}" if len(cands) == 1 else f"{rid}|detached:{head_sha}"
+def _resolve_target(args):
+    repo = args.repo; common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common_dir = os.path.realpath(common if common and os.path.isabs(common) else os.path.join(repo, common) if common else repo)
+    repo_root = _git(repo, "rev-parse", "--show-toplevel") or repo; base_sha = _rev_commit(repo, args.base); head_sha = _rev_commit(repo, args.head)
+    out_dir = args.out if args.out is not None else _default_artifact_out(repo_root, base_sha, head_sha)
+    return {"repo_root": repo_root, "common_dir": common_dir, "base_sha": base_sha, "head_sha": head_sha, "out_dir": out_dir, "round_key": _round_key(args, common_dir, head_sha)}
+def _validate_args(args):
+    if not args.scope: return "ERROR: 必须显式提供 --scope small|medium|large（不得以 --max-net/--no-bloat-gate 或缺省代替；无标输入请报告缺失，禁止猜分档）"
+    if args.round > 3 and not args.owner_override: return f"BLOCKED: round={args.round} > 3，需 --owner-override"
+    if args.round >= 2 and not args.owner_override and not args.prev_pack: return "BLOCKED: round>=2 必须提供 --prev-pack"
+    if args.override_round_cap_reason is not None and not args.override_round_cap_reason.strip(): return "BLOCKED: --override-round-cap-reason 不能为空白"
+    return None
+def _prev_pack_error(args):
+    if args.round < 2 or args.owner_override: return None
+    v = _load_verdict(os.path.join(args.prev_pack, "verdict.json"))
+    if v is None: return "BLOCKED: prev-pack verdict.json 缺失/非法/缺字段"
+    return "BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审" if v["p0"] == 0 and v["p1"] == 0 and not v["blocking"] else None
+def _write_json(path, obj):
+    d = os.path.dirname(path) or "."; os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=d)
     try:
-        p = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
-        if p.returncode == 0 and p.stdout.strip(): root = p.stdout.strip()
-    except Exception: pass
-    for label, ref in (("base", base), ("head", head)):
+        with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(obj, f, ensure_ascii=False, indent=2); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+def _admit_round(target, override, record):
+    key, head, out_real = target["round_key"], target["head_sha"], os.path.realpath(target["out_dir"])
+    path = os.path.expanduser("~/.orca/state/review_rounds.json"); d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True); fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            q = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], capture_output=True, text=True, timeout=10)
-            if q.returncode == 0 and q.stdout.strip():
-                if label == "base": b = q.stdout.strip()
-                else: h = q.stdout.strip()
-        except Exception: pass
-    return _default_artifact_out(root, b, h)
+            with open(path, encoding="utf-8") as f: data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("keys"), dict): raise ValueError("bad schema")
+            keys = data["keys"]
+        except FileNotFoundError: keys = {}
+        except Exception: return "BLOCKED: review_rounds.json 损坏或格式非法，拒绝绕过轮次锁"
+        now = time.time(); pruned = False
+        for k in list(keys):
+            recs = keys[k] if isinstance(keys[k], list) else []
+            kept = [r for r in recs if isinstance(r, dict) and isinstance(r.get("ts"), (int, float)) and now - r["ts"] <= ROUND_RETENTION]
+            pruned = pruned or len(kept) != len(recs); keys[k] = kept
+        keys = {k: v for k, v in keys.items() if v}
+        recs = keys.get(key) or []; window = [r for r in recs if now - r["ts"] < ROUND_WINDOW]
+        idem = any(r.get("out_dir") == out_real and r.get("head_sha") == head for r in window)
+        if not idem and len(window) >= ROUND_CAP and not override:
+            dirs = ", ".join(sorted({str(r.get("out_dir")) for r in window}))
+            return f"BLOCKED: round cap {ROUND_CAP}/{ROUND_CAP} reached for key={key} within 24h (out_dirs=[{dirs}]); use --override-round-cap-reason or escalate"
+        if record:
+            changed = pruned
+            if not idem: keys[key] = list(recs) + [{"ts": now, "out_dir": out_real, "head_sha": head}]; changed = True
+            if changed: _write_json(path, {"version": 1, "keys": keys})
+            if override: _tel("review_round_override", status="ok", reason=override, exit_code=0, key=key, head=head, out_dir=out_real, rounds=len(window))
+        return None
+    finally: os.close(fd)
+def _select_seats(level, round_, full_find):
+    if round_ >= 2 and not full_find: return [(FRONTIER_MODEL, "max" if level == "L3" else "high", "a4")]
+    return {"L0": [(REASONING_MODEL, "medium", "a4")], "L1": [(FRONTIER_MODEL, "high", "a4")], "L2": [(REASONING_MODEL, "high", "a3")], "L3": [(REASONING_MODEL, "high", "a3"), (FRONTIER_MODEL, "high", "a3")]}.get(level)
 def _tel(action, status="ok", reason="", exit_code=0, **fields):
     try:
         p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
@@ -159,13 +227,7 @@ def _register(dispatch_id, entry):
         if not isinstance(reg, dict): reg = {}
     except Exception: reg = {}
     reg.pop(dispatch_id, None); reg[dispatch_id] = entry; reg = dict(list(reg.items())[-200:])
-    d = os.path.dirname(path) or "."; os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".review_dispatches.", dir=d)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(reg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
+    _write_json(path, reg)
 def _worker_cmd(title, spec, model, effort, args):
     cmd = [ORCA_BIN, "orchestration", "worker-start", "--worktree", args.worktree]
     if args.repo_project: cmd += ["--repo", args.repo_project]
@@ -193,11 +255,7 @@ def _run_smoke_gate(args, out_dir):
         except Exception as exc:
             rc, so, se = (124 if isinstance(exc, subprocess.TimeoutExpired) else -1), "", str(exc)
         rec = {"cmd": args.smoke_cmd, "exit_code": rc, "head_sha": cur, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "stdout_tail": so[-500:], "stderr_tail": se[-500:]}
-        fd, tmp = tempfile.mkstemp(prefix=".smoke_evidence.", dir=out_dir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(rec, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, epath)
-        except Exception: os.path.exists(tmp) and os.unlink(tmp); raise
+        _write_json(epath, rec)
         if rc != 0 or not cur: print(f"[smoke-gate][BLOCK] smoke-cmd rc={rc} head_sha={cur or 'invalid'} evidence={epath}", file=sys.stderr); sys.exit(2)
         print(f"[smoke-gate][OK] smoke-cmd rc=0 head_sha={cur} evidence={epath}"); return
     if args.round != 1 or args.no_smoke_gate: return
@@ -206,93 +264,73 @@ def _run_smoke_gate(args, out_dir):
     if isinstance(ev, dict) and ev.get("exit_code") == 0 and cur and ev.get("head_sha") == cur: print(f"[smoke-gate][OK] evidence={epath} head_sha={cur}"); return
     print(f"[smoke-gate][BLOCK] missing/stale smoke_evidence.json expected_sha={cur or 'invalid'} evidence={epath}", file=sys.stderr); sys.exit(2)
 def _cmd_start(args):
-    if not args.scope:
-        print("ERROR: 必须显式提供 --scope small|medium|large（不得以 --max-net/--no-bloat-gate 或缺省代替；无标输入请报告缺失，禁止猜分档）", file=sys.stderr); return 2
-    if args.round > 3 and not args.owner_override:
-        print(f"BLOCKED: round={args.round} > 3，需 --owner-override", file=sys.stderr); return 2
-    if args.round >= 2 and not args.owner_override:
-        if not args.prev_pack:
-            print("BLOCKED: round>=2 必须提供 --prev-pack", file=sys.stderr); return 2
-        v = _load_verdict(os.path.join(args.prev_pack, "verdict.json"))
-        if v is None:
-            print("BLOCKED: prev-pack verdict.json 缺失/非法/缺字段", file=sys.stderr); return 2
-        if v["p0"] == 0 and v["p1"] == 0 and not v["blocking"]:
-            print("BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审", file=sys.stderr); return 2
-    if args.out is None:
-        args.out = _resolve_default_out(args.repo, args.base, args.head)
-    os.makedirs(args.out, exist_ok=True); _run_smoke_gate(args, args.out)
-    prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", args.out, "--role", "a4" if args.round >= 2 else "a3"]
-    prep += ["--scope", args.scope]
-    if args.min_level: prep += ["--min-level", args.min_level]
-    if args.max_net is not None: prep += ["--max-net", str(args.max_net)]
-    if args.no_bloat_gate: prep += ["--no-bloat-gate"]
+    # Stage 0: pure-memory argument validation.
+    err = _validate_args(args)
+    if err: print(err, file=sys.stderr); return 2
+    # Stage 1: resolve target once from args.repo (never query args.worktree).
+    target = _resolve_target(args); args.out = out_dir = target["out_dir"]; override = (args.override_round_cap_reason or "").strip()
+    # Stage 2: read-only pre-admission before makedirs/smoke/prep/A1.
+    err = _prev_pack_error(args) or (_admit_round(target, override, record=False) if not args.dry_run else None)
+    if err: print(err, file=sys.stderr); return 2
+    # Stage 3: collect evidence and select seats.
+    os.makedirs(out_dir, exist_ok=True); _run_smoke_gate(args, out_dir)
+    prep_role = "a4" if args.round >= 2 and not args.full_find else "a3"
+    prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", out_dir, "--role", prep_role, "--scope", args.scope]
+    prep += (["--min-level", args.min_level] if args.min_level else []) + (["--max-net", str(args.max_net)] if args.max_net is not None else []) + (["--no-bloat-gate"] if args.no_bloat_gate else [])
     p = subprocess.run(prep, text=True, capture_output=True)
     if p.stdout: print(p.stdout, end="" if p.stdout.endswith("\n") else "\n")
     if p.stderr: print(p.stderr, end="", file=sys.stderr)
     if p.returncode != 0: return p.returncode
-    with open(os.path.join(args.out, "manifest.json"), encoding="utf-8") as f: m = json.load(f)
-    if m.get("scope") != args.scope:
-        print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
-    if args.min_level and LEVEL_RANK.get(m.get("effective_level"), -1) < LEVEL_RANK[args.min_level]:
-        print(f"ERROR: prep effective_level={m.get('effective_level')!r} 低于 --min-level {args.min_level}（单向升档未生效）", file=sys.stderr); return 2
+    mpath = os.path.join(out_dir, "manifest.json")
+    try:
+        with open(mpath, encoding="utf-8") as f: m = json.load(f)
+    except Exception as exc:
+        print(f"ERROR: manifest.json 不可读: {exc}", file=sys.stderr); return 2
+    if m.get("scope") != args.scope: print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
     level, gate = m.get("effective_level"), m.get("gate")
+    if gate != "PASS" or level == "no_code_diff": print(f"GATE {gate} effective_level={level}: 0 review workers"); return 0
+    if args.min_level and LEVEL_RANK.get(level, -1) < LEVEL_RANK[args.min_level]: print(f"ERROR: prep effective_level={level!r} 低于 --min-level {args.min_level}（单向升档未生效）", file=sys.stderr); return 2
     a1 = _a1_prep(args, m, args.a1_prep or os.environ.get("ORCA_A1_PREP_MODE") or "auto")  # Item 297: default auto (non-blocking, fallback on error); rollback via --a1-prep off|shadow or ORCA_A1_PREP_MODE=off|shadow
     if a1.get("status") not in ("skip", "dry-run"):
-        m["a1_prep"] = a1["status"]
-        with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f: json.dump(m, f, ensure_ascii=False, indent=2)
-    if gate != "PASS" or level == "no_code_diff":
-        print(f"GATE {gate} effective_level={level}: 0 review workers"); return 0
-    if args.round >= 2: seats = [(FRONTIER_MODEL, "max" if level == "L3" else "high", "a4")]
-    elif level == "L0": seats = [(REASONING_MODEL, "medium", "a4")]
-    elif level == "L1": seats = [(FRONTIER_MODEL, "high", "a4")]
-    elif level == "L2": seats = [(REASONING_MODEL, "high", "a3")]
-    elif level == "L3": seats = [(REASONING_MODEL, "high", "a3"), (FRONTIER_MODEL, "high", "a3")]
-    else:
-        print(f"ERROR: unknown effective_level {level!r}", file=sys.stderr); return 2
-    scope = args.scope; repo_name = os.path.basename(os.path.normpath(args.repo)); os.makedirs(args.out, exist_ok=True); rc = 0
-    a4_pack = os.path.join(args.out, "review-pack.md")
-    if args.round == 1 and any(r == "a4" for _, _, r in seats):
-        a4_pack = _render_a4(args.out)
+        m["a1_prep"] = a1["status"]; _write_json(mpath, m)
+    seats = _select_seats(level, args.round, args.full_find)
+    if seats is None: print(f"ERROR: unknown effective_level {level!r}", file=sys.stderr); return 2
+    scope = args.scope; repo_name = os.path.basename(os.path.normpath(args.repo)); rc = 0
+    a4_pack = os.path.join(out_dir, "review-pack.md")
+    if prep_role != "a4" and any(role == "a4" for _, _, role in seats):
+        a4_pack = _render_a4(out_dir)
         if not a4_pack: return 2
+    # Stage 4: atomic round admission before specs/workers.
+    if not args.dry_run:
+        err = _admit_round(target, override, record=True)
+        if err: print(err, file=sys.stderr); return 2
     for idx, (model, effort, role) in enumerate(seats):
-        spec = os.path.join(args.out, f"spec-r{args.round}-{role}-{idx}.md")
-        pack_path = a4_pack if role == "a4" else os.path.join(args.out, "review-pack.md")
-        with open(spec, "w", encoding="utf-8") as f: f.write(_spec_text(pack_path, role, idx, scope, args.round, a1.get("inject", False)))
+        spec = os.path.join(out_dir, f"spec-r{args.round}-{role}-{idx}.md")
+        with open(spec, "w", encoding="utf-8") as f: f.write(_spec_text(a4_pack if role == "a4" else os.path.join(out_dir, "review-pack.md"), role, idx, scope, args.round, a1.get("inject", False)))
         title = f"[review:{level}][scope:{scope}][action:{role.upper()}][round:R{args.round}] Code review ({repo_name})"
-        cmd = _worker_cmd(title, spec, model, effort, args)
-        rc = _launch(cmd, args.dry_run, args.out, role, level, args.round, scope) or rc
+        rc = _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, out_dir, role, level, args.round, scope) or rc
     return rc
 def _cmd_verify(args):
     try:
         with open(os.path.join(args.pack, "manifest.json"), encoding="utf-8") as f: m = json.load(f)
-    except Exception as exc:
-        print(f"ERROR: manifest.json 不可读: {exc}", file=sys.stderr); return 2
-    if not isinstance(m, dict):
-        print("ERROR: manifest.json 非 JSON 对象", file=sys.stderr); return 2
+    except Exception as exc: print(f"ERROR: manifest.json 不可读: {exc}", file=sys.stderr); return 2
+    if not isinstance(m, dict): print("ERROR: manifest.json 非 JSON 对象", file=sys.stderr); return 2
     scope = m.get("scope")
-    if scope not in ("small", "medium", "large"):
-        print(f"ERROR: manifest.json 缺少显式有效 scope（实际={scope!r}），无标输入请报告缺失，禁止猜分档", file=sys.stderr); return 2
+    if scope not in ("small", "medium", "large"): print(f"ERROR: manifest.json 缺少显式有效 scope（实际={scope!r}），无标输入请报告缺失，禁止猜分档", file=sys.stderr); return 2
     for p in args.findings:
-        if not os.path.isfile(p):
-            print(f"ERROR: findings 文件不存在: {p}", file=sys.stderr); return 2
+        if not os.path.isfile(p): print(f"ERROR: findings 文件不存在: {p}", file=sys.stderr); return 2
     base_level = m.get("effective_level")
-    if base_level not in LEVEL_RANK:
-        print(f"ERROR: manifest.json effective_level 非法或缺失: {base_level!r}", file=sys.stderr); return 2
+    if base_level not in LEVEL_RANK: print(f"ERROR: manifest.json effective_level 非法或缺失: {base_level!r}", file=sys.stderr); return 2
     rank = LEVEL_RANK[base_level]
-    if args.escalate_from:
-        rank = max(rank, min(len(LEVELS) - 1, LEVEL_RANK[args.escalate_from] + 1))
-    if args.min_level:
-        rank = max(rank, LEVEL_RANK[args.min_level])
-    level = LEVELS[rank]
-    model, effort = (FRONTIER_MODEL, "max") if level == "L3" else (FRONTIER_MODEL, "high")
+    if args.escalate_from: rank = max(rank, min(len(LEVELS) - 1, LEVEL_RANK[args.escalate_from] + 1))
+    if args.min_level: rank = max(rank, LEVEL_RANK[args.min_level])
+    level = LEVELS[rank]; model, effort = (FRONTIER_MODEL, "max") if level == "L3" else (FRONTIER_MODEL, "high")
     pack_path = _render_a4(args.pack)
     if not pack_path: return 2
     spec = os.path.join(args.pack, f"spec-verify-r{args.round}.md")
     with open(spec, "w", encoding="utf-8") as f: f.write(_verify_spec(args.pack, pack_path, args.findings, args.escalate_from, args.round, scope, m.get("a1_prep") == "ok", level, base_level))
-    repo_name = os.path.basename(os.path.normpath(args.pack))
-    title = f"[review:{level}][scope:{scope}][action:A4][round:R{args.round}] Verify review ({repo_name})"
-    cmd = _worker_cmd(title, spec, model, effort, args)
-    return _launch(cmd, args.dry_run, args.pack, "a4", level, args.round, scope)
+    repo_name = os.path.basename(os.path.normpath(args.pack)); title = f"[review:{level}][scope:{scope}][action:A4][round:R{args.round}] Verify review ({repo_name})"
+    return _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, args.pack, "a4", level, args.round, scope)
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -302,8 +340,8 @@ def main(argv=None):
     s.add_argument("--worktree", required=True); s.add_argument("--repo-project", default=None)
     s.add_argument("--item", type=int, default=None); s.add_argument("--round", type=int, default=1)
     s.add_argument("--prev-pack", default=None); s.add_argument("--owner-override", default=None)
-    s.add_argument("--scope", choices=["small", "medium", "large"], default=None)
-    s.add_argument("--a1-prep", choices=["auto", "on", "shadow", "off"], default=None)
+    s.add_argument("--override-round-cap-reason", default=None); s.add_argument("--full-find", action="store_true")
+    s.add_argument("--scope", choices=["small", "medium", "large"], default=None); s.add_argument("--a1-prep", choices=["auto", "on", "shadow", "off"], default=None)
     s.add_argument("--min-level", type=_level_arg, default=None)
     s.add_argument("--max-net", type=int, default=None); s.add_argument("--no-bloat-gate", action="store_true")
     s.add_argument("--dry-run", action="store_true")
