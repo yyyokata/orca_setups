@@ -100,6 +100,31 @@ def _ts(v: str | None) -> float:
         return 0.0
 
 
+ANCIENT_TORCH_DAYS = 30
+
+
+def _is_torch_repo(repo: str) -> bool:
+    rp = str(repo or "").rstrip("/")
+    if not rp:
+        return False
+    if rp.rsplit("/", 1)[-1].lower() == "torch":
+        return True
+    for s in (_CFG.get("repos") or []):
+        if isinstance(s, dict) and str(s.get("repo") or "").rstrip("/") == rp and str(s.get("code") or "") == "to":
+            return True
+    return False
+
+
+def _is_ancient_torch_mr(mr: dict, now: float | None = None) -> bool:
+    if not _is_torch_repo(str(mr.get("repo") or "")):
+        return False
+    ts = _ts(str(mr.get("updated_at") or ""))
+    if ts <= 0:
+        return False
+    cur = time.time() if now is None else now
+    return (cur - ts) / 86400.0 > ANCIENT_TORCH_DAYS
+
+
 _WAIT_TAG_RE = re.compile(r"\[wait:([A-Za-z0-9_-]+)(?:\|([^\]]*))?\]")
 _WAIT_BARE_RE = re.compile(r"(?:^|\s)wait:([A-Za-z0-9_-]+)(?:\|([^\n]*))?")
 _URL_MR_RE = re.compile(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:merge_requests|pull)/(\d+)")
@@ -979,7 +1004,13 @@ def _settle_tracks(con: sqlite3.Connection) -> dict:
                     it["track"] = item_out.get(iid, ("unclassified", "unclassified"))[0]
             tr, src = _classify_mr(mr, item_by_id, mr_to_item_ids)
             con.execute("UPDATE mrs SET track=?,track_source=? WHERE repo=? AND iid=?", (tr, src, mr["repo"], mr["iid"]))
-    un_mrs = sum(1 for mr in mr_rows if str(mr.get("state") or "") == "open" and _classify_mr(mr, item_by_id, mr_to_item_ids)[0] == "unclassified")
+    un_mrs = sum(
+        1
+        for mr in mr_rows
+        if str(mr.get("state") or "") == "open"
+        and not _is_ancient_torch_mr(mr)
+        and _classify_mr(mr, item_by_id, mr_to_item_ids)[0] == "unclassified"
+    )
     un_items = sum(1 for iid, (tr, _) in item_out.items() if tr == "unclassified" and str(item_by_id.get(iid, {}).get("status") or "") in _ITEM_ACTIVE)
     return {"unclassified_mrs": un_mrs, "unclassified_items": un_items, "items": len(item_out), "mrs": len(mr_rows)}
 
