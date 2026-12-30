@@ -143,7 +143,6 @@ _LOAD_REQUEST_RE = re.compile(
 _PERF_STRONG_RE = re.compile(
     r"(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_])L20(?![A-Za-z0-9_])"
     r"|GPU\s*(?:[4-9]|1[0-9])(?![0-9])"
     r"|bench_runner"
     r"|jump-remote-session|jump_session\.py"
@@ -156,6 +155,11 @@ _PERF_STRONG_RE = re.compile(
     re.I,
 )
 _SERVING_PERF_EXTRA_RE = re.compile(r"压测[^\n]{0,80}(?:qps|p99|吞吐|profiler)", re.I)
+_L20_RE = re.compile(r"(?<![A-Za-z0-9_])L20(?![A-Za-z0-9_])", re.I)
+_L20_PERF_INTENT_RE = re.compile(
+    r"压测|实测|采集|bench(?:mark|_runner)?|serving|吞吐|p99|qps|过载|延迟", re.I
+)
+_DRAFT_PREVIEW_RE = re.compile(r"播报|出稿|预览稿|预采包", re.I)
 _LOCAL_SERVING_RE = re.compile(
     r"local-debug-helper|开发机起服|nova_serving_toolbox|构建\s*Snapshot|推理部署"
     r"|部署(?:推理|服务)|起服(?:部署|实测|压测)",
@@ -280,6 +284,17 @@ def _actionable_prompt(prompt: str) -> tuple[str, str] | None:
     return rz, "".join((iz + "\n" + clean)[:4000])
 
 
+def _l20_perf_hit(intent: str, rz: str) -> bool:
+    if not _L20_RE.search(intent):
+        return False
+    if _L20_RE.search(rz) and _L20_PERF_INTENT_RE.search(rz):
+        return True
+    for line in intent.splitlines():
+        if _L20_RE.search(line) and _L20_PERF_INTENT_RE.search(line):
+            return True
+    return False
+
+
 def _match_skills(prompt: str) -> list[str]:
     ap = _actionable_prompt(prompt)
     if not ap:
@@ -287,7 +302,13 @@ def _match_skills(prompt: str) -> list[str]:
     rz, intent = ap
     if _TASK_REJECT_RE.search(rz):
         return []
-    hit_perf = bool(_PERF_STRONG_RE.search(intent)) or bool(_SERVING_PERF_EXTRA_RE.search(intent))
+    if _DRAFT_PREVIEW_RE.search(rz) and not _LOAD_REQUEST_RE.search(rz):
+        return []
+    hit_perf = (
+        bool(_PERF_STRONG_RE.search(intent))
+        or bool(_SERVING_PERF_EXTRA_RE.search(intent))
+        or _l20_perf_hit(intent, rz)
+    )
     head = intent[: len(rz) + 1200] if rz else intent[:1200]
     hit_local = bool(_LOCAL_SERVING_RE.search(intent)) or (
         "mps" in head.lower() and "numa" in head.lower() and "component-a" in head.lower()

@@ -963,6 +963,59 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
             self.assertIn(("inject", "home_tail:owner"),
                           [(r["action"], r.get("detail")) for r in self.tel_records()])
 
+    def test_item412_l20_route_context_and_draft_preview_table(self):
+        mod = load_module("pcp_item412_table", str(HOOK_DIR / "post_compact_pointer.py"))
+        pre = mod._WORKER_PREAMBLE
+        def worker(task):
+            return pre + "\nYour coordinator:\n=== TASK ===\n" + task
+        cases = [
+            # Three production false-positive classes: draft/preview broadcasts and CI research background route.
+            ("broadcast_draft_preview", worker(
+                "你是「工作日定时事务播报」的后台独立出稿模拟验证会话（fast-model:max，阶段一预览验收，严禁投递或修改线上任何文件）。\n"
+                "本次演练仅执行「第 2 步：Read 预采包 -> 单轮语义筛选、业务提炼与排版 -> Write 预览终稿」，严禁运行任何脚本。\n\n"
+                "示例句：例如千川事项评论中顺带提到 CLI 自动升级，不得写成千川主线，千川主线仍是多 BS 对照与 L20 纯三版本 110 ms 压测。"
+            ), []),
+            ("broadcast_concise_preview", worker(
+                "你是「工作日定时事务播报」的后台独立出稿模拟验证会话（fast-model:max，阶段一精炼修订预览轮，严禁投递或修改线上任何文件）。\n"
+                "本次演练仅执行「第 2 步：Read 预采包 -> 单轮语义筛选、凝练提炼与排版 -> Write 预览终稿」，严禁运行任何 Bash/脚本工具！\n\n"
+                "示例句：千川主线仍是多 BS 对照与 L20 纯三版本 110 ms 压测。"
+            ), []),
+            ("ci_research_background_route",
+             "──── From: owner (handoff) ────\n"
+             "Subject: Owner 约束补充：ci-platform 原生 CI 暂无 XPU 机器\n"
+             "请确保本次调研与 Spec 严格分层：\n"
+             "1. Issue #25（ci-platform 原生 CI 接入）：纯 CPU 轻量沙箱，绝不引入 XPU/实卡依赖；\n"
+             "2. Issue #26（Core 引擎实卡 + OpenPerf 闭环）：明确归属远端 relay_host/L20 真机受控冒烟路线，不进 ci-platform 原生 CI。",
+             []),
+            ("l20_bare_no_intent", "在 L20 上做实验", []),
+            ("l20_status_negative_mention", "状态同步：不包含 L20 BS18/38/58 性能结果或 perf_platform Perf", []),
+            ("l20_plan_route_no_intent", "CI 规划：远端 relay_host/L20 真机受控冒烟路线", []),
+            ("quoted_history", "> GPU7 L20 ABBA 实机压测\n请整理日志", []),
+            ("fenced_history", "```\nGPU7 L20 ABBA 实机压测\n```\n请整理日志", []),
+            ("review_reject", "[review:L2] 对 ABBA GPU7 实机压测结果做最终裁决", []),
+            ("action_a3_reject", "[action:A3] 审查 GPU7 L20 实机压测", []),
+            ("status_wrapper", "──── From: someone (status) ────\nGPU7 ABBA 实机压测", []),
+            # Existing true positives and the must-keep read-only overload probe.
+            ("abba", "执行 ABBA 实测", ["serving-performance"]),
+            ("gpu6_symmetric_load", "请按 GPU6 同卡对称 ABBA 实机压测方案执行", ["serving-performance"]),
+            ("l20_near_intent_line", "在 L20 上执行压测", ["serving-performance"]),
+            ("l20_title_zone_intent", "[scope:medium][review:none]\n任务：L20 四臂最大吞吐复验", ["serving-performance"]),
+            ("l20_bench_intent_line", "L20 benchmark 复验", ["serving-performance"]),
+            ("cfe_probe_l20_context", worker(
+                "[scope:medium][review:none][tier:T1|action:A1|m:fast-model-max] Erdos Pilot 过载保护 GPU 机本地过载压测轻量可行性只读探测\n\n"
+                "## 绝对安全红线\n"
+                "1. 绝对禁止干扰千川正在跑的 L20 压测（dispatch:ctx_example）。"
+            ), ["serving-performance"]),
+            ("bench_runner", "用 bench_runner 跑一次", ["serving-performance"]),
+            ("jump_remote", "用 jump-remote-session 连远端", ["serving-performance"]),
+            ("serving_name", "先读 serving-performance 再执行", ["serving-performance"]),
+            ("local_serving_helper", "使用 local-debug-helper 开发机起服", ["local-debug-helper"]),
+            ("broadcast_marker_with_real_load", "修复播报脚本后执行 GPU7 ABBA 实机压测", ["serving-performance"]),
+        ]
+        for label, prompt, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(sorted(mod._match_skills(prompt)), sorted(expected))
+
     def test_channel_c_manual_poll_shadow_and_relay_host_health_allow(self):
         pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
         cmd = "while true; do sleep 1; nvidia-smi; done"
