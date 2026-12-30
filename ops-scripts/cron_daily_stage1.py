@@ -38,6 +38,7 @@ UTILITY_BOT = str(_BOTS_MAP.get('utility') or _DEFAULT_ROLE_BOTS['utility']); CS
 SAFE_PATH_DIRS = [os.path.join(ORCA_ROOT, 'cli', 'bin'), os.path.join(HOME, '.local', 'bin'), os.path.join(HOME, '.local', 'lib', 'node', 'bin'), '/usr/local/bin', '/usr/bin', '/bin']; BRIEF_SECTIONS = ('## 一、整体成本', '## 二、逐 Action 指标去黑盒', '## 三、工作质量与效果', '## 四、事后回溯与成对 A→B', '## 五、SSOT 4 步回执', '## 六、今日改进清单（数据驱动）'); SECTION6_HEADERS = ('触发数据证据（精确数字）', '根因', '改进方案 & 锁定目标 A/B 指标', '执行分层与状态')
 STAGE_LABELS = {'plan': '规划', 'code': '编码', 'apply': '落地(Apply)', 'ab': '效果实测(A/B)', 'verified': '已闭环(A/B达标)', 'canceled': '已取消'}; CLOSED_STAGES = ('verified', 'canceled'); (BIND_START, BIND_END) = ('<!-- GATE:BIND_START -->', '<!-- GATE:BIND_END -->'); (RED, REPEAT_MARK, DEGRADED_MARK) = ('🔴', '⚠️ 连续2日未见效', 'stage1_status=degraded')
 TODO_RE = re.compile('\\{\\{[^}\\n]*\\}\\}|\\bTODO\\b|\\bTBD\\b|待填充|待补充'); DELIVERY_MARKER_RE = re.compile('<!--\\s*stage1-delivery\\s+([a-z]+)\\s+([A-Za-z0-9_\\-]+)\\s*-->')
+B_SUMMARY_HEADING = '### B 类待拍板方案摘要'; B_SUMMARY_SPEC_RE = re.compile('B\\s*类[^\\n]{0,40}?Spec\\s*[（(]([^）)\\n]+)[）)]', re.I)
 
 def _resolve_cfg_path(kind: str, env: dict[str, str] | None=None) -> str:
     e = env if env is not None else os.environ; root = e.get('ORCA_ROOT') or ORCA_ROOT
@@ -323,19 +324,22 @@ def ledger_field_errors(items: list[Any]) -> list[str]:
     return errs
 
 def select_ledger_items_for_date(items: list[Any], date_str: str) -> tuple[list[dict[str, Any]], list[str]]:
-    selected: list[dict[str, Any]] = []; errs: list[str] = []
+    selected_by_id: dict[int, dict[str, Any]] = {}; errs: list[str] = []
     for (idx, it) in enumerate(items):
         if not isinstance(it, dict):
             continue
-        ts = parse_ledger_ts(it.get('updated_at'))
-        if ts is None or ts.strftime('%Y-%m-%d') != date_str:
+        ts = parse_ledger_ts(it.get('updated_at')); stage = str(it.get('stage') or '')
+        is_date = ts is not None and ts.strftime('%Y-%m-%d') == date_str
+        if not (is_date or stage not in CLOSED_STAGES):
             continue
         try:
             iid = int(it.get('id'))
         except Exception:
             errs.append(f'ledger_item_missing_field:index={idx}:id'); continue
-        selected.append(dict(it, _iid=iid))
-    selected.sort(key=lambda x: x['_iid']); return (selected, errs)
+        if iid not in selected_by_id:
+            selected_by_id[iid] = dict(it, _iid=iid)
+    selected = [selected_by_id[iid] for iid in sorted(selected_by_id)]
+    return (selected, errs)
 
 def load_ledger_module(env: dict[str, str] | None=None) -> tuple[Any | None, str | None]:
     script = _resolve_cfg_path('ledger_script', env)
@@ -464,23 +468,31 @@ def _fetch_report_json_for_draft(env: dict[str, str], date_str: str, report_scri
             return (False, f'script not found: {report_script}', [], None, '')
 
         def check(rc: int, out: str, err: str) -> tuple[bool, str]:
+            if rc != 0:
+                return (False, f'rc={rc}: {(err or out).strip()[:300]}')
             md_ok = os.path.isfile(tmp_md) and os.path.getsize(tmp_md) > 0; parsed_ok = False
-            if rc == 0 and out and out.strip().startswith('{'):
+            if out and out.strip().startswith('{'):
                 with contextlib.suppress(Exception):
                     parsed_ok = isinstance(json.loads(out), dict)
-            return (True, '') if rc == 0 and (md_ok or parsed_ok) else (False, f'rc={rc}: {(err or out).strip()[:300]}' if rc != 0 else 'report output missing or empty')
+            if md_ok and parsed_ok:
+                return (True, '')
+            return (False, 'report facts markdown missing or empty' if not md_ok else 'report stdout missing valid JSON object')
         (ok, err, attempts, last_out) = run_report_with_retries([NODE_BIN, report_script, '--date', date_str, '--out', tmp_md, '--json'], env=env, check=check)
         if not ok:
             return (False, err, attempts, None, '')
         parsed_json = None
         with contextlib.suppress(Exception):
-            if last_out.strip().startswith('{'):
+            if last_out and last_out.strip().startswith('{'):
                 maybe = json.loads(last_out); parsed_json = maybe if isinstance(maybe, dict) else None
+        if parsed_json is None:
+            return (False, 'report stdout missing valid JSON object', attempts, None, '')
         try:
             with open(tmp_md, 'r', encoding='utf-8', errors='replace') as fh:
                 md_text = fh.read()
         except Exception:
             md_text = ''
+        if not md_text.strip():
+            return (False, 'report facts markdown missing or empty', attempts, None, '')
         return (True, '', attempts, parsed_json, md_text)
     finally:
         with contextlib.suppress(OSError):
@@ -537,40 +549,320 @@ def _render_brief_report_sections(data: dict[str, Any] | None) -> tuple[str, str
     s3 += ['- 已有信号：telemetry 失败记录 `%s` 条；antiDecay 红灯项 `%s` 项；归因映射率 `%s`（%s/%s）；DB 错误 `%s` 条。' % (len(tel.get('failures') if isinstance(tel.get('failures'), list) else []), sum((1 for v in ad.values() if isinstance(v, dict) and v.get('redLight'))), _pct(attrib.get('mappingRate'), 1), _num(attrib.get('mapped')), _num(attrib.get('rows')), len(data.get('dbErrors') or [])), '{{TODO:填工作质量与效果（审/编比、返工、静默假绿/未验证边界抽查 ≥2 单、失败/重试率）并给出真实证据。}}']
     return ('\n'.join(s1) + '\n', '\n'.join(s2) + '\n', '\n'.join(s3) + '\n')
 
-def _ledger_yesterday_section(selected: list[dict[str, Any]], all_count: int, date_str: str, ledger_path: str, field_errors: list[str]) -> str:
+_ARROW_RE = re.compile(r'\s*(?:→|->)\s*')
+_BRIEF_OUTCOME_FALLBACK_RE = re.compile(
+    r'\$\s*\d|\d+(?:\.\d+)?\s*(?:USD|美元|元|tokens?)(?![A-Za-z0-9])'
+    r'|\d+(?:\.\d+)?\s*(?:ms|毫秒|sec(?:onds?)?|s|秒|min(?:utes?)?|分钟|小时|h)(?![A-Za-z0-9])'
+    r'|\d+(?:\.\d+)?\s*(?:KB|MB|GB|B|M|字节)(?![A-Za-z0-9])'
+    r'|\d+(?:\.\d+)?\s*%[^\n]{0,8}(?:一致|匹配|成功|命中|通过|达标|全|纯读|覆盖|省|降|增|提升|提高|减少|缩短|下降|降低|节省|回落|收窄|压降|增加)'
+    r'|(?:一致|匹配|成功|命中|通过|达标|省|降|增|提升|提高|减少|缩短|下降|降低|节省|回落|收窄|压降|增加)[^\n]{0,8}\d+(?:\.\d+)?\s*%'
+    r'|(?:^|[^\w])\d+(?:\.\d+)?\s*%'
+    r'|零(?:缺陷|返工|漏检|误杀|误报|误触|超时|回归|异常|错|污染|泄露|截断|越权|额外工具)'
+    r'|(?:漏网|漏检|误杀|误报|误触|报错|错误|失败|超时|fallback|逃逸|FN|FP|P0|P1|P2|回归|返工|僵尸|未关|超标|违规|截断|异常|污染|泄露|偏差|缺口|缺陷|问题|盲区|冗余)\s*[:=<>≤≥]?\s*\d+'
+    r'|\d+\s*(?:个|条|次|项|例|单|%|B|KB|MB|GB|s|ms)?\s*(?:漏网|漏检|误杀|误报|误触|报错|错误|失败|超时|fallback|逃逸|回归|返工|僵尸|未关|超标|违规|截断|异常|污染|泄露|偏差|缺口|缺陷|问题|盲区|冗余|越权)'
+    r'|\d+\s*/\s*\d+\s*(?:一次|全部|均|全)?\s*(?:通过|提交|成功|一致|命中|合格)'
+    r'|\d+\s*/\s*\d+\s*=\s*\d+(?:\.\d+)?%?'
+    r'|(?<![A-Za-z0-9_])\d+\s*/\s*0(?![0-9.])'
+    r'|(?:达标|未达|低于|高于|<=|>=|<|>)\s*\d+(?:\.\d+)?',
+    re.I,
+)
+_BRIEF_COUNT_ONLY_FALLBACK_RE = re.compile(r'(?:(?:调用|拦截|工具调用|规则拦截|轮次|API\s*调用|tool\s*calls?)\s*(?:次数|轮数|数|量)?\s*[:=：]?\s*\d+(?:\.\d+)?\s*(?:次|轮|回合|turns?)?|turns?\s*[:=：]\s*\d+(?:\.\d+)?)', re.I)
+_BRIEF_EMPTY_FALLBACK_RE = re.compile(r'无变更空跑|空跑|无实盘样本|零实盘样本|无样本|未观测到样本|零样本|零实盘|零单|\d+\s*/\s*0(?![0-9.])')
+_BRIEF_USES_A_RE = re.compile(r'(?:沿用|复用|照搬|套用|借用|引用|使用|用)\s*A\s*侧|(?:同|等于|等同)\s*A\s*侧|A\s*侧(?:指标|结果|耗时|数据)?(?:沿用|复用|照搬|套用|借用|引用|不变|相同)', re.I)
+
+def _cut_bytes(text: str, max_bytes: int) -> str:
+    raw = str(text or '').encode('utf-8')
+    if len(raw) <= max_bytes:
+        return str(text or '')
+    if max_bytes <= 0:
+        return ''
+    if max_bytes < 4:
+        return raw[:max_bytes].decode('utf-8', 'ignore')
+    return raw[:max_bytes - 3].decode('utf-8', 'ignore').rstrip() + '…'
+
+def _strip_ab_next_step(text: Any) -> str:
+    return str(text or '').split('；下一步：', 1)[0].strip()
+
+def _brief_ab_row_error(cell: Any, mod: Any=None) -> str:
+    s = _strip_ab_next_step(_md_cell(cell))
+    if not s or s in {'-', '—', '已闭环', '无'}:
+        return 'missing_paired_ab'
+    left, right = _split_ab_summary_sides(s, mod)
+    if not left or not right:
+        return 'missing_paired_ab'
+    labeled_sep = bool(re.search(r'(?<![A-Za-z0-9_])B\s*[\(:：（]', s)) or bool(re.search(r'\s+(?:vs\.?|对比)\s+', s, re.I))
+    if not labeled_sep and len(re.findall(r'→|->', s)) > 1:
+        return 'missing_paired_ab'
+    if not re.search(r'\d', left) or not re.search(r'\d', right):
+        return 'missing_paired_ab'
+    outcome_re = getattr(mod, 'OUTCOME_METRIC_RE', None) or _BRIEF_OUTCOME_FALLBACK_RE
+    count_re = getattr(mod, 'COUNT_ONLY_RE', None) or _BRIEF_COUNT_ONLY_FALLBACK_RE
+    empty_re = getattr(mod, 'EMPTY_RUN_RE', None) or _BRIEF_EMPTY_FALLBACK_RE
+    b_clean = count_re.sub('', right)
+    if not outcome_re.search(b_clean):
+        return 'b_side_missing_outcome_metric'
+    if empty_re.search(right):
+        return 'empty_run_zero_sample'
+    if _BRIEF_USES_A_RE.search(right):
+        return 'b_side_uses_a_side_metric'
+    return ''
+
+def _split_ab_segments(side: str) -> list[str]:
+    segs: list[str] = []; buf: list[str] = []; depth = 0; i = 0
+    while i < len(side):
+        ch = side[i]
+        if ch in '([（【{':
+            depth += 1; buf.append(ch); i += 1; continue
+        if ch in ')]）】}':
+            depth = max(0, depth - 1); buf.append(ch); i += 1; continue
+        is_sep = False
+        if depth == 0 and ch in ',，;；、|':
+            prev = side[i - 1] if i > 0 else ''; nxt = side[i + 1] if i + 1 < len(side) else ''
+            is_sep = not (ch in ',，' and prev.isdigit() and nxt.isdigit())
+        elif depth == 0 and ch == '/':
+            prev = side[i - 1] if i > 0 else ''; nxt = side[i + 1] if i + 1 < len(side) else ''
+            is_sep = not (prev.isdigit() and nxt.isdigit())
+        if is_sep:
+            seg = ''.join(buf).strip()
+            if seg:
+                segs.append(seg)
+            buf = []; i += 1; continue
+        buf.append(ch); i += 1
+    seg = ''.join(buf).strip()
+    if seg:
+        segs.append(seg)
+    return segs
+
+def _seg_score(seg: str, mod: Any=None) -> int:
+    if not re.search(r'\d', seg) or '→' in seg or '->' in seg or TODO_RE.search(seg):
+        return -99
+    score = 0
+    if re.search(r'[$¥]|USD|美元|元|刀|tokens?', seg, re.I):
+        score += 5
+    if re.search(r'\d+(?:\.\d+)?\s*(?:ms|毫秒|sec(?:onds?)?|s|秒|min(?:utes?)?|分钟|小时|h)(?![A-Za-z0-9])', seg, re.I):
+        score += 5
+    if re.search(r'\d+(?:\.\d+)?\s*(?:KB|MB|GB|B|M|字节)(?![A-Za-z0-9])', seg):
+        score += 4
+    if re.search(r'(?:降|降低|下降|减少|缩短|提升|提高|增加|省|省下|压降|削减|降幅|回落|收窄|提升至|降至|降到)[^\n]{0,10}\d+(?:\.\d+)?\s*%|-\d+(?:\.\d+)?%', seg):
+        score += 4
+    if re.search(r'%', seg):
+        score += 2
+    if re.search(r'漏网|漏检|误杀|误报|误触|报错|错误|失败|超时|fallback|逃逸|回归|返工|缺陷|问题|污染|泄露|截断|违规|越权|P0|P1|P2|通过|成功|一致|达标|命中|零|归零|全拦|召回|超标|异常', seg, re.I):
+        score += 3
+    if re.search(r'\d+\s*/\s*\d+', seg):
+        score += 2
+    outcome_re = getattr(mod, 'OUTCOME_METRIC_RE', None) or _BRIEF_OUTCOME_FALLBACK_RE
+    count_re = getattr(mod, 'COUNT_ONLY_RE', None) or _BRIEF_COUNT_ONLY_FALLBACK_RE
+    if outcome_re.search(count_re.sub('', seg)):
+        score += 6
+    if re.search(r'^\s*(?:均\s*)?\d+(?:\.\d+)?\s*(?:c|次|轮|calls?)\s*$', seg, re.I) and not re.search(r'[$¥%]|漏|误|超时|失败|成功|通过|一致|达标|KB|MB|GB|ms|秒', seg, re.I):
+        score -= 4
+    if re.search(r'待|未达|目标|Item\s*\d|转\s*Item|观察', seg):
+        score -= 1
+    return score
+
+def _compact_ab_side(side: str, budget: int, mod: Any=None) -> str:
+    side = _md_cell(side)
+    if len(side.encode('utf-8')) <= budget:
+        return side
+    segs = _split_ab_segments(side); cands = [(i, _seg_score(seg, mod), seg) for (i, seg) in enumerate(segs)]
+    cands = [c for c in cands if c[1] > -90 and re.search(r'\d', c[2])]
+    if not cands:
+        return _cut_bytes(side, budget)
+    cands.sort(key=lambda x: (-x[1], x[0])); chosen: list[tuple[int, str]] = []; used = 0
+    for (i, sc, seg) in cands:
+        if sc < 0 and chosen:
+            continue
+        seg_b = seg.encode('utf-8'); sep_cost = 1 if chosen else 0
+        if used + sep_cost + len(seg_b) <= budget:
+            chosen.append((i, seg)); used += sep_cost + len(seg_b)
+        elif not chosen:
+            chosen.append((i, _cut_bytes(seg, budget))); used = budget; break
+    if not chosen:
+        return _cut_bytes(side, budget)
+    chosen.sort(key=lambda x: x[0])
+    return _cut_bytes('/'.join((s for (_, s) in chosen)), budget)
+
+def _side_with_digit(compacted: str, raw: str, budget: int) -> str:
+    if re.search(r'\d', compacted):
+        return compacted
+    raw_cut = _cut_bytes(raw, budget)
+    if re.search(r'\d', raw_cut):
+        return raw_cut
+    m = re.search(r'\d', raw)
+    if not m:
+        return compacted
+    start = max(0, m.start() - max(0, budget // 2)); window = _cut_bytes(raw[start:], budget)
+    return window if re.search(r'\d', window) else _cut_bytes(raw[m.start():], budget)
+
+def _split_ab_summary_sides(raw: str, mod: Any=None) -> tuple[str, str]:
+    splitter = getattr(mod, 'split_ab_metrics', None)
+    if callable(splitter):
+        try:
+            left, right = splitter(raw)
+            if left and right:
+                return (left.strip(), right.strip())
+        except Exception:
+            pass
+    m = _ARROW_RE.search(raw)
+    if m:
+        return (raw[:m.start()].strip(), raw[m.end():].strip())
+    m = re.search(r'\s+(?:vs\.?|对比)\s+', raw, re.I)
+    if m:
+        return (raw[:m.start()].strip(), raw[m.end():].strip())
+    return ('', '')
+
+def _join_ab_summary(left: str, right: str, labeled: bool) -> str:
+    if labeled:
+        return f'A(改前): {left}→B(改后): {right}'
+    return f'{left}→{right}'
+
+def _compact_ab_summary(ab_metrics: Any, mod: Any=None, max_bytes: int=200) -> str:
+    raw = _md_cell(ab_metrics)
+    if not raw:
+        return ''
+    (left_raw, right_raw) = _split_ab_summary_sides(raw, mod)
+    if not left_raw or not right_raw:
+        return _cut_bytes(raw, max_bytes)
+    left_stripped = re.sub(r'^\s*A\s*[（(][^）)]*[）)]\s*[:：]?\s*', '', left_raw, flags=re.I).strip() or left_raw
+    right_stripped = re.sub(r'^\s*B\s*[（(][^）)]*[）)]\s*[:：]?\s*', '', right_raw, flags=re.I).strip() or right_raw
+    left = left_stripped if re.search(r'\d', left_stripped) else left_raw
+    right = right_stripped if re.search(r'\d', right_stripped) else right_raw
+    labeled = any(x in left_raw or x in right_raw for x in ('→', '->'))
+    overhead = len('A(改前): '.encode('utf-8')) + len('B(改后): '.encode('utf-8')) if labeled else 0
+    avail = max(40, max_bytes - len('→'.encode('utf-8')) - overhead)
+    l_b = len(left.encode('utf-8')); r_b = len(right.encode('utf-8'))
+    if l_b + r_b <= avail:
+        summary = _join_ab_summary(left, right, labeled)
+        return summary if len(summary.encode('utf-8')) <= max_bytes else _cut_bytes(summary, max_bytes)
+    total = max(1, l_b + r_b); lbudget = min(max(40, int(avail * l_b / total)), avail - 40); rbudget = avail - lbudget
+    l = _side_with_digit(_compact_ab_side(left, lbudget, mod), left_raw, lbudget); r = _side_with_digit(_compact_ab_side(right, rbudget, mod), right_raw, rbudget)
+    summary = _join_ab_summary(l, r, labeled)
+    if _brief_ab_row_error(summary, mod):
+        for seg in sorted(_split_ab_segments(right), key=lambda s: _seg_score(s, mod), reverse=True):
+            if not re.search(r'\d', seg):
+                continue
+            cand = _join_ab_summary(l, _cut_bytes(seg, rbudget), labeled)
+            if not _brief_ab_row_error(cand, mod):
+                summary = cand; break
+    return _cut_bytes(summary, max_bytes)
+
+def _ledger_yesterday_section(selected: list[dict[str, Any]], all_count: int, date_str: str, ledger_path: str, field_errors: list[str], mod: Any=None) -> str:
     n = len(selected); closed = sum((1 for it in selected if str(it.get('stage')) in CLOSED_STAGES)); verified = sum((1 for it in selected if str(it.get('stage')) == 'verified')); canceled = sum((1 for it in selected if str(it.get('stage')) == 'canceled')); lines = ['## 四、事后回溯与成对 A→B', '', f'- 唯一台账：`{ledger_path}`（只读 SSOT；旧手写复盘台账已停读停写）；全量 {all_count} 条。']
     if field_errors:
         lines.append(f'- 台账字段契约告警：{len(field_errors)} 项（发布门禁 G2 将逐项阻断）；示例：`{field_errors[0]}`。')
     if n == 0:
-        return '\n'.join(lines + [f'- 昨日（{date_str}）唯一台账空集：N=0；闭环率：0/0；契约：按 `updated_at` CST 日期字段核对该日提交动作为 0 条，禁止虚构条目、删除痕迹或拿其他日期数字冒充样本。', '', '{{TODO:说明昨日空集原因与今日改进/回溯计划（不得伪造 A→B 样本）。}}']) + '\n'
-    lines += [f'- 昨日（{date_str}）唯一台账提交动作：{n} 项；闭环率：{closed}/{n}（verified={verified}；canceled={canceled}；其他={n - closed}）。', '']; rows = [[f"#{it['_iid']}", it.get('title') or '', f"`{it.get('stage') or ''}`（{STAGE_LABELS.get(str(it.get('stage') or ''), '未知状态')}）", it.get('next_check') or '-'] for it in selected]
-    lines += [_table(['台账 #', '标题', '当前状态', '下一步/验收'], rows), '', '{{TODO:事后回溯结论：逐项说明未闭环项下一步与成对 A→B 是否达标/反效果（完整成对 A→B 原文与全量静态台账见同日 -full.md；严禁以调用次数或倍数冒充结果）。}}']; return '\n'.join(lines) + '\n'
+        return '\n'.join(lines + [f'- 昨日（{date_str}）提交及当前未闭环活跃项空集：N=0；闭环率：0/0；契约：按 `updated_at` CST 日期或未闭环活跃口径核对为 0 条，禁止虚构条目、删除痕迹或拿其他日期数字冒充样本。', '', '{{TODO:说明昨日空集原因与今日改进/回溯计划（不得伪造 A→B 样本）。}}']) + '\n'
+    lines += [f'- 昨日（{date_str}）提交及当前未闭环活跃项：{n} 项；闭环率：{closed}/{n}（verified={verified}；canceled={canceled}；其他={n - closed}）。', '']; rows = []
+    for it in selected:
+        stage = str(it.get('stage') or '')
+        if stage in ('verified', 'ab'):
+            cell = _compact_ab_summary(it.get('ab_metrics') or '', mod=mod)
+            if stage == 'ab':
+                nxt = _md_cell(it.get('next_check') or '')
+                if nxt and not TODO_RE.search(nxt):
+                    cell = f'{cell}；下一步：{_cut_bytes(nxt, 60)}' if cell else _cut_bytes(nxt, 80)
+            cell = cell or '-'
+        else:
+            cell = _md_cell(it.get('next_check') or '') or '-'
+        rows.append([f"#{it['_iid']}", it.get('title') or '', f"`{stage}`（{STAGE_LABELS.get(stage, '未知状态')}）", cell])
+    lines += [_table(['台账 #', '标题', '状态', '成对 A→B（改前→改后）/ 下一步'], rows), '', '{{TODO:事后回溯结论：逐项说明未闭环项下一步与成对 A→B 是否达标/反效果（完整成对 A→B 原文与全量静态台账见同日 -full.md；严禁以调用次数或倍数冒充结果）。}}']; return '\n'.join(lines) + '\n'
 
 def _ssot_section(all_count: int, n: int) -> str:
-    rows = [['扫描', f'只读扫描唯一改进台账 {all_count} 条（昨日动作 {n} 条）与报告/事实包；{{{{TODO:补充 SOUL/MEMORY/shared-rules 扫描数量与字节精确数字}}}}'], ['代码优先过筛', '{{TODO:填代码/Hook 优先过筛结果（精确数字与去向；可代码解决禁止写入 .md）}}'], ['反向减法字节', '{{TODO:填真实反向减法字节数；若真实为 0 必须写 0（原因）}}'], ['清理动作', '{{TODO:填当场闭环/清理动作与结果（没做不得编非零）}}']]; return '## 五、SSOT 4 步回执\n\n' + _table(['步骤', '回执'], rows) + '\n'
+    rows = [['扫描', f'只读扫描唯一改进台账 {all_count} 条（昨日提交及未闭环活跃项 {n} 条）与报告/事实包；{{{{TODO:补充 SOUL/MEMORY/shared-rules 扫描数量与字节精确数字}}}}'], ['代码优先过筛', '{{TODO:填代码/Hook 优先过筛结果（精确数字与去向；可代码解决禁止写入 .md）}}'], ['反向减法字节', '{{TODO:填真实反向减法字节数；若真实为 0 必须写 0（原因）}}'], ['清理动作', '{{TODO:填当场闭环/清理动作与结果（没做不得编非零）}}']]; return '## 五、SSOT 4 步回执\n\n' + _table(['步骤', '回执'], rows) + '\n'
+
+def _b_clean_text(text: Any, limit: int=220) -> str:
+    s = _md_cell(text).replace(RED, '').replace('⚠️', '').strip(' :：|-—*')
+    return _cut_bytes(s, limit)
+
+def _b_fields_from_row(cells: list[str]) -> dict[str, str]:
+    status = cells[3] if len(cells) > 3 else (cells[-1] if cells else ''); m = B_SUMMARY_SPEC_RE.search(status) or B_SPEC_RE.search(status)
+    title = _b_clean_text(m.group(1) if m else (cells[2] if len(cells) > 2 else status), 120)
+    evidence = _b_clean_text(cells[0] if cells else '', 160); root = _b_clean_text(cells[1] if len(cells) > 1 else '', 120); plan = _b_clean_text(cells[2] if len(cells) > 2 else '', 220)
+    scope = _b_clean_text(f'触发：{evidence}；根因：{root}', 260) if (evidence or root) else (title or '见上表对应改进项')
+    return {'title': title or 'B 类方案', 'scope': scope, 'mechanism': plan or title or '见上表改进方案与目标', 'rollback': '未上线，待拍板后实施；回滚为保持现状不启用，按上表触发数据持续复核风险。'}
+
+def _render_b_class_summary_block(items: list[list[str]], *, limit: int=220) -> str:
+    if not items:
+        return ''
+    lines = [B_SUMMARY_HEADING, '']
+    for (idx, cells) in enumerate(items):
+        f = _b_fields_from_row([str(c) for c in cells])
+        if limit < 220:
+            f = {k: _b_clean_text(v, max(30, limit if k != 'title' else max(24, limit // 2))) for (k, v) in f.items()}
+        title = f['title'] or f'B 类方案 {idx + 1}'; scope = f['scope'] or '见上表对应改进项'; mech = f['mechanism'] or '见上表改进方案与目标'; roll = f['rollback'] or '未上线，拍板后实施；回滚为不启用新方案。'
+        lines += [f'- **{title}**', f'  - 改动范围：{scope}', f'  - 核心机制/取舍：{mech}', f'  - 回滚/风险点：{roll}']
+    return '\n'.join(lines) + '\n'
+
+def _insert_after_bind_end(text: str, block: str) -> str:
+    out: list[str] = []; inserted = False
+    for ln in text.splitlines():
+        out.append(ln)
+        if not inserted and BIND_END in ln:
+            if block.strip():
+                out.append(''); out += block.rstrip('\n').splitlines()
+            inserted = True
+    res = '\n'.join(out)
+    return res + ('\n' if text.endswith('\n') else '')
+
+def _extract_b_class_items(section6_text: str) -> list[list[str]]:
+    items: list[list[str]] = []; lines = section6_text.splitlines()
+    for tbl in _parse_tables(lines, 0, len(lines)):
+        for (_, cells) in tbl['rows']:
+            if not cells or all((not c.strip() for c in cells)):
+                continue
+            if TODO_RE.search(' '.join(cells)):
+                continue
+            status = cells[3] if len(cells) > 3 else cells[-1]
+            if re.search(r'B\s*类', status) or B_SUMMARY_SPEC_RE.search(status):
+                items.append(cells)
+    return items
+
+def _ensure_b_class_summary(brief_text: str, max_bytes: int=BRIEF_MAX_BYTES) -> tuple[str, bool]:
+    if B_SUMMARY_HEADING in brief_text or BIND_END not in brief_text:
+        return (brief_text, False)
+    sec6 = '\n'.join(section_lines(brief_text, BRIEF_SECTIONS[5])); items = _extract_b_class_items(sec6)
+    if not items:
+        return (brief_text, False)
+    for limit in (220, 160, 110, 80, 50):
+        block = _render_b_class_summary_block(items, limit=limit); candidate = _insert_after_bind_end(brief_text, block)
+        if len(candidate.encode('utf-8')) <= max_bytes:
+            return (candidate, True)
+    return (brief_text, False)
 
 def _section6_section() -> str:
     headers = '| ' + ' | '.join(SECTION6_HEADERS) + ' |'; todo = '| {{TODO:触发数据证据（精确数字，必须属于本行）}} | {{TODO:根因}} | {{TODO:改进方案 & 锁定目标 A/B 指标}} | {{TODO:执行分层与状态（A类 Item #n / msg_<hex> / 当场已闭环(...)；B类 待Owner确认Spec(...)；逃生阀 观测免立项(...)）}} |'; return f'## 六、今日改进清单（数据驱动）\n\n{BIND_START}\n{headers}\n|---|---|---|---|\n{todo}\n{BIND_END}\n'
 
-def _draft_header(date_str: str, degraded: bool, degraded_reason: str, report_attempts: list[dict[str, Any]]) -> list[str]:
+def _draft_header(date_str: str, degraded: bool, degraded_reason: str, report_attempts: list[dict[str, Any]], reused_stage1: bool=False) -> list[str]:
     if degraded:
         return [f'# {date_str} 每日复盘（精简主报骨架 · 0-Token 预填）', '', _degraded_banner(degraded_reason), f'> {REPEAT_MARK}：首日 degraded 自动进入Planner联合复盘升级分支。', '']
-    return [f'# {date_str} 每日复盘（精简主报骨架 · 0-Token 预填）', '', f'> Stage1 上游：`stage1_status=ok`；报告调用 {len(report_attempts)} 次（上限 {REPORT_ATTEMPTS}）；本稿为 0-Token 骨架，填充后必须过 `--publish` 六门禁。', '']
+    if reused_stage1:
+        return [f'# {date_str} 每日复盘（精简主报骨架 · 0-Token 预填）', '', '> 09:20 晨间数据采集成功（已复用当日 Stage1 事实包与原始 JSON，本次未重复采集）；本稿为 0-Token 骨架，填充后必须过 `--publish` 六门禁。', '']
+    return [f'# {date_str} 每日复盘（精简主报骨架 · 0-Token 预填）', '', f'> 晨间数据采集成功（本次 draft 补采，报告调用 {len(report_attempts)} 次，上限 {REPORT_ATTEMPTS}）；本稿为 0-Token 骨架，填充后必须过 `--publish` 六门禁。', '']
 
-def build_brief_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str]) -> tuple[str, int, list[str]]:
-    (lines, warnings) = (_draft_header(date_str, degraded, degraded_reason, report_attempts), []); lines += list(_render_brief_report_sections(report_data)); items: list[Any]; (all_count, ledger_path, field_errors) = (0, _resolve_cfg_path('ledger_json', env), [])
+def build_brief_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str], reused_stage1: bool=False) -> tuple[str, int, list[str]]:
+    (lines, warnings) = (_draft_header(date_str, degraded, degraded_reason, report_attempts, reused_stage1=reused_stage1), []); lines += list(_render_brief_report_sections(report_data)); items: list[Any]; (all_count, ledger_path, field_errors) = (0, _resolve_cfg_path('ledger_json', env), [])
     if ledger_data is None:
         field_errors.append(ledger_err or 'ledger_unavailable')
     else:
         items = ledger_data.get('items') or []; (all_count, ledger_path, field_errors) = (len(items), ledger_data.get('path') or ledger_path, ledger_field_errors(items))
-    (selected, sel_errs) = select_ledger_items_for_date(items, date_str); lines += [_ledger_yesterday_section(selected, all_count, date_str, ledger_path, field_errors + sel_errs), _ssot_section(all_count, len(selected)), _section6_section()]; text = '\n'.join(lines); text = text if text.endswith('\n') else text + '\n'; size = len(text.encode('utf-8'))
+    (ledger_mod, _) = load_ledger_module(env); (selected, sel_errs) = select_ledger_items_for_date(items, date_str); lines += [_ledger_yesterday_section(selected, all_count, date_str, ledger_path, field_errors + sel_errs, mod=ledger_mod), _ssot_section(all_count, len(selected)), _section6_section()]; text = '\n'.join(lines); text = text if text.endswith('\n') else text + '\n'; size = len(text.encode('utf-8'))
     if size > BRIEF_TARGET_BYTES:
         warnings.append(f'brief_over_target: {size}B > {BRIEF_TARGET_BYTES}B (hard limit {BRIEF_MAX_BYTES}B)')
     return (text, size, warnings)
 
-def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str]) -> str:
-    lines = [f'# {date_str} 每日复盘 Full 原始证据稿（0-Token）', '']; lines += [_degraded_banner(degraded_reason), ''] if degraded else [f'> Stage1 上游：`stage1_status=ok`；报告调用 {len(report_attempts)} 次（上限 {REPORT_ATTEMPTS}）。', '']; lines += ['## 上游调用时间线', '']
-    if report_attempts:
+def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str], archive_dir: str=ARCHIVE_DIR, report_json_path: str | None=None, reused_stage1: bool=False) -> str:
+    lines = [f'# {date_str} 每日复盘 Full 原始证据稿（0-Token）', '']
+    if degraded:
+        lines += [_degraded_banner(degraded_reason), '']
+    elif reused_stage1:
+        lines += ['> 09:20 晨间数据采集成功（已复用当日 Stage1 事实包与原始 JSON，本次未重复采集）。', '']
+    else:
+        lines += [f'> 晨间数据采集成功；报告调用 {len(report_attempts)} 次（上限 {REPORT_ATTEMPTS}）。', '']
+    lines += ['## 上游调用时间线', '']
+    if reused_stage1:
+        lines.append('- 已复用 09:20 Stage1 产物（本次 draft 未调用 node 采集）。')
+    elif report_attempts:
         lines.append(_table(['attempt', 'startedAt', 'durationMs', 'rc', 'status', 'sleepMs', 'detail'], [[a.get('attempt'), a.get('startedAt'), a.get('durationMs'), a.get('rc'), 'ok' if a.get('ok') else 'fail', a.get('sleepMs', 0), a.get('detail', '')] for a in report_attempts]))
     else:
         lines.append('- report script missing; no call attempted.')
@@ -582,7 +874,8 @@ def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_m
             arr = report_data.get(key)
             if isinstance(arr, list) and arr:
                 lines += [f'### {title}（原始 Top-N）', '', _table(['row（完整 JSON）'], [[json.dumps(x, ensure_ascii=False, sort_keys=True)] for x in arr]), '']
-        lines += ['## 原始报告 JSON（全量）', '', '```json', json.dumps(report_data, ensure_ascii=False, indent=2, sort_keys=True), '```', '']
+    json_path = report_json_path or os.path.join(archive_dir, f'daily-report-{date_str}.json')
+    lines += ['## 原始报告 JSON（全量）', '', f'- 独立归档：`{json_path}`（不在本稿内嵌全量 JSON）', '']
     lines += ['## 完整静态台账（唯一 SSOT，只读）', '']
     if ledger_data is None:
         lines.append(f'- ledger unavailable: {ledger_err}')
@@ -591,16 +884,107 @@ def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_m
         lines.append(_table(['id', 'item_id', 'stage', 'updated_at', 'title', 'plan_note', 'code_note', 'apply_note', 'ab_metrics', 'next_check', 'reviewed_by'], rows))
     lines += ['', '## 原始事实包（daily_topdown_report.mjs 输出）', '', report_md.strip() if report_md.strip() else '（无 markdown 输出；见上方 report JSON 摘要）', '']; return '\n'.join(lines)
 
-def execute_draft(*, env: dict[str, str], date_str: str | None=None, now_cst: dt.datetime | None=None, draft_dir: str | None=None, archive_dir: str=ARCHIVE_DIR, report_script: str=REPORT_SCRIPT, ledger_json: str | None=None) -> dict[str, Any]:
+def _is_json_dict(path: str) -> bool:
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            return isinstance(json.load(fh), dict)
+    except Exception:
+        return False
+
+def _stage1_artifacts_reusable(date_str: str, archive_dir: str=ARCHIVE_DIR) -> tuple[bool, str, dict[str, Any], str, str]:
+    sidecar_path = _status_sidecar_path(date_str, archive_dir); sidecar = read_status_sidecar(date_str, archive_dir); facts_path = os.path.join(archive_dir, f'daily-facts-{date_str}.md'); json_path = os.path.join(archive_dir, f'daily-report-{date_str}.json'); status = str(sidecar.get('stage1_status') or '').lower()
+    if status != 'ok':
+        return (False, f'sidecar_not_ok:{sidecar_path}:stage1_status={status or "missing"}', sidecar, facts_path, json_path)
+    try:
+        if not os.path.isfile(facts_path) or os.path.getsize(facts_path) <= 0:
+            return (False, f'facts_missing_or_empty:{facts_path}', sidecar, facts_path, json_path)
+    except OSError as exc:
+        return (False, f'facts_unreadable:{facts_path}:{exc}', sidecar, facts_path, json_path)
+    (fdeg, freason) = _facts_degraded(date_str, archive_dir)
+    if fdeg:
+        return (False, f'reuse_blocked:{freason}', sidecar, facts_path, json_path)
+    if not os.path.isfile(json_path):
+        return (False, f'report_json_missing:{json_path}', sidecar, facts_path, json_path)
+    if not _is_json_dict(json_path):
+        return (False, f'report_json_invalid:{json_path}', sidecar, facts_path, json_path)
+    return (True, '', sidecar, facts_path, json_path)
+
+def _normalize_report_json_pointer(full_text: str, date_str: str, archive_json_path: str) -> str:
+    if not archive_json_path:
+        return full_text
+    expected = f'daily-report-{date_str}.json'
+    lines = full_text.splitlines(keepends=True)
+    h2 = extract_h2_headings(full_text)
+    ranges = []
+    for (i, (idx, title)) in enumerate(h2):
+        if title == '原始报告 JSON（全量）':
+            ranges.append((idx + 1, h2[i + 1][0] if i + 1 < len(h2) else len(lines)))
+    if not ranges:
+        ranges = [(0, len(lines))]
+    for (start, end) in ranges:
+        for i in range(start, end):
+            raw = lines[i]
+            body = raw.rstrip('\r\n')
+            m = _REPORT_JSON_POINTER_RE.match(body)
+            if m and os.path.basename(m.group(1).strip()) == expected:
+                lines[i] = f'- 独立归档：`{archive_json_path}`（不在本稿内嵌全量 JSON）' + raw[len(body):]
+                return ''.join(lines)
+    return full_text
+
+_REPORT_JSON_POINTER_RE = re.compile(r'^\s*-\s*独立归档[：:]\s*`([^`\n]+)`', re.M)
+
+def _extract_report_json_pointer(full_text: str, date_str: str) -> str:
+    if not full_text:
+        return ''
+    expected = f'daily-report-{date_str}.json'
+    section = '\n'.join(section_lines(full_text, '## 原始报告 JSON（全量）'))
+    for text in (section, full_text):
+        for m in _REPORT_JSON_POINTER_RE.finditer(text):
+            candidate = m.group(1).strip()
+            if os.path.basename(candidate) == expected:
+                return candidate
+    return ''
+
+def execute_draft(*, env: dict[str, str], date_str: str | None=None, now_cst: dt.datetime | None=None, draft_dir: str | None=None, archive_dir: str=ARCHIVE_DIR, report_script: str=REPORT_SCRIPT, ledger_json: str | None=None, force_refresh: bool=False) -> dict[str, Any]:
     now = now_cst or dt.datetime.now(tz=CST); now = now.replace(tzinfo=CST) if now.tzinfo is None else now.astimezone(CST); (date_str, ddir) = (resolve_target_date(date_str, now), draft_dir or DRAFT_DIR); os.makedirs(ddir, exist_ok=True); (brief_path, full_path) = (os.path.join(ddir, f'daily-review-brief-draft-{date_str}.md'), os.path.join(ddir, f'daily-review-full-draft-{date_str}.md'))
-    (existing_sidecar_deg, sidecar_reason) = _status_sidecar_degraded(date_str, archive_dir); (facts_deg, facts_reason) = _facts_degraded(date_str, archive_dir); (report_ok, report_error, attempts, report_data, report_md) = _fetch_report_json_for_draft(env, date_str, report_script, ddir)
+    reused_stage1 = False; reuse_reason = ''; attempts: list[dict[str, Any]] = []; report_data: dict[str, Any] | None = None; report_md = ''; report_ok = False; report_error = ''; report_json_path = ''; facts_path = os.path.join(archive_dir, f'daily-facts-{date_str}.md')
+    if force_refresh:
+        reuse_reason = 'force_refresh'
+    else:
+        (reusable, reuse_reason, _sidecar, reuse_facts, reuse_json) = _stage1_artifacts_reusable(date_str, archive_dir)
+        if reusable:
+            try:
+                with open(reuse_json, 'r', encoding='utf-8') as fh:
+                    parsed = json.load(fh)
+                with open(reuse_facts, 'r', encoding='utf-8', errors='replace') as fh:
+                    reuse_md = fh.read()
+                if isinstance(parsed, dict) and reuse_md.strip():
+                    (report_ok, report_data, report_md, facts_path, report_json_path, reused_stage1) = (True, parsed, reuse_md, reuse_facts, reuse_json, True)
+                else:
+                    reuse_reason = 'stage1_reuse_unreadable'
+            except Exception as exc:
+                reuse_reason = f'stage1_reuse_unreadable: {exc}'
+    if not reused_stage1:
+        (report_ok, report_error, attempts, report_data, report_md) = _fetch_report_json_for_draft(env, date_str, report_script, ddir)
+        if report_ok and isinstance(report_data, dict) and report_md.strip():
+            report_json_path = os.path.join(ddir, f'daily-report-{date_str}.json')
+            try:
+                _write_text_atomic(report_json_path, json.dumps(report_data, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+            except Exception as exc:
+                report_ok = False; report_error = f'draft_report_json_write_failed: {exc}'; report_json_path = ''
+        else:
+            report_ok = False; report_json_path = ''
+            if not report_error:
+                report_error = 'report json missing or invalid'
+    (existing_sidecar_deg, sidecar_reason) = _status_sidecar_degraded(date_str, archive_dir); (facts_deg, facts_reason) = _facts_degraded(date_str, archive_dir)
     reasons = ([report_error or 'report failed after bounded retries'] if not report_ok else []) + ([sidecar_reason] if existing_sidecar_deg else []) + ([facts_reason] if facts_deg else []); (degraded, degraded_reason) = (bool(reasons), '; '.join(reasons)); (ledger_data, ledger_err) = load_ledger_data(ledger_json, env)
-    (brief_text, brief_bytes, warnings) = build_brief_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env); full_text = build_full_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env); pair_error = ''
+    (brief_text, brief_bytes, warnings) = build_brief_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env, reused_stage1=reused_stage1)
+    full_text = build_full_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env, archive_dir=archive_dir, report_json_path=report_json_path or os.path.join(archive_dir, f'daily-report-{date_str}.json'), reused_stage1=reused_stage1); pair_error = ''
     try:
         write_pair_atomic(full_path, full_text, brief_path, brief_text)
     except Exception as exc:
         pair_error = f'draft_pair_write_failed: {exc}'
-    summary: dict[str, Any] = {'timestamp': now.strftime('%Y-%m-%d %H:%M:%S'), 'mode': 'draft', 'date': date_str, 'ok': not bool(pair_error), 'drafted': not bool(pair_error), 'stage1_status': 'degraded' if degraded else 'ok', 'degraded': degraded, 'reportStatus': 'ok' if report_ok else 'degraded', 'reportError': '' if report_ok else report_error, 'reportAttempts': attempts, 'reportCalls': len(attempts), 'reportTimeline': attempts, 'draftDir': ddir, 'briefDraftPath': brief_path, 'fullDraftPath': full_path, 'briefBytes': brief_bytes, 'briefTargetBytes': BRIEF_TARGET_BYTES, 'briefMaxBytes': BRIEF_MAX_BYTES, 'archiveWrites': 0, 'sends': [], 'sendCount': 0, 'warnings': warnings, 'errors': [pair_error] if pair_error else [] if report_ok else [f'report_degraded: {report_error}']}
+    summary: dict[str, Any] = {'timestamp': now.strftime('%Y-%m-%d %H:%M:%S'), 'mode': 'draft', 'date': date_str, 'ok': not bool(pair_error), 'drafted': not bool(pair_error), 'stage1_status': 'degraded' if degraded else 'ok', 'degraded': degraded, 'reusedStage1': reused_stage1, 'reuseReason': '' if reused_stage1 else reuse_reason, 'reportStatus': 'ok' if report_ok else 'degraded', 'reportError': '' if report_ok else report_error, 'reportAttempts': attempts, 'reportCalls': 0 if reused_stage1 else len(attempts), 'reportTimeline': attempts, 'reportJsonPath': report_json_path if report_ok else '', 'factsPath': facts_path if reused_stage1 else '', 'draftDir': ddir, 'briefDraftPath': brief_path, 'fullDraftPath': full_path, 'briefBytes': brief_bytes, 'briefTargetBytes': BRIEF_TARGET_BYTES, 'briefMaxBytes': BRIEF_MAX_BYTES, 'archiveWrites': 0, 'sends': [], 'sendCount': 0, 'warnings': warnings, 'errors': [pair_error] if pair_error else [] if report_ok else [f'report_degraded: {report_error}']}
     _tel('draft_degraded' if degraded else 'draft_ok', 0 if not pair_error else 1); return summary
 
 def _split_md_row(line: str) -> list[str]:
@@ -726,8 +1110,8 @@ def _read_utf8_bytes(path: str, label: str, errors: list[str]) -> tuple[str, byt
         errors.append(f'{label}_unreadable:{exc}')
     return ('', b'')
 
-def gate_g1(brief_path: str, full_path: str) -> tuple[dict[str, Any], str, str]:
-    errors: list[str] = []; (brief_text, brief_raw) = _read_utf8_bytes(brief_path, 'brief', errors); (full_text, _) = _read_utf8_bytes(full_path, 'full', errors); brief_bytes = len(brief_raw)
+def _g1_checks(brief_text: str, brief_bytes: int) -> list[str]:
+    errors: list[str] = []
     if brief_text:
         (titles, expected) = ([t for (_, t) in extract_h2_headings(brief_text)], [h[3:].strip() for h in BRIEF_SECTIONS])
         if titles != expected:
@@ -743,7 +1127,17 @@ def gate_g1(brief_path: str, full_path: str) -> tuple[dict[str, Any], str, str]:
             errors.append(f'todo_residue:{_md_cell(m.group(0))}')
         if brief_bytes > BRIEF_MAX_BYTES:
             errors.append(f'brief_too_large:{brief_bytes}>{BRIEF_MAX_BYTES}')
+    return errors
+
+def gate_g1(brief_path: str, full_path: str) -> tuple[dict[str, Any], str, str]:
+    errors: list[str] = []; (brief_text, brief_raw) = _read_utf8_bytes(brief_path, 'brief', errors); (full_text, _) = _read_utf8_bytes(full_path, 'full', errors); brief_bytes = len(brief_raw); errors += _g1_checks(brief_text, brief_bytes)
     return ({'gate': 'G1', 'ok': not errors, 'errors': errors, 'briefBytes': brief_bytes, 'briefMaxBytes': BRIEF_MAX_BYTES}, brief_text, full_text)
+
+_G1_READ_ERROR_PREFIXES = ('brief_missing:', 'brief_unreadable:', 'brief_invalid_utf8:', 'full_missing:', 'full_unreadable:', 'full_invalid_utf8:')
+
+def _g1_recheck_after_brief_edit(original_errors: list[str], brief_text: str) -> list[str]:
+    kept = [e for e in original_errors if str(e).startswith(_G1_READ_ERROR_PREFIXES)]
+    return kept + _g1_checks(brief_text, len(brief_text.encode('utf-8')))
 
 def gate_g2(brief_text: str, date_str: str, ledger_data: dict[str, Any] | None, ledger_err: str | None) -> dict[str, Any]:
     errors: list[str] = []; expected_ids: list[int] = []; expected_stage: dict[int, str] = {}; expected_closed = 0
@@ -823,6 +1217,7 @@ def _scan_ab_text(text: str, source: str, validate_fn) -> list[str]:
             continue
         if line.lstrip().startswith('|'):
             for (ci, cell) in enumerate(_split_md_row(line)):
+                cell = _strip_ab_next_step(cell)
                 if PAIR_CANDIDATE_RE.search(cell):
                     codes = validate_fn(cell)
                     if codes:
@@ -830,7 +1225,7 @@ def _scan_ab_text(text: str, source: str, validate_fn) -> list[str]:
         else:
             m = PAIR_CANDIDATE_RE.search(line)
             if m:
-                codes = validate_fn(line[m.start():])
+                codes = validate_fn(_strip_ab_next_step(line[m.start():]))
                 if codes:
                     errors.append(f"{source}:{idx}:{','.join(codes)}")
     return errors
@@ -850,19 +1245,46 @@ def _g4_view(text: str, skip_titles: set[str], *, ledger_table: bool=False) -> s
                     st = cells[si].strip() if si < len(cells) else ''; out[line_no - 1] = '' if st not in ('ab', 'verified') else ('| ' + cells[ai] + ' |' if ai is not None and ai < len(cells) else out[line_no - 1])
     return '\n'.join(out)
 
-def gate_g4(brief_text: str, full_text: str, ledger_data: dict[str, Any] | None, env: dict[str, str] | None) -> dict[str, Any]:
+def gate_g4(brief_text: str, full_text: str, ledger_data: dict[str, Any] | None, env: dict[str, str] | None, date_str: str | None=None) -> dict[str, Any]:
     (mod, mod_err) = load_ledger_module(env)
     if mod is None:
         return {'gate': 'G4', 'ok': False, 'errors': [mod_err or 'ledger_module_unavailable']}
-    errors: list[str] = []; validate_fn = mod.validate_ab_metrics
+    errors: list[str] = []; validate_fn = mod.validate_ab_metrics; by_id: dict[int, dict[str, Any]] = {}
     if ledger_data is not None:
         for it in ledger_data.get('items') or []:
-            if isinstance(it, dict) and str(it.get('stage') or '') in ('ab', 'verified'):
+            if not isinstance(it, dict):
+                continue
+            with contextlib.suppress(Exception):
+                by_id.setdefault(int(it.get('id')), it)
+            if str(it.get('stage') or '') in ('ab', 'verified'):
                 codes = validate_fn(str(it.get('ab_metrics') or ''))
                 if codes:
                     errors.append(f"ledger:#{it.get('id')}:{','.join(codes)}")
     raw_full = {'上游调用时间线', '原始 Top 摘要（report JSON）', '原始报告 JSON（全量）', '原始事实包（daily_topdown_report.mjs 输出）'}
-    errors += _scan_ab_text(_g4_view(brief_text, set()), 'brief', validate_fn) + _scan_ab_text(_g4_view(full_text, raw_full, ledger_table=True), 'full', validate_fn); return {'gate': 'G4', 'ok': not errors, 'errors': errors}
+    errors += _scan_ab_text(_g4_view(brief_text, set()), 'brief', validate_fn) + _scan_ab_text(_g4_view(full_text, raw_full, ledger_table=True), 'full', validate_fn)
+    sel_lines = section_lines(brief_text, BRIEF_SECTIONS[3]); rows_by_id: dict[int, list[list[str]]] = {}
+    for tbl in _parse_tables(sel_lines, 0, len(sel_lines)):
+        for (_, cells) in tbl['rows']:
+            m = re.search(r'#(\d+)', cells[0]) if cells else None
+            if m:
+                rows_by_id.setdefault(int(m.group(1)), []).append(cells)
+    missing_s4: set[int] = set()
+    for rid in sorted(rows_by_id):
+        it = by_id.get(rid)
+        if not it or str(it.get('stage') or '') not in ('ab', 'verified'):
+            continue
+        for cells in rows_by_id[rid]:
+            cell = cells[3] if len(cells) >= 4 else ''
+            if _brief_ab_row_error(cell, mod):
+                missing_s4.add(rid); break
+    if date_str and ledger_data is not None and isinstance(ledger_data.get('items'), list):
+        (selected, _sel_errs) = select_ledger_items_for_date(ledger_data['items'], date_str)
+        for it in selected:
+            rid = int(it['_iid'])
+            if str(it.get('stage') or '') in ('ab', 'verified') and rid not in rows_by_id:
+                missing_s4.add(rid)
+    errors += [f'brief_s4_ab_missing:#{rid}' for rid in sorted(missing_s4)]
+    return {'gate': 'G4', 'ok': not errors, 'errors': errors}
 SSOT_STEPS = ('扫描', '代码优先过筛', '反向减法字节', '清理动作')
 
 def _extract_ssot_value(label: str, sel_lines: list[str]) -> tuple[bool, str]:
@@ -962,7 +1384,7 @@ def _apply_g6_marks(brief_text: str, full_text: str, red_rows: list[dict[str, An
             cells = _split_md_row(lines[idx])
             if cells and REPEAT_MARK not in cells[-1]:
                 cells[-1] = cells[-1].strip() + f'；{REPEAT_MARK}'; lines[idx] = '| ' + ' | '.join(cells) + ' |'
-    brief_out = '\n'.join(lines) + ('\n' if not brief_text.endswith('\n') else ''); suffix = f"{REPEAT_MARK}（复用唯一台账/历史报告稳定标识：{', '.join(sorted(repeated_ids))}）" if repeated_ids else f'{REPEAT_MARK}（首日即 degraded 自动进入升级分支）' if degraded else ''; banner = '；'.join((x for x in [f"🔴 {DEGRADED_MARK}（Stage1 上游重试耗尽：{'; '.join(degraded_reasons)[:160]}）" if degraded else '', suffix] if x))
+    brief_out = '\n'.join(lines) + ('\n' if brief_text.endswith('\n') else ''); suffix = f"{REPEAT_MARK}（复用唯一台账/历史报告稳定标识：{', '.join(sorted(repeated_ids))}）" if repeated_ids else f'{REPEAT_MARK}（首日即 degraded 自动进入升级分支）' if degraded else ''; banner = '；'.join((x for x in [f"🔴 {DEGRADED_MARK}（Stage1 上游重试耗尽：{'; '.join(degraded_reasons)[:160]}）" if degraded else '', suffix] if x))
 
     def mark(text: str) -> str:
         if not banner:
@@ -1019,8 +1441,11 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
             (brief_path, full_path) = _resolve_publish_paths(brief_path, full_path, None if brief_path or full_path else '', date_str, DRAFT_DIR)
         except ValueError as exc:
             return err_summary('invalid_path', 2, [str(exc)], date_str)
-    (brief_path, full_path) = (os.path.abspath(brief_path), os.path.abspath(full_path)); (ledger_data, ledger_err) = load_ledger_data(ledger_json, env); gates: list[dict[str, Any]] = []; (g1, brief_text, full_text) = gate_g1(brief_path, full_path); gates += [g1, gate_g2(brief_text, date_str, ledger_data, ledger_err)]; (g3, red_rows) = gate_g3(brief_text, env)
-    gates += [g3, gate_g4(brief_text, full_text, ledger_data, env), gate_g5(brief_text)]; degraded_reasons = _detect_degraded(date_str, brief_text, full_text, archive_dir); prev_date = (dt.date.fromisoformat(date_str) - dt.timedelta(days=1)).isoformat(); prev_path = os.path.join(archive_dir, f'daily-review-{prev_date}.md'); prev_ids: set[str] = set(); g6_warnings: list[str] = []
+    (brief_path, full_path) = (os.path.abspath(brief_path), os.path.abspath(full_path)); (ledger_data, ledger_err) = load_ledger_data(ledger_json, env); gates: list[dict[str, Any]] = []; (g1, brief_text, full_text) = gate_g1(brief_path, full_path); (aug_brief, b_added) = _ensure_b_class_summary(brief_text) if brief_text else (brief_text, False)
+    if b_added:
+        brief_text = aug_brief; g1_errs = _g1_recheck_after_brief_edit(g1.get('errors') or [], brief_text); g1 = {'gate': 'G1', 'ok': not g1_errs, 'errors': g1_errs, 'briefBytes': len(brief_text.encode('utf-8')), 'briefMaxBytes': BRIEF_MAX_BYTES}
+    gates += [g1, gate_g2(brief_text, date_str, ledger_data, ledger_err)]; (g3, red_rows) = gate_g3(brief_text, env)
+    gates += [g3, gate_g4(brief_text, full_text, ledger_data, env, date_str=date_str), gate_g5(brief_text)]; degraded_reasons = _detect_degraded(date_str, brief_text, full_text, archive_dir); prev_date = (dt.date.fromisoformat(date_str) - dt.timedelta(days=1)).isoformat(); prev_path = os.path.join(archive_dir, f'daily-review-{prev_date}.md'); prev_ids: set[str] = set(); g6_warnings: list[str] = []
     try:
         if os.path.isfile(prev_path):
             with open(prev_path, 'r', encoding='utf-8', errors='replace') as fh:
@@ -1044,6 +1469,32 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
                 existing_markers.update(_extract_delivery_markers(fh.read()))
         except OSError:
             pass
+    archive_json_path = os.path.join(archive_dir, f'daily-report-{date_str}.json'); explicit_pointer = _extract_report_json_pointer(full_text, date_str); json_source = ''
+    if explicit_pointer:
+        pointer_path = os.path.abspath(os.path.expanduser(explicit_pointer))
+        if os.path.basename(pointer_path) == f'daily-report-{date_str}.json' and os.path.isfile(pointer_path) and _is_json_dict(pointer_path):
+            json_source = pointer_path
+        else:
+            summary['warnings'].append(f'report_json_source_missing:{explicit_pointer}')
+    else:
+        legacy_sources = [archive_json_path, os.path.join(os.path.dirname(full_path), f'daily-report-{date_str}.json'), os.path.join(os.path.dirname(brief_path), f'daily-report-{date_str}.json'), os.path.join(DRAFT_DIR, f'daily-report-{date_str}.json')]
+        for cand in legacy_sources:
+            if os.path.isfile(cand) and _is_json_dict(cand):
+                json_source = cand; break
+    if json_source:
+        full_out = _normalize_report_json_pointer(full_out, date_str, archive_json_path)
+        if os.path.abspath(json_source) != os.path.abspath(archive_json_path):
+            try:
+                with open(json_source, 'r', encoding='utf-8') as fh:
+                    json_text = fh.read()
+                _write_text_atomic(archive_json_path, json_text if json_text.endswith('\n') else json_text + '\n')
+            except Exception as exc:
+                summary.update(ok=False, status='archive_write_failed', errors=[f'report_json_archive_write_failed: {exc}'], exitCode=1); _tel('publish_archive_failed', 1); return summary
+        summary['reportJsonPath'] = archive_json_path
+    else:
+        summary['reportJsonPath'] = ''
+        if not explicit_pointer:
+            summary['warnings'].append(f'report_json_archive_missing:{archive_json_path}')
     carried = ''.join((f'\n<!-- stage1-delivery {k} {v} -->' for (k, v) in sorted(existing_markers.items())))
     if carried and 'stage1-delivery' not in full_out:
         full_out = full_out.rstrip('\n') + '\n' + carried.strip('\n') + '\n'
@@ -1083,13 +1534,13 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
     return summary
 
 def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None, now_cst: dt.datetime | None=None, archive_dir: str=ARCHIVE_DIR, relay_health_path: str=RELAY_HEALTH_PATH, report_script: str=REPORT_SCRIPT) -> dict[str, Any]:
-    now = now_cst or dt.datetime.now(tz=CST); now = now.replace(tzinfo=CST) if now.tzinfo is None else now.astimezone(CST); (date_str, timestamp) = (resolve_target_date(date_str, now), now.strftime('%Y-%m-%d %H:%M:%S')); facts_path = os.path.join(archive_dir, f'daily-facts-{date_str}.md'); relay = collect_relay_health(relay_health_path, now_ts=now.timestamp())
-    summary: dict[str, Any] = {'timestamp': timestamp, 'mode': 'live' if live else 'dry-run', 'date': date_str, 'ok': True, 'stage1_status': 'skipped_dry_run' if not live else 'ok', 'sendCount': 0, 'factsPath': facts_path, 'reportStatus': 'skipped_dry_run' if not live else 'pending', 'reportAttempts': [], 'reportCalls': 0, 'reportTimeline': [], 'relay': relay, 'sends': [], 'warnings': [], 'errors': []}
+    now = now_cst or dt.datetime.now(tz=CST); now = now.replace(tzinfo=CST) if now.tzinfo is None else now.astimezone(CST); (date_str, timestamp) = (resolve_target_date(date_str, now), now.strftime('%Y-%m-%d %H:%M:%S')); facts_path = os.path.join(archive_dir, f'daily-facts-{date_str}.md'); report_json_path = os.path.join(archive_dir, f'daily-report-{date_str}.json'); relay = collect_relay_health(relay_health_path, now_ts=now.timestamp())
+    summary: dict[str, Any] = {'timestamp': timestamp, 'mode': 'live' if live else 'dry-run', 'date': date_str, 'ok': True, 'stage1_status': 'skipped_dry_run' if not live else 'ok', 'sendCount': 0, 'factsPath': facts_path, 'reportJsonPath': '', 'reportStatus': 'skipped_dry_run' if not live else 'pending', 'reportAttempts': [], 'reportCalls': 0, 'reportTimeline': [], 'relay': relay, 'sends': [], 'warnings': [], 'errors': []}
     if relay.get('status') != 'ok':
         summary['warnings'].append(f"relay_health_{relay.get('status')}: {relay.get('detail')}")
     if not live:
         summary['plannedRecipients'] = [{'from': BACKGROUND_SENDER, 'to': f'bot:{bot}', 'type': 'handoff', 'chat': 'new', 'subject': f'{date_str} 每日复盘事实征集 [Stage1]', 'replyPath': reply_path_for(date_str, bot)} for bot in TARGET_BOTS]; return summary
-    os.makedirs(archive_dir, exist_ok=True); (report_ok, report_error, attempts) = (False, '', [])
+    os.makedirs(archive_dir, exist_ok=True); (report_ok, report_error, attempts, report_json_written) = (False, '', [], False)
     if not os.path.isfile(report_script):
         report_error = f'script not found: {report_script}'
     else:
@@ -1097,8 +1548,28 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None
         def check(rc: int, out: str, err: str) -> tuple[bool, str]:
             if rc != 0:
                 return (False, f'rc={rc}: {(err or out).strip()[:300]}')
-            return (True, '') if os.path.isfile(facts_path) and os.path.getsize(facts_path) > 0 else (False, 'output missing or empty')
-        (report_ok, report_error, attempts, _) = run_report_with_retries([NODE_BIN, report_script, '--date', date_str, '--out', facts_path], env=env, check=check); summary.update(reportAttempts=attempts, reportCalls=len(attempts), reportTimeline=attempts)
+            if not os.path.isfile(facts_path) or os.path.getsize(facts_path) <= 0:
+                return (False, 'output missing or empty')
+            parsed_ok = False
+            if out and out.strip().startswith('{'):
+                with contextlib.suppress(Exception):
+                    parsed_ok = isinstance(json.loads(out), dict)
+            return (True, '') if parsed_ok else (False, 'report stdout missing valid JSON object')
+        (report_ok, report_error, attempts, last_out) = run_report_with_retries([NODE_BIN, report_script, '--date', date_str, '--out', facts_path, '--json'], env=env, check=check); summary.update(reportAttempts=attempts, reportCalls=len(attempts), reportTimeline=attempts)
+        if report_ok:
+            parsed_report = None
+            with contextlib.suppress(Exception):
+                if last_out and last_out.strip().startswith('{'):
+                    maybe = json.loads(last_out); parsed_report = maybe if isinstance(maybe, dict) else None
+            if parsed_report is None:
+                report_ok = False; report_error = 'report stdout missing valid JSON object'
+            else:
+                try:
+                    _write_text_atomic(report_json_path, last_out.strip() + '\n'); report_json_written = True
+                except Exception as exc:
+                    report_ok = False; report_error = f'report_json_write_failed: {exc}'
+    if report_json_written:
+        summary['reportJsonPath'] = report_json_path
     if not report_ok:
         summary.update(ok=False, reportStatus='degraded', stage1_status='degraded'); summary['errors'].append(f'report_failed: {report_error}'); timeline = f'## 上游调用时间线\n\n{json.dumps(attempts, ensure_ascii=False, indent=2)}\n' if attempts else ''
         try:
@@ -1111,7 +1582,7 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None
             append_text(facts_path, format_relay_appendix(relay, timestamp))
         except Exception as exc:
             summary.update(ok=False); summary['errors'].append(f'appendix_write_failed: {exc}')
-    write_status_sidecar(date_str, {'date': date_str, 'timestamp': timestamp, 'stage1_status': 'ok' if report_ok else 'degraded', 'reportStatus': 'ok' if report_ok else 'degraded', 'reportAttempts': attempts, 'reportCalls': len(attempts), 'error': '' if report_ok else report_error}, archive_dir)
+    write_status_sidecar(date_str, {'date': date_str, 'timestamp': timestamp, 'stage1_status': 'ok' if report_ok else 'degraded', 'reportStatus': 'ok' if report_ok else 'degraded', 'reportAttempts': attempts, 'reportCalls': len(attempts), 'error': '' if report_ok else report_error, 'factsPath': facts_path, 'reportJsonPath': report_json_path if report_json_written else ''}, archive_dir)
     (ledger_script, ledger_json) = (_resolve_cfg_path('ledger_script', env), _resolve_cfg_path('ledger_json', env))
     if os.path.isfile(ledger_script) and os.path.isfile(ledger_json):
         (rc_l, out_l, err_l) = run_cmd([sys.executable, ledger_script, 'render'], timeout=15, env=env)
@@ -1140,7 +1611,7 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__); mode_group = parser.add_mutually_exclusive_group(); mode_group.add_argument('--dry-run', action='store_true', help='Read-only preview (default)'); mode_group.add_argument('--live', action='store_true', help='Generate facts and send handoffs'); parser.add_argument('--draft', action='store_true', help='Emit full/brief skeleton drafts (0 Token)')
-    parser.add_argument('--publish', nargs='?', const='', default=None, metavar='DRAFT_PATH', help='Run six publish gates'); parser.add_argument('--brief', default=None); parser.add_argument('--full', default=None); parser.add_argument('--draft-dir', default=None); parser.add_argument('--date', default=None, help='YYYY-MM-DD (default: yesterday Asia/Shanghai)')
+    parser.add_argument('--publish', nargs='?', const='', default=None, metavar='DRAFT_PATH', help='Run six publish gates'); parser.add_argument('--brief', default=None); parser.add_argument('--full', default=None); parser.add_argument('--draft-dir', default=None); parser.add_argument('--date', default=None, help='YYYY-MM-DD (default: yesterday Asia/Shanghai)'); parser.add_argument('--force-refresh', action='store_true', help='Ignore same-day Stage1 artifacts and re-run collection')
     parser.add_argument('--log-file', default=DEFAULT_LOG_FILE); parser.add_argument('--lock-file', default=DEFAULT_LOCK_FILE); parser.add_argument('--publish-lock-file', default=None, help='Stage2 publish lock (default derived from --lock-file)'); parser.add_argument('--json', action='store_true'); args = parser.parse_args()
     if args.draft and args.publish is not None:
         sys.stderr.write('--draft and --publish are mutually exclusive\n'); return 2
@@ -1165,7 +1636,7 @@ def main() -> int:
         now_cst = dt.datetime.now(tz=CST)
         try:
             if args.draft:
-                summary = execute_draft(env=env, date_str=args.date, now_cst=now_cst, draft_dir=args.draft_dir or DRAFT_DIR, archive_dir=ARCHIVE_DIR); code = 0 if summary.get('drafted') else 1
+                summary = execute_draft(env=env, date_str=args.date, now_cst=now_cst, draft_dir=args.draft_dir or DRAFT_DIR, archive_dir=ARCHIVE_DIR, force_refresh=bool(args.force_refresh)); code = 0 if summary.get('drafted') else 1
             elif args.publish is not None:
                 ddir = args.draft_dir or DRAFT_DIR
                 try:
