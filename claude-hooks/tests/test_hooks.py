@@ -1058,6 +1058,81 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
                     self.assertEqual(outcome(obj4)[0], "rewrite")
                     self.assertNotIn("additionalContext", obj4["hookSpecificOutput"])
 
+    def test_item388_manual_poll_thresholds_lifecycle_and_strict_loops(self):
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        mod = load_module("pbg_item388_poll", pbg_hook)
+        poll_cases = [
+            "sleep 20; nvidia-smi",
+            "sleep 1m; nvidia-smi",
+            "sleep 1h; nvidia-smi",
+            "sleep 30; tail -n 5 /tmp/run.log",
+            "sleep 20; python3 /x/jump_session.py exec --session s --command 'tail -n 2 log'",
+            "sleep 20; python3 /x/jump_session.py status --session s; python3 /x/jump_session.py exec --session s --command 'tail -n 2 log'",
+            "sleep 20; python3 /x/jump_session.py status --session s; tail -n 5 log",
+            "python3 /x/jump_session.py exec --session s --command 'sleep 15; tail -n 2 log'",
+            "python3 /x/jump_session.py exec --session s --command 'sleep 1m; nvidia-smi'",
+            "python3 /x/jump_session.py exec --session s --command \"bash -c 'sleep 15; nvidia-smi'\"",
+            "python3 /x/jump_session.py exec --session s --command \"nohup setsid bash -c 'sleep 15; tail -n 2 log'\"",
+            "bash -c 'sleep 20; nvidia-smi'",
+            "while true; do sleep 1; nvidia-smi; done",
+            "while true; do sleep $D; nvidia-smi; done",
+            "while true; do sleep 1; python3 /x/jump_session.py status --session s; done",
+            "while true; do sleep 1; bash -c 'python3 /x/jump_session.py status --session s'; done",
+            "while true; do sleep 1; done; nvidia-smi",
+            "while true; do sleep 1; done; python3 /x/jump_session.py status --session s",
+            'python3 /x/jump_session.py exec --session s --command "while true; do sleep 1; nvidia-smi; done"',
+            "bash -c 'while true; do sleep 1; tail -n 5 bench.log; done'",
+            "nohup setsid bash -c 'while true; do sleep 1; nvidia-smi; done'",
+            "python3 /x/jump_session.py exec --session s --command \"nohup setsid bash -c 'while true; do sleep 1; nvidia-smi; done'\"",
+            "cat > /tmp/w.sh <<'EOF'\nwhile true; do sleep 1; tail -n 1 log; done\nEOF\nsleep 2; cat /tmp/qc-status.log",
+            "python3 /x/jump_session.py exec --session s --command 'while true; do sleep 1; tail -n 2 log; done'",
+            "pgrep -af bench_runner; nohup bench_runner & sleep 20; ps -ef",
+        ]
+        allow_cases = [
+            "sleep 19.9; nvidia-smi",
+            "sleep 19; tail -n 5 log",
+            "sleep $D; nvidia-smi",
+            "sleep 20; echo done",
+            "sleep 8; python3 /x/jump_session.py status --session s",
+            "python3 -c 'cases=[\"while true; do sleep 1; nvidia-smi; done\"]'",
+            "python3 /x/jump_session.py close --session s; sleep 1; python3 /x/jump_session.py status --session s",
+            "setsid nohup python3 /x/jump_session.py open --session s > /tmp/o.log 2>&1 < /dev/null & echo started $!; sleep 6; python3 /x/jump_session.py status --session s | head -5",
+            "sleep 25; python3 /x/jump_session.py status --session s",
+            "sleep 25; bash -c 'python3 /x/jump_session.py status --session s'",
+            "python3 /x/jump_session.py exec --session s --command 'sleep 14.9; tail -n 2 log'",
+            "python3 /x/jump_session.py exec --session s --command \"bash -c 'sleep 14.9; tail -n 2 log'\"",
+            "bash -c 'sleep 19.9; nvidia-smi'",
+            "python3 /x/jump_session.py exec --session s --command 'sleep $N; tail -n 2 log'",
+            "python3 /x/jump_session.py exec --session s --command 'sleep 2; pgrep -af bench_runner; ps -ef'",
+            "pgrep -af bench_runner; nohup bench_runner & sleep 2; ps -ef",
+            "pgrep -af bench_runner; pkill -TERM -f bench_runner; sleep 1; pkill -TERM -f bench_runner",
+            "pgrep -af bench_runner; sleep 1; echo ok",
+            "sleep 2 && ps -ef",
+            "for i in 1 2 3; do sleep 2; tail -n 20 build.log; done",
+            "for i in 1 2 3; do sleep 2; bash -c 'tail -n 20 build.log'; done",
+        ]
+        for cmd in poll_cases:
+            with self.subTest(cmd=cmd, want="manual_poll"):
+                self.assertTrue(mod._manual_poll(cmd))
+                self.assertEqual(mod._perf_bash_pattern(cmd), "manual_poll")
+        for cmd in allow_cases:
+            with self.subTest(cmd=cmd, want="allow"):
+                self.assertFalse(mod._manual_poll(cmd))
+                self.assertNotEqual(mod._perf_bash_pattern(cmd), "manual_poll")
+
+        lifecycle = "sleep 8; python3 /x/jump_session.py status --session s"
+        obj, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                     "transcript_path": str(self.transcript),
+                                     "tool_input": {"command": lifecycle}}, env=self.env)
+        self.assertEqual(outcome(obj)[0], "rewrite")
+        self.assertNotIn("additionalContext", obj["hookSpecificOutput"])
+        obj_p, _ = run_hook(pbg_hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                       "transcript_path": str(self.transcript),
+                                       "tool_input": {"command": "sleep 20; nvidia-smi"}}, env=self.env)
+        self.assertIn("additionalContext", obj_p["hookSpecificOutput"])
+        rec = [r for r in self.tel_records() if r["action"] == "skill_route_bash_shadow"][-1]
+        self.assertEqual((rec["pattern"], rec["mode"]), ("manual_poll", "shadow"))
+
     def test_channel_c_read_and_native_skill_allow_unread_jump_enforce(self):
         pcp_hook = str(HOOK_DIR / "post_compact_pointer.py")
         pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")

@@ -326,6 +326,58 @@ def _has_local_sleep(segs: list[list[str]]) -> bool:
             return True
     return False
 
+_SLEEP_TOKEN_RE = re.compile(r"(?:\d+(?:\.\d+)?[smhd]?)+")
+_SLEEP_PART_RE = re.compile(r"(\d+(?:\.\d+)?)([smhd]?)")
+_SLEEP_REDIR_RE = re.compile(r"^(?:\d*[<>].*|[<>].*)$")
+_SLEEP_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+_LOCAL_SLEEP_LIMIT = 20.0
+_REMOTE_SLEEP_LIMIT = 15.0
+
+def _parse_sleep_args(args: list[str]) -> tuple[float, bool] | None:
+    if not args:
+        return None
+    total = 0.0; long_unit = False
+    for tok in args:
+        if not _SLEEP_TOKEN_RE.fullmatch(tok):
+            return None
+        for num, unit in _SLEEP_PART_RE.findall(tok):
+            val = float(num)
+            if unit in ("m", "h", "d") and val > 0:
+                long_unit = True
+            total += val * _SLEEP_UNITS.get(unit or "s", 1.0)
+    return total, long_unit
+
+def _sleep_state(segs: list[list[str]], limit: float) -> str:
+    sleeps = []
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        if ex and os.path.basename(ex[0]) == "sleep":
+            args = []
+            for tok in ex[1:]:
+                if _SLEEP_REDIR_RE.match(tok):
+                    break
+                args.append(tok)
+            sleeps.append(_parse_sleep_args(args))
+    if not sleeps:
+        return "none"
+    if any(s is not None and (s[0] >= limit or s[1]) for s in sleeps):
+        return "long"
+    if any(s is None for s in sleeps):
+        return "unknown"
+    return "short"
+
+def _has_sleep_loop(text: str) -> bool:
+    if "while" not in text and "for" not in text:
+        return False
+    for frag in _poll_loops(text):
+        fsegs = _lex_segments(frag)
+        if fsegs is not None:
+            if _has_local_sleep(fsegs):
+                return True
+        elif re.search(r"\bsleep\b", frag):
+            return True
+    return False
+
 def _jump_vars(segs: list[list[str]]) -> set[str]:
     out = set()
     for seg in segs:
@@ -362,12 +414,45 @@ def _jump_head_index(ex: list[str], jump_vars: set[str]) -> int | None:
             return j
     return None
 
+_JS_LIFECYCLE_OPS = frozenset({"open", "close", "status"})
+_JUMP_VALUE_FLAGS = {
+    "--session": 1, "--socket": 1, "--target": 1, "--target-prompt": 1,
+    "--prompt-suffix": 1, "--jump-login": 1, "--jump-prompt": 1, "--jump-prompt-regex": 1,
+    "--mfa-pattern": 1, "--principal": 1, "--keytab": 1, "--timeout": 1, "--script": 1,
+    "--command": 1, "--get": 1, "--put": 2, "--container": 1, "--container-user": 1,
+}
+
+def _jump_operation(ex: list[str], jump_vars: set[str], idx: int | None = None) -> str | None:
+    if idx is None:
+        idx = _jump_head_index(ex, jump_vars)
+    if idx is None:
+        return None
+    i = idx + 1
+    while i < len(ex):
+        tok = ex[i]
+        if tok == "--":
+            i += 1; break
+        if tok.startswith("-") and tok != "-":
+            i += 1 if "=" in tok else _JUMP_VALUE_FLAGS.get(tok, 0) + 1
+            continue
+        return tok
+    return ex[i] if i < len(ex) else None
+
+def _has_poll_js(segs: list[list[str]]) -> bool:
+    jump_vars = _jump_vars(segs)
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        idx = _jump_head_index(ex, jump_vars)
+        if idx is not None and _jump_operation(ex, jump_vars, idx) not in _JS_LIFECYCLE_OPS:
+            return True
+    return False
+
 def _iter_jump_commands(segs: list[list[str]]):
     jump_vars = _jump_vars(segs)
     for seg in segs:
         ex = _exec_tokens(seg)
         idx = _jump_head_index(ex, jump_vars)
-        if idx is None:
+        if idx is None or _jump_operation(ex, jump_vars, idx) != "exec":
             continue
         for j in range(idx + 1, len(ex)):
             if ex[j] == "--command" and j + 1 < len(ex):
@@ -375,13 +460,46 @@ def _iter_jump_commands(segs: list[list[str]]):
             elif ex[j].startswith("--command="):
                 yield ex[j].split("=", 1)[1]
 
-def _nested_commands(segs: list[list[str]]):
-    yield from _iter_jump_commands(segs)
+def _iter_bash_commands(segs: list[list[str]]):
     for seg in segs:
         ex = _exec_tokens(seg)
-        if not ex or os.path.basename(ex[0]) not in ("bash", "sh", "zsh"):
+        if not ex:
             continue
-        flags = []; j = 1
+        i = 0
+        while i < len(ex):
+            base = os.path.basename(ex[i])
+            if base in ("nohup", "setsid", "command", "builtin", "exec"):
+                i += 1
+                continue
+            if base in ("env", "sudo"):
+                i += 1
+                while i < len(ex) and (ex[i].startswith("-") or _ASSIGN_RE.match(ex[i])):
+                    i += 1
+                continue
+            if base == "timeout":
+                i += 1
+                while i < len(ex) and ex[i].startswith("-"):
+                    i += 1
+                if i < len(ex):
+                    i += 1
+                continue
+            if base == "nice":
+                i += 1
+                while i < len(ex) and ex[i].startswith("-"):
+                    if ex[i] == "-n" and i + 1 < len(ex):
+                        i += 2
+                    else:
+                        i += 1
+                continue
+            if base in ("stdbuf", "ionice"):
+                i += 1
+                while i < len(ex) and ex[i].startswith("-"):
+                    i += 1
+                continue
+            break
+        if i >= len(ex) or os.path.basename(ex[i]) not in ("bash", "sh", "zsh"):
+            continue
+        flags = []; j = i + 1
         while j < len(ex) and ex[j].startswith("-") and ex[j] != "-":
             flags.append(ex[j]); j += 1
         if any(("n" in f[1:] and not f.startswith("--")) for f in flags if f.startswith("-") and not f.startswith("--")):
@@ -389,6 +507,10 @@ def _nested_commands(segs: list[list[str]]):
         cflag = any(("c" in f[1:]) for f in flags if f.startswith("-") and not f.startswith("--"))
         if cflag and j < len(ex):
             yield ex[j]
+
+def _nested_commands(segs: list[list[str]]):
+    yield from _iter_jump_commands(segs)
+    yield from _iter_bash_commands(segs)
 
 def _has_js(segs: list[list[str]]) -> bool:
     jump_vars = _jump_vars(segs)
@@ -436,21 +558,28 @@ def _nested_readiness_poll(segs: list[list[str]]) -> bool:
         nsegs = _lex_segments(text)
         if nsegs is None or not _has_local_sleep(nsegs):
             continue
-        if _has_gpu(nsegs) or _has_readiness_cmd(nsegs):
+        if not (_has_gpu(nsegs) or _has_readiness_cmd(nsegs)):
+            continue
+        if _has_sleep_loop(text) or _sleep_state(nsegs, _REMOTE_SLEEP_LIMIT) == "long":
             return True
     return False
 
-def _nested_has_probe(text: str, depth: int = 0) -> bool:
+def _sleep_probe_hit(segs: list[list[str]], local_long: bool, loop_sleep: bool) -> bool:
+    return (_has_gpu(segs) or _has_artifact(segs)
+            or (loop_sleep and _has_js(segs))
+            or (local_long and (_has_readiness_cmd(segs) or _has_poll_js(segs))))
+
+def _nested_has_probe(text: str, depth: int = 0, local_long: bool = False, loop_sleep: bool = False) -> bool:
     if depth > 2:
         return False
     segs = _lex_segments(_strip_heredocs(text))
     if segs is None:
         return False
-    if _has_gpu(segs) or _has_js(segs) or _has_artifact(segs):
+    if _sleep_probe_hit(segs, local_long, loop_sleep):
         return True
     return _has_local_sleep(segs) and any(True for _ in _nested_commands(segs))
 
-def _manual_poll(cmd: str, depth: int = 0) -> bool:
+def _manual_poll(cmd: str, depth: int = 0, remote: bool = False) -> bool:
     if depth > 2:
         return False
     text = _argus_shell_text(_strip_heredocs(cmd))
@@ -470,14 +599,20 @@ def _manual_poll(cmd: str, depth: int = 0) -> bool:
             continue
         if _has_gpu(fsegs) or (scoped and (_has_poll_generic(fsegs) or _has_js(fsegs))):
             return True
-    if _has_local_sleep(segs):
-        if _has_js(segs) or _has_gpu(segs) or _has_artifact(segs):
+    loop_sleep = _has_sleep_loop(cmd)
+    limit = _REMOTE_SLEEP_LIMIT if remote else _LOCAL_SLEEP_LIMIT
+    local_long = _sleep_state(segs, limit) == "long"
+    if _has_local_sleep(segs) and (local_long or loop_sleep):
+        if _sleep_probe_hit(segs, local_long, loop_sleep):
             return True
         for nested in _nested_commands(segs):
-            if _nested_has_probe(nested, depth + 1):
+            if _nested_has_probe(nested, depth + 1, local_long, loop_sleep):
                 return True
-    for nested in _nested_commands(segs):
-        if _manual_poll(nested, depth + 1):
+    for nested in _iter_jump_commands(segs):
+        if _manual_poll(nested, depth + 1, True):
+            return True
+    for nested in _iter_bash_commands(segs):
+        if _manual_poll(nested, depth + 1, remote):
             return True
     return _nested_readiness_poll(segs)
 
