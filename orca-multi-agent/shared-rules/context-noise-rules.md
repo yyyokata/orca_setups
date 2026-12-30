@@ -1,7 +1,7 @@
 # 对话噪音治理与低开销运行纪律 v1.1
 
 > 更新日期：2026-12-29（统一 Home 换新阈值为 `≥ 4 MB` 或 `≥ 1 次` 自动压缩，换新执行权唯一收敛至 `cron_cleanup_chats.py`；严禁 Bot 在回复 Owner 真人对话的同一轮内自执行 `orca bot new-chat`）
-> 适用范围：全队 3 个 Bot（Planner / Lead / Utility）及所有 Worker / 定时自动化。
+> 适用范围：全队核心 3 业务/运维 Bot（Planner / Lead / Utility）+ 惊舟（IM前厅）+ 测试员（Orca/env 可破坏真机靶子）及所有 Worker / 定时自动化。
 > 原则：**零额外模型开销优先**；`SOUL.md` 与 `MEMORY.md` 均严控 `≤ 8 KB`，本规范通过一句话索引引用，不撑大常驻 System Prompt。
 
 ## 一、5 条动态上下文降噪纪律
@@ -37,6 +37,7 @@
   3. **清掉失败/中止 Worker 留下的 `blocked/ready` 孤儿 task**（Orca 官方 `#83496` 确认）：若子对话内有 Worker 报错或被中途停止，其底层 task 会停在 `blocked`/`ready` 导致后端拒关；结案前先用 `orca orchestration task-list --run <run_id>` 查清，对已作废的孤儿 task 执行 `orca orchestration task-update --id <task_id> --status failed --result cancelled --run <run_id>`，再关闭子对话。
   4. 销账与结案完成后立刻自执行 `orca bot chats close <chat-id>`。
 - **Owner 参与边界**：原则上 Owner 仅直接参与 **Planner** 与 **Utility** 的子对话；清理/关闭子对话时，凡 Owner 发言参与过且仍在途的对话（尤其是Planner、Utility下）**严禁误关**。
+- **`测试员` 一次性靶场豁免**：`bot:测试员` 为一次性可破坏真实靶场，**不受上述常规防误关保护约束**（允许测试脚本/A2 Worker 直接对 `bot:测试员` 执行 `--live` 关闭子对话与 Home 换新，并已纳入 `cleanup.default_bots` 参与 30m 定时清场；高速压缩阈值测试时须通过 `--bots 测试员` + 显式 `--only-chats` 精确圈定目标）。
 - `30m` 自动清理巡检（`cron_cleanup_chats.py`）按同口径高频兜底扫清遗漏的已完结无 Owner 参与子对话。
 
 ## 三、边界确认（明确不做低 ROI 切分）

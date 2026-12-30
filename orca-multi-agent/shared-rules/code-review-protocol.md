@@ -1,7 +1,7 @@
 # 全队代码审查协议 v1.7（唯一事实 SSOT）
 
 <!-- review:common:start -->
-> 适用所有纳管仓（`project-a`、`torch`/`project-b`、`shared-skills`、`orca_setups` 等）及**全队自研脚本/工具代码（含 `Utility` 负责的 A0 运维、巡检、监控与脱敏同步脚本）**，标准完全客观统一，**全队 3 Bot 零豁免**。优先级：明确用户要求 > 仓内 `AGENTS.md` > 本协议。
+> 适用所有纳管仓（`project-a`、`torch`/`project-b`、`shared-skills`、`orca_setups` 等）及**全队自研脚本/工具代码（含 `Utility` 负责的 A0 运维、巡检、监控与脱敏同步脚本）**，标准完全客观统一，**核心 3 业务/运维 Bot（Planner / Lead / Utility）+ 惊舟（IM前厅）+ 测试员（Orca/env 可破坏真机靶子）全队零豁免**。优先级：明确用户要求 > 仓内 `AGENTS.md` > 本协议。
 >
 > 公共审查执行红线（所有 Action/Worker 适用）：
 > - 按 Action 分工，同一协调 Bot 在 Worker 层隔离编排，**严禁跨 Bot 转包**；审查 Worker **禁调内置 `code-review`/`enhance` 或隐式扇出 Skill**，**严禁 `fast-model` 承担 A3/A4 审查、裁决或精简**。

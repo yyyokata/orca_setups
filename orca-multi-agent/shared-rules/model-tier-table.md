@@ -1,7 +1,7 @@
 # 全队模型路由、Action 分工与 Bot 边界规范 v2.1（唯一事实 SSOT）
 
 > 更新日期：2026-12-28（Owner 拍板：严禁靠 LLM 当并发交警；Magpie `auto/frontier-model` 团队池并发上限临时提至 8，待定稿固定按工作类型分流个人池方案；Worker 派单须标 `[action:A0..A5]`；其余规范见 `shared-rules/INDEX.md`）
-> 适用范围：全队 3 个 Bot（Planner / Lead / Utility）、所有 Orca 周期自动化及 Worker 派发。
+> 适用范围：全队核心 3 业务/运维 Bot（Planner / Lead / Utility）+ 惊舟（IM前厅）+ 测试员（Orca/env 可破坏真机靶子）、所有 Orca 周期自动化及 Worker 派发。
 
 ## 一、双池预算口径
 
@@ -16,7 +16,7 @@
 | `reasoning-model` | `provider-secondary/reasoning-model[1m]` | **`low` / `medium` / `high` / `xhigh`**（**无 `max`**） | 长上下文架构阅读、方案综合、深度复盘、A3/A4 对抗审阅 |
 | `frontier-model` | `auto/frontier-model[1m]`（先走 `provider-secondary` 限 8 并发，溢出走 `provider-primary`；固定走个人池任务可显式指定 `provider-primary/frontier-model[1m]`） | **`high` / `max`**（`sonnet` 槽位试切 `high`；高危终裁显式 `max`） | 严苛契约/并发边界把关、复杂统筹、A3/A4 对抗审阅与 T4 终裁 |
 
-> **配置红线**：① 传 `--effort` 时 `--model` 必须用基础 `[1m]` ID，绝不带 `:max`/`:xhigh`/`:high` 后缀；② 任务级路由按会话固定，**严禁单会话中途切模型**（否则 Prompt Cache 归零）；③ **派单结构化打标**：开发/整改派单仅标输入 `[scope:small|medium|large]`（非改代码标 `[review:none|design]`，已废弃 `[review:auto]` 且禁手写 `[review:L?]`）；Worker 派发必带 `[action:A0|A1|A2|A3|A4|A5]`（例如 `[scope:medium][tier:T2|action:A2|m:fast-model-max]`）；`[review:L0|L1|L2|L3]` 仅由 `~/.orca/bots/shared-rules/review_launch.py` 算档后自动贴标。
+> **配置红线**：① **区分两类 CLI 模型 ID**：`orca orchestration worker-start` 传 `--effort` 时 `--model` 必须用基础 `[1m]` ID（绝不带 `:max`/`:xhigh`/`:high` 后缀）；而 `orca bot set` 配置 Bot 默认模型时须使用 `orca agent models --agent claude` 列出的合法带后缀 ID（如 `provider-secondary/reasoning-model:high[1m]`、`provider-primary/fast-model:max[1m]`、`auto/frontier-model:high[1m]`）；② 任务级路由按会话固定，**严禁单会话中途切模型**（否则 Prompt Cache 归零）；③ **派单结构化打标**：开发/整改派单仅标输入 `[scope:small|medium|large]`（非改代码标 `[review:none|design]`，已废弃 `[review:auto]` 且禁手写 `[review:L?]`）；Worker 派发必带 `[action:A0|A1|A2|A3|A4|A5]`（例如 `[scope:medium][tier:T2|action:A2|m:fast-model-max]`）；`[review:L0|L1|L2|L3]` 仅由 `~/.orca/bots/shared-rules/review_launch.py` 算档后自动贴标。
 
 ## 三、原子 Action（A0–A5）× 模型能力边界（全队通用）
 
@@ -31,7 +31,7 @@
 | **A4 · 对抗验证与裁决** | 三态源码反证（`CONFIRMED/PLAUSIBLE/REFUTED`）、核对线上画像概率、Gap Sweep、硬分歧终裁 | **异构强模型（`frontier-model:high/max` / `reasoning-model:high/xhigh`）** | **严禁 `fast-model` 参与审查/裁决/架构精简或单人放行**；缺线上画像禁以“概率未知”抹除 |
 | **A5 · 汇总同步** | 合并多方结论、格式化报告/评论、写回 Item/归档、常规巡检播报 | **`fast-model:max` / 协调者** | 只做整理与转译，不改写 A4 裁决口径 |
 
-## 四、3 个 Bot 边界与最小跳数（已撤编 `Coder`）
+## 四、全队 Bot 边界与最小跳数（核心 3 业务/运维 Bot + 惊舟 + 测试员，已撤编 `Coder`）
 
 原则：**谁接单谁在内部按 Action 拉独立 Worker 闭环，全队主链路最多 1 跳**，消除多层传话的冷启动 Token、上下文失真与 SLA 假等待：
 
@@ -40,6 +40,7 @@
 | **Planner** | 规划、架构、调研、全局总控 | 亲自牵头纯方案/架构设计与前置只读调研（自拉强模型只读 Worker），与 Owner 共建线上画像，拆 Spec（标 `[scope:small\|medium\|large]`，禁手写 `[review:L*\|auto]`）后**单跳交 `Lead`**，端到端盯 MR 合入主干 | 不改业务代码；不把纯方案/调研甩给 `Lead` |
 | **Lead** | **全队唯一编码、强审与质量中枢** | 承接 `Planner` 派发的业务/MR 单、Owner 直连的明确编码小活、他人 MR 审查、复杂排障，以及 **`Utility` 派发的本地治理/脚本/Hook 编码单（隔离 staging 仓完成 A2 编码烟测 + `review_launch.py` 独立强审清零 P0/P1 后交回已过审 commit）**；在同一个 Item 内按 Action 直拉隔离 Worker 直至收口 | 不把主线编码转包给 `测试员`；不自写自审放行；不触碰本机生产热替换、`crontab` 或 `orca_setups` 公开仓推送 |
 | **Utility** | 非项目日常、元治理与单出口上线验收 | 工具/环境排查、只读观测/度量与每日 `09:30` 细粒度晨报复盘、治理需求 Spec 拆解、以及**本地单出口上线与验收**（即日起新治理编码单统一单跳交 `Lead` 隔离编码与强审，Utility仅原地收口既有存量单、不再维护第二套编码流程；过审 commit 交回后由 1 轮 `fast-model:max` A2 执行 `deploy_script.py` CAS 原子上线 + `cron_sync_setups.py` 脱敏同步 + 低档位 `+2h` 实盘验收） | 不介入业务方案与业务仓代码审阅裁决；不跳过强模型审阅直推运维代码；不再自建独立编码/审阅流水线 |
+| **惊舟** | IM前厅（外联问答与信息分流） | 通过 `orca-chat-bridge` 承接IM侧对话与轻量咨询，需要深度研判或代码/治理落地时按边界转交 `Planner` / `Lead` / `Utility` | 不直接改代码/生产配置；不越权执行外部写操作 |
 | **测试员** | **Orca/env 真实靶子沙箱 Bot（`fast-model`，可破坏目标）** | **不是 QA/编码执行者**（编码与跑测试由 `Lead`/A2 Worker 完成）；`测试员` 专作真实 Orca 状态交互的**可破坏靶子**——凡涉及关闭子对话、僵尸解锁、Home 换新、跨 Bot handoff/reply、播报/告警投递等改动，由测试执行方直接以 `bot:测试员` 的真实 Home/子对话为靶子（如 `--bots 测试员`）真开、真造阻塞、真 `--live` 关闭/换新/投递并核验真实 Orca 状态 | 严禁把写测试脚本、跑 unittest 或业务/主线编码派给 `测试员`；不改生产代码与外部写操作 |
 
 > **写席位与盲审隔离**：写任务一律独立 `new-child` worktree，同仓每批 3～4 写席位；只读审查不占写席位，且绝不复用实现者上下文。
