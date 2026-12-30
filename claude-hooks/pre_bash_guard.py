@@ -177,6 +177,12 @@ _DENY_D = "A4 已 0 P0/0 P1 放行或达 3 轮上限，严禁为 P2/P3 自动续
 _DENY_E = "A1/A2 Worker 必须显式传 --model provider-primary/fast-model[1m] --effort max；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1！"
 _DENY_ARGUS = "禁止擅自修改 review-bot 安全平台资产/漏洞状态（常设授权仅限 ci-platform MR 机器评论线程 Resolve，不包含 review-bot 资产写入）；确需操作请上报Planner取得 Owner 明确授权后使用 ORCA_OWNER_OVERRIDE=1"
 _DENY_F = "禁止绕过 cron_daily_stage1.py --publish 六门禁直接向Utility Home 投递每日复盘正文；请走 Stage1 --draft → 六门禁 --publish 原子归档与单行链接！（其它合法 Orca send/Cron 通知不受限；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1）"
+_DENY_ASSISTANT = (
+    "禁止启动 assistant（未显式 --allow-assistant）：assistant 会向 Owner IM刷消息，已默认硬拦截。"
+    "只读查询请改用 chat.py read <target> [--limit 10]、find <name>、chats [--limit 50]、docs <keyword> [--limit 15]，"
+    "或 chat-cli --profile personal ... --as user。"
+    "仅无 CLI 权限的紧急场景允许显式追加 --allow-assistant（默认 --retries 1）；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1。"
+)
 _ARGUS_WRITE_VERBS = frozenset({"update", "create", "delete", "add", "apply", "bind", "grant", "refresh", "save", "trigger", "waive", "approve", "reject", "ignore", "close", "set", "edit", "submit", "remove", "revoke", "mark", "resolve", "reopen", "modify", "patch"})
 _ARGUS_CMD_LEADS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "{", "!"})
 _CLI_GLOBAL_VALUE_FLAGS = {"--site", "--cloud-site", "--network-profile", "--profile", "--format", "--as", "--jq", "--ai-auth-subject", "--ai-auth-app-key", "--bytecloud-user-jwt-file", "--http-header", "--vdc", "--socks5-proxy", "--http-proxy", "--http-timeout-ms", "--http-retry-count", "--http-retry-base-delay-ms", "--http-retry-max-delay-ms", "--http-print", "--http-trace-file", "--http-body-limit", "--trigger-source", "--auth-site", "--config", "--config-file", "--output", "-o", "--region", "--vregion", "--log-level"}
@@ -965,8 +971,165 @@ def _daily_review_home_bypass(seg: list[str]) -> bool:
     return bool(_DAILY_REVIEW_DELIVERY_RE.search(text))
 
 
+_ASSISTANT_PY_FLAGS = frozenset({"-u", "-B", "-I", "-O", "-s", "-S", "-E"})
+_ASSISTANT_PY_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_ASSISTANT_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _assistant_expand(tok: str, env: dict[str, str]) -> str:
+    if "$" not in tok:
+        return tok
+    return _ASSISTANT_VAR_RE.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), tok)
+
+
+def _assistant_update_env(seg: list[str], env: dict[str, str]) -> None:
+    i = 1 if seg and os.path.basename(seg[0]) == "export" else 0
+    for tok in seg[i:]:
+        if not _ASSIGN_RE.match(tok):
+            break
+        name, val = tok.split("=", 1)
+        env[name] = _assistant_expand(val, env)
+
+
+def _assistant_skip_command(ex: list[str]) -> list[str] | None:
+    i = 0
+    while i < len(ex) and ex[i].startswith("-") and ex[i] != "-":
+        flag = ex[i]; i += 1
+        if flag == "--":
+            return ex[i:]
+        if flag in ("-v", "-V") or (not flag.startswith("--") and ("v" in flag[1:] or "V" in flag[1:])):
+            return None
+    if i < len(ex) and ex[i] == "--":
+        i += 1
+    return ex[i:]
+
+
+def _assistant_skip_exec(ex: list[str]) -> list[str]:
+    i = 0
+    while i < len(ex) and ex[i].startswith("-") and ex[i] != "-":
+        if ex[i] == "--":
+            i += 1; break
+        i += 2 if ex[i] == "-a" and i + 1 < len(ex) else 1
+    return ex[i:]
+
+
+def _assistant_command_head(seg: list[str], env: dict[str, str]) -> list[str]:
+    toks = [_assistant_expand(t, env) for t in seg]
+    ex = _exec_tokens(toks)
+    prefix = toks[: len(toks) - len(ex)]
+    wrapper = next((p for p in reversed(prefix) if p in ("command", "exec")), None)
+    if wrapper == "command":
+        ex = _assistant_skip_command(ex)
+        if ex is None:
+            return []
+    elif wrapper == "exec":
+        ex = _assistant_skip_exec(ex)
+    while ex:
+        base = os.path.basename(ex[0])
+        if base == "env":
+            i = 1
+            while i < len(ex):
+                t = ex[i]
+                if t == "--":
+                    i += 1; break
+                if _ASSIGN_RE.match(t):
+                    i += 1; continue
+                if t.startswith("-"):
+                    if t in ("-u", "--unset", "-C", "--chdir") and i + 1 < len(ex):
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                break
+            ex = ex[i:]
+        elif base == "command":
+            ex = _assistant_skip_command(ex[1:])
+            if ex is None:
+                return []
+        elif base == "exec":
+            ex = _assistant_skip_exec(ex[1:])
+        elif base == "nohup":
+            i = 1
+            while i < len(ex) and ex[i].startswith("-"):
+                if ex[i] == "--":
+                    i += 1; break
+                i += 1
+            ex = ex[i:]
+        elif base == "timeout":
+            i = 1
+            while i < len(ex) and ex[i].startswith("-"):
+                if ex[i] == "--":
+                    i += 1; break
+                if ex[i] in ("-s", "--signal", "-k", "--kill-after") and i + 1 < len(ex):
+                    i += 2
+                else:
+                    i += 1
+            ex = ex[i + 1:] if i < len(ex) else []
+        else:
+            return ex
+    return []
+
+
+def _assistant_chat_query(argv: list[str]) -> bool:
+    base = os.path.basename(argv[0])
+    if base == "chat.py":
+        rest = argv[1:]
+    elif _ASSISTANT_PY_RE.match(base):
+        i = 1
+        while i < len(argv):
+            tok = argv[i]
+            if tok in _ASSISTANT_PY_FLAGS:
+                i += 1
+            elif tok == "-W":
+                i += 2
+            elif tok.startswith("-W") and len(tok) > 2:
+                i += 1
+            else:
+                break
+        if i >= len(argv) or os.path.basename(argv[i]) != "chat.py":
+            return False
+        rest = argv[i + 1:]
+    else:
+        return False
+    if not rest or rest[0] != "query":
+        return False
+    for tok in rest[1:]:
+        if tok == "--":
+            break
+        if tok == "--allow-assistant":
+            return False
+    return True
+
+
+def _assistant_scan_segments(segs: list[list[str]], depth: int = 0) -> bool:
+    env: dict[str, str] = {}
+    for seg in segs:
+        _assistant_update_env(seg, env)
+        argv = _assistant_command_head(seg, env)
+        if not argv:
+            continue
+        if os.path.basename(argv[0]) == "assistant" or _assistant_chat_query(argv):
+            return True
+    if depth == 0:
+        for nested in _iter_bash_commands(segs):
+            nsegs = _lex_segments(_strip_heredocs(nested))
+            if nsegs and _assistant_scan_segments(nsegs, 1):
+                return True
+    return False
+
+
+def _assistant_hard_gate(cmd: str) -> str | None:
+    if "assistant" not in cmd and "chat.py" not in cmd:
+        return None
+    segs = _lex_segments(_strip_heredocs(cmd))
+    if segs and _assistant_scan_segments(segs):
+        return _DENY_ASSISTANT
+    return None
+
+
 def _hard_gate(cmd: str) -> str | None:
     if _owner_override(cmd): return None
+    if reason := _assistant_hard_gate(cmd): return reason
     if "cli-tool" in cmd and _argus_write_hit(cmd): return _DENY_ARGUS
     if "orchestration" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
@@ -1102,7 +1265,8 @@ def main() -> int:
         if isinstance(cmd, str):
             if reason := _hard_gate(cmd):
                 tel_done = True
-                return _deny(reason)
+                extra = {"rule": "assistant_hard_gate", "mode": "ENFORCE"} if reason == _DENY_ASSISTANT else None
+                return _deny(reason, extra)
             if hit := _shadow_gates(cmd, payload):
                 tel_done = True
                 return _deny(hit[0], hit[1])
