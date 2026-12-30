@@ -140,6 +140,7 @@ _LOAD_REQUEST_RE = re.compile(
     r"|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])",
     re.I,
 )
+_FLAME_COLLECT_RE = re.compile(r"(?:采集|抓取|导出|生成|跑)[^\n]{0,20}火焰图", re.I)
 _PERF_STRONG_RE = re.compile(
     r"(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])"
@@ -151,10 +152,21 @@ _PERF_STRONG_RE = re.compile(
     r"|对称\s*(?:压测|[46四六]\s*臂)"
     r"|(?:[46四六]\s*臂|ABBA|ABCCBA)[^\n]{0,30}(?:实测|压测|采集|清场)"
     r"|(?:实测|压测|采集|清场)[^\n]{0,30}(?:[46四六]\s*臂|ABBA|ABCCBA)"
-    r"|nsys|火焰图",
+    r"|nsys",
     re.I,
 )
 _SERVING_PERF_EXTRA_RE = re.compile(r"压测[^\n]{0,80}(?:qps|p99|吞吐|profiler)", re.I)
+_ARCH_DESIGN_RZ_RE = re.compile(
+    r"架构[^\n]{0,16}(?:设计|方案)|方案设计|设计方案|Mermaid", re.I
+)
+_ARCH_SERVING_PERF_KEEP_RE = re.compile(
+    r"nsys|bench_runner|jump-remote-session|jump_session\.py"
+    r"|(?<![A-Za-z0-9_-])serving-performance(?![A-Za-z0-9_-])",
+    re.I,
+)
+_ARCH_SERVING_METRICS_KEEP_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])metrics-guide(?![A-Za-z0-9_-])", re.I
+)
 _L20_RE = re.compile(r"(?<![A-Za-z0-9_])L20(?![A-Za-z0-9_])", re.I)
 _L20_PERF_INTENT_RE = re.compile(
     r"压测|实测|采集|bench(?:mark|_runner)?|serving|吞吐|p99|qps|过载|延迟", re.I
@@ -304,8 +316,10 @@ def _match_skills(prompt: str) -> list[str]:
         return []
     if _DRAFT_PREVIEW_RE.search(rz) and not _LOAD_REQUEST_RE.search(rz):
         return []
+    arch_doc = bool(_ARCH_DESIGN_RZ_RE.search(rz))
     hit_perf = (
         bool(_PERF_STRONG_RE.search(intent))
+        or bool(_FLAME_COLLECT_RE.search(intent))
         or bool(_SERVING_PERF_EXTRA_RE.search(intent))
         or _l20_perf_hit(intent, rz)
     )
@@ -330,6 +344,18 @@ def _match_skills(prompt: str) -> list[str]:
             if extra or rx.search(intent):
                 if n != "perf_platform-cli" or not _perf_platformPERF_RE.search(intent):
                     hits.append(n)
+    if arch_doc:
+        keep_perf = bool(
+            _LOAD_REQUEST_RE.search(intent)
+            or _FLAME_COLLECT_RE.search(intent)
+            or _ARCH_SERVING_PERF_KEEP_RE.search(intent)
+        )
+        keep_metrics = bool(_ARCH_SERVING_METRICS_KEEP_RE.search(intent))
+        hits = [
+            n for n in hits
+            if (n != "serving-performance" or keep_perf)
+            and (n != "metrics-guide" or keep_metrics)
+        ]
     if _TASK_TAG_RE.search(rz) and not _REVIEW_NONE_RE.search(rz):
         fc = _first_content_line(rz)
         hits = [n for n in hits if _tagged_skill_allowed(n, fc)]
@@ -543,22 +569,20 @@ _PREAMBLE_NOISE_PREFIXES = (
 )
 
 
-def _fallback_strip_orca_preambles(text: str) -> str:
+def _strip_orca_preambles(text: str) -> str:
     lines = text.splitlines()
     n, i = len(lines), 0
 
     def skip_fence(k: int) -> int:
-        while True:
-            while k < n and not lines[k].strip():
+        while k < n and not lines[k].strip():
+            k += 1
+        if k < n and lines[k].strip().startswith("<<<"):
+            k += 1
+            while k < n and lines[k].strip() != ">>>":
                 k += 1
-            if k < n and lines[k].strip().startswith("<<<"):
+            if k < n:
                 k += 1
-                while k < n and lines[k].strip() != ">>>":
-                    k += 1
-                if k < n:
-                    k += 1
-            else:
-                return k
+        return k
 
     while i < n:
         while i < n and not lines[i].strip():
@@ -599,7 +623,7 @@ def _fallback_strip_orca_preambles(text: str) -> str:
         elif soul:
             while i < n:
                 cur = lines[i].strip()
-                if cur.startswith(_PREAMBLE_PREFIXES + _PREAMBLE_NOISE_PREFIXES):
+                if cur.startswith(_PREAMBLE_PREFIXES + _PREAMBLE_NOISE_PREFIXES) or _FROM_HEAD_RE.match(cur):
                     break
                 if cur.startswith("<<<"):
                     i = skip_fence(i)
@@ -613,64 +637,47 @@ def _fallback_strip_orca_preambles(text: str) -> str:
         elif mem:
             while i < n:
                 cur = lines[i].strip()
-                if not cur or cur.startswith(("Changed:", "Added:", "Removed:", "New:", "Deleted:")):
+                if (not cur or cur.startswith(("Changed:", "Added:", "Removed:", "New:", "Deleted:"))
+                        or re.match(r"^\(\d+ more changed", cur)):
                     i += 1
                 elif cur.startswith("<<<"):
                     i = skip_fence(i)
                 else:
                     break
         else:
-            while True:
-                j = i
-                while j < n and not lines[j].strip():
-                    j += 1
-                if j < n and lines[j].strip().startswith("<<<"):
-                    i = skip_fence(j)
-                else:
-                    break
-    return "\n".join(lines[i:]).strip()
-
-
-def _strip_leading_orca_bracket_block(text: str) -> str:
-    lines = text.splitlines()
-    n, i = len(lines), 0
-    while i < n and not lines[i].strip():
-        i += 1
-    if i >= n:
-        return text
-    head = lines[i].strip()
-    if not head.startswith("[Orca:"):
-        return text
-    depth = head.count("[") - head.count("]")
-    if depth <= 0:
-        return text
-    in_fence = False
-    j = i + 1
-    while j < n and depth > 0:
-        s = lines[j].strip()
-        if in_fence:
-            if s == ">>>":
+            depth = head.count("[") - head.count("]")
+            if depth > 0:
+                block_start = i - 1
                 in_fence = False
-        elif s.startswith("<<<"):
-            in_fence = True
-        else:
-            depth += s.count("[") - s.count("]")
-        j += 1
-    if depth > 0:
-        return text
-    return "\n".join(lines[j:]).strip()
+                while i < n and depth > 0:
+                    cur = lines[i].strip()
+                    if in_fence:
+                        if cur == ">>>":
+                            in_fence = False
+                    elif cur.startswith("<<<"):
+                        in_fence = True
+                    else:
+                        depth += cur.count("[") - cur.count("]")
+                    i += 1
+                if depth > 0:
+                    i = block_start
+                    break
+            else:
+                while True:
+                    j = i
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j < n and lines[j].strip().startswith("<<<"):
+                        i = skip_fence(j)
+                    else:
+                        break
+    return "\n".join(lines[i:]).strip()
 
 
 def _strip_prompt_preambles(prompt: str) -> str:
     """Strip leading Orca system preamble blocks and injected system-reminders from a prompt."""
-    text = prompt or ""
-    mod = _load_handoff_module()
-    strip_sr = getattr(mod, "_strip_system_reminders", None) if mod is not None else None
-    strip_op = getattr(mod, "_strip_orca_preambles", None) if mod is not None else None
-    text = strip_sr(text) if callable(strip_sr) else re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
-    text = _strip_leading_orca_bracket_block(text)
-    text = strip_op(text) if callable(strip_op) else _fallback_strip_orca_preambles(text)
-    return text.strip()
+    text = _REMINDER_RE.sub("", prompt or "").strip()
+    return _strip_orca_preambles(text)
 
 
 def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple[str | None, str]:
