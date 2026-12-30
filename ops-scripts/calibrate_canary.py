@@ -177,7 +177,7 @@ def main(argv=None):
     obs_end = parse_obs_end(args.obs_end)
 
     by_me = defaultdict(lambda: {
-        "calls": 0, "err": 0, "in": 0, "cw": 0, "cr": 0, "out": 0,
+        "calls": 0, "err": 0, "c499": 0, "in": 0, "cw": 0, "cr": 0, "out": 0,
         "cost": 0.0, "ttft": [], "sessions": set(),
     })
 
@@ -192,11 +192,16 @@ def main(argv=None):
         t = parse_ts_naive(d.get("t") or "")
         if not t or t < cutoff:
             continue
-        served = d.get("served") or d.get("model") or "unknown"
+        model = d.get("model") or d.get("served") or "unknown"
         eff = d.get("effort") or d.get("asked_effort") or "none"
-        st = by_me[(served, eff)]
+        st = by_me[(model, eff)]
         st["calls"] += 1
-        if d.get("status") and _int(d.get("status")) >= 400:
+        status_code = _int(d.get("status"))
+        if status_code == 499:
+            st["c499"] += 1
+        elif (status_code >= 400 and status_code != 499) or (
+            status_code == 0 and bool(d.get("error"))
+        ):
             st["err"] += 1
         st["in"] += _int(d.get("in"))
         st["cw"] += _int(d.get("cache_write"))
@@ -278,7 +283,7 @@ def main(argv=None):
         p50 = statistics.median(st["ttft"]) / 1000 if st["ttft"] else 0.0
         print(
             f"- {m} [{e}]: calls={st['calls']} err={st['err']} sess={len(st['sessions'])} "
-            f"hit={hit:.1f}% ttft_p50={p50:.1f}s cost={st['cost']:.4f}"
+            f"hit={hit:.1f}% ttft_p50={p50:.1f}s cost={st['cost']:.4f} c499={st['c499']}"
         )
     print("\nCANARY_TAGS:")
     if tags:
