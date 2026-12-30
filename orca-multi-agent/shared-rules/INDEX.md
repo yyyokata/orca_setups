@@ -5,7 +5,7 @@
 
 | 文件 | 适用场景（按需现读） |
 |---|---|
-| `model-tier-table.md` | 双池预算、模型与合法 `effort` 红线、Action（A0–A5）、全队 Bot 边界、T0–T4 与灰度打标 |
+| `model-tier-table.md` | 模型定位与池子职责、合法 `effort` 红线、Action（A0–A5）、全队 Bot 边界、T0–T4 与灰度打标 |
 | `code-review-protocol.md` | 3 正交 Subject × 4 Action、L1–L3、P0–P3 与精简纪律；**唯一审查入口 `review_launch.py start\|verify` + `[scope:small\|medium\|large]`（严禁手写 `[review:L*]`）**；同目录 `prep_review_pack.py` 为 A0 静态证据包 |
 | `production-reality-profile.md` | 线上实际情况画像（A4 概率过滤唯一参照；缺维度时向 Owner 提 1 句问题原地补齐） |
 | `ops-and-ci-gates.md` | 防死锁硬门禁、0-Token CI 观察器（`ci_watch.py`）、共享 MR+Item SQLite 增量台账（`mr_ledger.py`，`sync`/`query`/`render`/`ack`，`owner_ack_sha`/`decided_note` 防重复置顶）、严禁 LLM 当并发交警、外部写授权边界表、成本改动标准 A/B 门禁 |

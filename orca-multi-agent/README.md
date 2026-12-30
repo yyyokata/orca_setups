@@ -8,7 +8,7 @@ A reusable, vendor-neutral operating model for a 3-bot Orca team (**Planner, Lea
 | --- | --- |
 | [`README.md`](README.md) | Team structure, isolation rules, refresh thresholds, rollover and cross-bot communication |
 | [`shared-rules/INDEX.md`](shared-rules/INDEX.md) | **Single entry point** for the 8 shared-rules SSOT documents (Pull-on-read) |
-| [`shared-rules/model-tier-table.md`](shared-rules/model-tier-table.md) | Dual-pool budgets, generic model placeholders, A0–A5 actions, 3-bot boundaries, T0–T4 and gray-release tags |
+| [`shared-rules/model-tier-table.md`](shared-rules/model-tier-table.md) | Model role descriptions, pool routing, generic model placeholders, A0–A5 actions, 3-bot boundaries, T0–T4 and gray-release tags |
 | [`shared-rules/code-review-protocol.md`](shared-rules/code-review-protocol.md) | 3 orthogonal Subjects × 4 Actions, L1–L3, P0–P3 and simplification discipline |
 | [`shared-rules/production-reality-profile.md`](shared-rules/production-reality-profile.md) | Generic online-reality profile template for A4 probability filtering |
 | [`shared-rules/ops-and-ci-gates.md`](shared-rules/ops-and-ci-gates.md) | Anti-deadlock gates, 0-Token CI observer, no LLM concurrency traffic cop, external-write boundaries |
