@@ -210,6 +210,7 @@ def cmd_sync(a):
             mismatch = row and cts and (entry is None or cts > entry) and ((st == "done" and it["stage"] in ("plan", "code")) or (st == "canceled" and it["stage"] == "plan"))
             wt = win_ts(extract_window(it.get("next_check"), ref=entry, roll_midnight=False), now)
             if mismatch: stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "item_closed_mismatch"})
+            elif db_ok and (iid(it) is None or row is None or st in ("done", "canceled")): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "orphaned_active_without_item"})
             elif wt and (now - wt) > dt.timedelta(minutes=30): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "next_check_overdue"})
             elif upd and st not in ("done", "canceled") and (entry is None or upd > entry + dt.timedelta(seconds=600)): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "item_newer"})
         if changed: data["updated_at"] = now.isoformat(timespec="seconds"); write_atomic(a.json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
