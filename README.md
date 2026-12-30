@@ -75,7 +75,7 @@ Use four tier labels rather than hardcoding one vendor's model IDs:
 | **Tier-Reasoning** | Strong long-context reasoning model | Direct-chat bots (Planner, Utility), planning, architecture reading, governance, L1/L2 review, daily-review Stage 2 |
 | **Tier-Frontier** | Highest-quality execution/adjudication model | Execution hub (Lead) coordination, strict contracts, high-risk review, L3 three-way blind review, T4 final decisions |
 
-The standalone Coder bot is retired; Lead owns execution and dispatches isolated workers by Action. See [`orca-multi-agent/shared-rules/model-tier-table.md`](orca-multi-agent/shared-rules/model-tier-table.md) for the full dual-pool budgets, A0–A5 Actions, T0–T4 matrix, legal effort handling, 3-bot boundaries, gray-release buckets G1–G4 and upgrade/rollback thresholds.
+The standalone Coder bot is retired; Lead owns execution and dispatches isolated workers by Action. See [`orca-multi-agent/shared-rules/model-tier-table.md`](orca-multi-agent/shared-rules/model-tier-table.md) for the model role descriptions, pool routing, A0–A5 Actions, T0–T4 matrix, legal effort handling, 3-bot boundaries, gray-release buckets G1–G4 and upgrade/rollback thresholds.
 
 ### 2.2 Two-stage and three-stage decomposition
 
@@ -100,7 +100,7 @@ Long agent sessions rely on stable prompt prefixes. Protect cache locality:
 
 ### 2.4 Dual-pool concurrency governance (infrastructure-layer cap + overflow)
 
-Protect shared team capacity and personal budget with one ordered, sticky routing group:
+Protect shared team capacity and keep traffic predictable with one ordered, sticky routing group:
 
 ```json
 {
@@ -112,7 +112,7 @@ Protect shared team capacity and personal budget with one ordered, sticky routin
 }
 ```
 
-- **Personal / primary pool (`provider-primary`)**: monthly base `$1,500` plus an optional `+$750` add-on pack, giving a practical target of about `$2,250/month` (~`$75/day`); it is also the overflow leg for the team pool.
+- **Primary pool (`provider-primary`)**: handles high-volume fast coding/collection workloads (`fast-model`: fast, low-cost, coding-focused) and serves as the overflow leg for the shared team pool.
 - **Shared / team pool (`provider-secondary`)**: hosts the reasoning and main frontier models, with a **gateway hard cap of `4`** concurrent requests; excess demand automatically overflows to the personal pool.
 - `routing=order`: prefer the first member; `stays=auto`: keep a session on its current healthy member, preserving prompt cache; `caps`: enforce the cap atomically at the infrastructure layer.
 - **Never use an LLM as a concurrency traffic cop.** Do not ask sub-conversations to exchange slot-grant messages or use LLM-managed `acquire`/`release` locks; use gateway `caps`/overflow or a stateless A0 queue based on real live OS process counts. Keep writing-worker fan-out bounded at 3–4 per repository as a second guardrail.

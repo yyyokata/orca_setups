@@ -19,7 +19,7 @@ See also:
 
 Use two pools behind one ordered, sticky routing group:
 
-- **Personal / primary pool (`provider-primary`)**: monthly base allowance **`$1,500`** (resets on the 1st; unused base does not carry over) plus an optional add-on pack of **`+$750`** (long-lived, carries across months), giving a practical target of about **`$2,250/month`** (~`$75/day`). Stay clear of higher-cost overage tiers.
+- **Primary pool (`provider-primary`)**: runs the fast, low-cost, coding-focused workhorse (`fast-model`) for high-frequency A1/A2/A5 tasks and acts as the overflow leg when the shared pool hits its concurrency cap.
 - **Shared / team pool (`provider-secondary`)**: hosts the `reasoning-model` and the main `frontier-model`. The gateway enforces a **hard concurrency cap of `4`**; excess demand automatically overflows to the personal pool.
 
 ```json
@@ -60,7 +60,7 @@ Use two pools behind one ordered, sticky routing group:
 
 ### Practical tuning checklist
 
-1. Start with the shared team cap at `4`; raise it only after observing 429s, latency and team-pool headroom. Keep personal-pool spend near the ~`$75/day` reference line.
+1. Start with the shared team cap at `4`; raise it only after observing 429s, latency and team-pool headroom.
 2. Verify overflow with a concurrency burst: inspect `usage.jsonl` `served`/`provider` fields or the Magpie usage UI and confirm both pools appear while the shared pool never exceeds its configured cap.
 3. Confirm 429s on the shared pool do not fail requests end-to-end; the personal-pool leg should absorb them.
 4. Monitor error rate and cache hit rate per `(served, effort)`; see `ops-scripts/calibrate_canary.py`.
