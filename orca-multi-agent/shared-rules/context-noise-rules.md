@@ -37,7 +37,7 @@
   3. **清掉失败/中止 Worker 留下的 `blocked/ready` 孤儿 task**（Orca 官方 `#83496` 确认）：若子对话内有 Worker 报错或被中途停止，其底层 task 会停在 `blocked`/`ready` 导致后端拒关；结案前先用 `orca orchestration task-list --run <run_id>` 查清，对已作废的孤儿 task 执行 `orca orchestration task-update --id <task_id> --status failed --result cancelled --run <run_id>`，再关闭子对话。
   4. 销账与结案完成后立刻自执行 `orca bot chats close <chat-id>`。
 - **Owner 参与边界**：原则上 Owner 仅直接参与 **Planner** 与 **Utility** 的子对话；清理/关闭子对话时，凡 Owner 发言参与过且仍在途的对话（尤其是Planner、Utility下）**严禁误关**。
-- **`测试员` 一次性靶场豁免**：`bot:测试员` 为一次性可破坏真实靶场，**不受上述常规防误关保护约束**（允许测试脚本/A2 Worker 直接对 `bot:测试员` 执行 `--live` 关闭子对话与 Home 换新，并已纳入 `cleanup.default_bots` 参与 30m 定时清场；高速压缩阈值测试时须通过 `--bots 测试员` + 显式 `--only-chats` 精确圈定目标）。
+- **`测试员` 一次性靶场豁免**：`bot:测试员` 为一次性可破坏真实靶场，**不受上述常规防误关保护约束**（允许测试脚本/A2 Worker 直接对 `bot:测试员` 执行 `--live` 关闭子对话与 Home 换新；已移出 `cleanup.default_bots`，不参与常态 30m 定时清理；高速压缩阈值测试时须通过显式 `--bots 测试员` + `--only-chats` 精确圈定目标）。
 - `30m` 自动清理巡检（`cron_cleanup_chats.py`）按同口径高频兜底扫清遗漏的已完结无 Owner 参与子对话。
 
 ## 三、边界确认（明确不做低 ROI 切分）
