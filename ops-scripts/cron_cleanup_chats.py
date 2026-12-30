@@ -755,10 +755,12 @@ def is_owner_participated_chat(
     cid = str(chat.get("id") or "")
     if cid in person_session_ids:
         return True
+    title = str(chat.get("title") or "").strip()
+    if title.lower().startswith(BRIDGE_CHAT_PREFIX) and cid in (human_participated_chat_ids or set()):
+        return True
     if bot not in OWNER_BOTS:
         return False
 
-    title = str(chat.get("title") or "").strip()
     last_asked = str(chat.get("lastAsked") or "").strip()
     grp, _ = periodic_group_key(title)
     if grp is not None:

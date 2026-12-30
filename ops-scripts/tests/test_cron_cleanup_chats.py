@@ -6,7 +6,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -169,6 +171,21 @@ class HelperRulesTests(unittest.TestCase):
             ("utility", {"id": "c-sync", "title": "规范同步 帮我一下"}, set(), {"c-sync"}, {"c-sync"}, False),
             ("utility", {"id": "c-periodic", "title": "每日全天效率与质量复盘 run 7"}, set(), {"c-periodic"}, {"c-periodic"}, False),
             ("lead", {"id": "c-non-owner", "title": "帮我一下"}, set(), {"c-non-owner"}, {"c-non-owner"}, False),
+            # Item 413: bridge-title chats with real bridge-sender human journal evidence
+            # relax the non-OWNER_BOTS early return to the 6h Owner rule.
+            ("惊舟", {"id": "c-jz-bridge-human", "title": "fei" + "shu-bridge: project-a team group"}, set(), set(), {"c-jz-bridge-human"}, True),
+            ("惊舟", {"id": "c-jz-bridge-upper", "title": " FEI" + "SHU-BRIDGE: CoWork "}, set(), set(), {"c-jz-bridge-upper"}, True),
+            ("惊舟", {"id": "c-jz-bridge-person", "title": "fei" + "shu-bridge: x"}, {"c-jz-bridge-person"}, set(), set(), True),
+            ("惊舟", {"id": "c-jz-bridge-no-human", "title": "fei" + "shu-bridge: CoWork"}, set(), set(), set(), False),
+            ("惊舟", {"id": "c-jz-bridge-auto-only", "title": "fei" + "shu-bridge: CoWork"}, set(), {"c-jz-bridge-auto-only"}, set(), False),
+            ("惊舟", {"id": "c-jz-nonbridge-human", "title": "普通群聊"}, set(), set(), {"c-jz-nonbridge-human"}, False),
+            ("惊舟", {"id": "c-jz-nonbridge-person", "title": "普通群聊"}, {"c-jz-nonbridge-person"}, set(), set(), True),
+            # OWNER_BOTS existing behavior unchanged.
+            ("utility", {"id": "c-util-bridge-human", "title": "fei" + "shu-bridge: x"}, set(), set(), {"c-util-bridge-human"}, True),
+            ("utility", {"id": "c-util-bridge-no-human", "title": "fei" + "shu-bridge: weekly report"}, set(), set(), set(), False),
+            ("utility", {"id": "c-util-bridge-auto", "title": "fei" + "shu-bridge: weekly report"}, set(), {"c-util-bridge-auto"}, set(), False),
+            ("utility", {"id": "c-util-bridge-prose", "title": "fei" + "shu-bridge: weekly report", "lastAsked": "帮我看下"}, set(), set(), set(), True),
+            ("planner", {"id": "c-plan-bridge-human", "title": "fei" + "shu-bridge: x"}, set(), set(), {"c-plan-bridge-human"}, True),
         ]
         for bot, chat, person, automation, human, expected in cases:
             with self.subTest(chat=chat["id"]):
@@ -285,6 +302,47 @@ class ClassifyRulesTests(unittest.TestCase):
                 bucket, entry = find_entry(plan, cid)
                 self.assertEqual(bucket, "protected")
                 self.assertIn(expected, entry["reason"])
+
+    def test_jingzhou_bridge_chat_owner_6h_protection_and_reclaim(self):
+        title = "fei" + "shu-bridge: project-a team group"
+        cases = [
+            ("c-jz-fresh", title, 5 * HOUR + 59 * MIN, {"c-jz-fresh"}, "protected", "owner_participated_under_6h"),
+            ("c-jz-just-under", title, 6 * HOUR - 1, {"c-jz-just-under"}, "protected", "owner_participated_under_6h"),
+            ("c-jz-at-6h", title, 6 * HOUR, {"c-jz-at-6h"}, "candidates", "rule3_owner_chat_idle_6h"),
+            ("c-jz-over-6h", title, 7 * HOUR, {"c-jz-over-6h"}, "candidates", "rule3_owner_chat_idle_6h"),
+            ("c-jz-upper", "FEI" + "SHU-BRIDGE: CoWork", 6 * HOUR, {"c-jz-upper"}, "candidates", "rule3_owner_chat_idle_6h"),
+            ("c-jz-no-human", title, 6 * HOUR, set(), "kept", "under_24h"),
+            ("c-jz-nonbridge", "普通项目群", 6 * HOUR, {"c-jz-nonbridge"}, "kept", "under_24h"),
+        ]
+        for cid, chat_title, age, human, bucket, expected in cases:
+            with self.subTest(cid=cid):
+                plan = classify(
+                    [mk_chat(cid, chat_title, age)],
+                    human=human,
+                    bot="惊舟",
+                )
+                got_bucket, entry = find_entry(plan, cid)
+                self.assertEqual(got_bucket, bucket)
+                self.assertEqual(entry.get("rule") or entry.get("reason"), expected)
+
+        owner_cases = [
+            ("utility", "c-u-fresh", title, 3 * HOUR, {"c-u-fresh"}, {}, "protected", "owner_participated_under_6h"),
+            ("utility", "c-u-old", title, 6 * HOUR, {"c-u-old"}, {}, "candidates", "rule3_owner_chat_idle_6h"),
+            ("utility", "c-u-no-human", title, 3 * HOUR, set(), {}, "kept", "under_24h"),
+            ("utility", "c-u-prose", title, 3 * HOUR, set(), {"lastAsked": "帮我看下"}, "protected", "owner_participated_under_6h"),
+            ("planner", "c-p-human", title, 3 * HOUR, {"c-p-human"}, {}, "protected", "owner_participated_under_6h"),
+            ("planner", "c-p-old", title, 6 * HOUR, {"c-p-old"}, {}, "candidates", "rule3_owner_chat_idle_6h"),
+        ]
+        for bot, cid, chat_title, age, human, extra, bucket, expected in owner_cases:
+            with self.subTest(bot=bot, cid=cid):
+                plan = classify(
+                    [mk_chat(cid, chat_title, age, **extra)],
+                    human=human,
+                    bot=bot,
+                )
+                got_bucket, entry = find_entry(plan, cid)
+                self.assertEqual(got_bucket, bucket)
+                self.assertEqual(entry.get("rule") or entry.get("reason"), expected)
 
     def test_zombie_category_table(self):
         base = {
@@ -475,6 +533,20 @@ class ExecuteCleanupHarness(unittest.TestCase):
             p = mock.patch.object(cc, name, value)
             p.start()
             self.addCleanup(p.stop)
+        for target in ("subprocess.run", "subprocess.Popen", "socket.create_connection"):
+            p = mock.patch(
+                target,
+                side_effect=AssertionError(f"real external call blocked in cron cleanup tests: {target}"),
+            )
+            p.start()
+            self.addCleanup(p.stop)
+        connect_patcher = mock.patch.object(
+            socket.socket,
+            "connect",
+            side_effect=AssertionError("real network blocked in cron cleanup tests: socket.connect"),
+        )
+        connect_patcher.start()
+        self.addCleanup(connect_patcher.stop)
 
     def run_cleanup(self, chats, *, live=False, snapshot=None, worktrees=None, items=None,
                     wake_responses=None, reply_responses=None, close_status=None,
@@ -814,6 +886,105 @@ class ExecuteCleanupHarness(unittest.TestCase):
         self.assertFalse(any(cmd[1:3] == ["orchestration", "reply"] for cmd, _, _ in self.calls))
         self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
 
+
+    def test_external_process_and_network_fail_fast_if_touched(self):
+        with self.assertRaises(AssertionError):
+            subprocess.run(["true"])
+        with self.assertRaises(AssertionError):
+            subprocess.Popen(["true"])
+        with self.assertRaises(AssertionError):
+            socket.create_connection(("127.0.0.1", 1), timeout=0.1)
+        sock = socket.socket()
+        try:
+            with self.assertRaises(AssertionError):
+                sock.connect(("127.0.0.1", 1))
+        finally:
+            sock.close()
+
+    def test_live_jingzhou_bridge_chat_6h_protection_and_reclaim(self):
+        bridge_body = {
+            "from": {"kind": "agent", "senders": [{"name": "fei" + "shu-bridge"}]},
+            "blocks": [{"text": "CoWork message"}],
+        }
+        human_body = {"typedBy": {"by": "device"}, "blocks": [{"text": "human message"}]}
+        title = "fei" + "shu-bridge: project-a team group"
+        chats = [
+            mk_chat("c-jz-fresh", title, 5 * HOUR),
+            mk_chat("c-jz-old", title, 6 * HOUR),
+            mk_chat("c-jz-noev", title, 6 * HOUR),
+            mk_chat("c-jz-human-nonbridge", "普通项目群", 6 * HOUR),
+        ]
+        summary = self.run_cleanup(
+            chats,
+            live=True,
+            bots=["惊舟"],
+            journal_rows=[
+                ("c-jz-fresh", bridge_body),
+                ("c-jz-old", bridge_body),
+                ("c-jz-human-nonbridge", human_body),
+            ],
+        )
+        self.assertTrue(summary["ok"], summary["errors"])
+        plan = summary["bots"]["惊舟"]
+        buckets = {}
+        for bucket in ("protected", "kept", "candidates"):
+            for entry in plan[bucket]:
+                buckets[entry["id"]] = (bucket, entry.get("rule") or entry.get("reason"))
+        self.assertEqual(buckets["c-jz-fresh"], ("protected", "owner_participated_under_6h"))
+        self.assertEqual(buckets["c-jz-old"], ("candidates", "rule3_owner_chat_idle_6h"))
+        self.assertEqual(buckets["c-jz-noev"], ("kept", "under_24h"))
+        self.assertEqual(buckets["c-jz-human-nonbridge"], ("kept", "under_24h"))
+        close_calls = [
+            cmd for cmd, _, _ in self.calls
+            if len(cmd) >= 4 and cmd[1:4] == ["bot", "chats", "close"]
+        ]
+        self.assertEqual(len(close_calls), 1)
+        self.assertEqual(close_calls[0][4:close_calls[0].index("--bot")], ["c-jz-old"])
+        self.assertEqual(close_calls[0][close_calls[0].index("--bot") + 1], "惊舟")
+
+    def test_live_owner_bot_bridge_existing_behavior_unchanged(self):
+        bridge_body = {
+            "from": {"kind": "agent", "senders": [{"name": "fei" + "shu-bridge"}]},
+            "blocks": [{"text": "CoWork message"}],
+        }
+        human_body = {"typedBy": {"by": "device"}, "blocks": [{"text": "human message"}]}
+        title = "fei" + "shu-bridge: project-a team group"
+        chats = [
+            mk_chat("c-u-bridge-human", title, 3 * HOUR),
+            mk_chat("c-u-bridge-old", title, 6 * HOUR),
+            mk_chat("c-u-bridge-noev", title, 3 * HOUR),
+            mk_chat("c-u-bridge-prose", title, 3 * HOUR, lastAsked="帮我看下"),
+            mk_chat("c-u-nonbridge-human", "weekly report", 3 * HOUR),
+            mk_chat("c-u-nonbridge-noev", "weekly report", 3 * HOUR),
+        ]
+        summary = self.run_cleanup(
+            chats,
+            live=True,
+            bots=["utility"],
+            journal_rows=[
+                ("c-u-bridge-human", bridge_body),
+                ("c-u-bridge-old", bridge_body),
+                ("c-u-nonbridge-human", human_body),
+            ],
+        )
+        self.assertTrue(summary["ok"], summary["errors"])
+        plan = summary["bots"]["utility"]
+        buckets = {}
+        for bucket in ("protected", "kept", "candidates"):
+            for entry in plan[bucket]:
+                buckets[entry["id"]] = (bucket, entry.get("rule") or entry.get("reason"))
+        self.assertEqual(buckets["c-u-bridge-human"], ("protected", "owner_participated_under_6h"))
+        self.assertEqual(buckets["c-u-bridge-old"], ("candidates", "rule3_owner_chat_idle_6h"))
+        self.assertEqual(buckets["c-u-bridge-noev"], ("kept", "under_24h"))
+        self.assertEqual(buckets["c-u-bridge-prose"], ("protected", "owner_participated_under_6h"))
+        self.assertEqual(buckets["c-u-nonbridge-human"], ("protected", "owner_participated_under_6h"))
+        self.assertEqual(buckets["c-u-nonbridge-noev"], ("kept", "under_24h"))
+        close_calls = [
+            cmd for cmd, _, _ in self.calls
+            if len(cmd) >= 4 and cmd[1:4] == ["bot", "chats", "close"]
+        ]
+        self.assertEqual(len(close_calls), 1)
+        self.assertEqual(close_calls[0][4:close_calls[0].index("--bot")], ["c-u-bridge-old"])
 
 class TimeScaleAndIsolationTests(unittest.TestCase):
     def test_active_and_idle_boundaries_default_and_scaled(self):
