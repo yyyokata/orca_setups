@@ -24,6 +24,8 @@ ALLOWED_REVIEWERS = frozenset({"Planner", "planner", "owner"})
 def parse_ts(v):
     try: t = dt.datetime.fromisoformat(str(v or "")); return (t if t.tzinfo else t.replace(tzinfo=CST)).astimezone(CST)
     except Exception: return None
+def close_ts(it):
+    return parse_ts(it.get("closed_at")) or parse_ts(it.get("updated_at"))
 _KEEP_TOKEN_RE = re.compile(r"https?://[^\s)\]|]+|[A-Za-z0-9_.-]+!\d+(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])!\d+(?![A-Za-z0-9_])|(?i:(?<![A-Za-z])(?:issue|pr|mr)\s*#\d+(?:\s*/\s*#\d+)*)")
 _INTERNAL_ID_RES = (
     re.compile(r"[（(]\s*Item\s*#?\d+\s*[）)]", re.I),
@@ -212,21 +214,27 @@ def _ab_for(it):
     val = clean(it.get("ab_metrics"))
     if val: return val
     return "待实测" if it.get("stage") in ("plan", "code", "apply") else "-"
-def render(data, out, max_bytes=DEFAULT_MAX_BYTES, stale_ids=None):
+def render(data, out, max_bytes=DEFAULT_MAX_BYTES, stale_ids=None, now=None):
     items = data.get("items") or []
     if any(it.get("stage") not in STAGES for it in items): raise ValueError(f"invalid stage: {[it.get('stage') for it in items if it.get('stage') not in STAGES]}")
-    now = dt.datetime.now(CST); ts = lambda it: parse_ts(it.get("updated_at")); stamps = [t for t in map(ts, items) if t]; latest = max(stamps) if stamps else now
-    active = [i for i in items if i["stage"] not in CLOSED]; ver = sorted([i for i in items if i["stage"] in CLOSED], key=lambda i: ts(i) or dt.datetime(1970, 1, 1, tzinfo=CST), reverse=True)
-    recent = [i for i in ver if ts(i) and (now - ts(i)) <= dt.timedelta(hours=48)]
+    now = (now or dt.datetime.now(CST)).astimezone(CST); today = now.astimezone(CST).date()
+    ts = lambda it: parse_ts(it.get("updated_at")); stamps = [t for t in map(ts, items) if t]; latest = max(stamps) if stamps else now
+    active = [i for i in items if i["stage"] not in CLOSED]
+    ver = sorted([i for i in items if i["stage"] in CLOSED], key=lambda i: close_ts(i) or dt.datetime(1970, 1, 1, tzinfo=CST), reverse=True)
+    recent = [i for i in ver if (t := close_ts(i)) and t.astimezone(CST).date() == today]
     def build(act, vis, w):
-        lines = [f"> 更新: {latest.strftime('%Y-%m-%d %H:%M')} (+08:00)", "| 改进项 | 当前阶段 | 关键进展 | A/B 实测指标 | 下一步 |", "|---|---|---|---|---|"]
-        for it in act + vis:
-            st = it["stage"]
-            c = [clean(it.get("title")), STAGES[st], _progress_for(it), _ab_for(it), clean(it.get("next_check")) or "-"]
-            if w: c = [cut(c[0], w[0]), c[1], cut(c[2], w[1]), cut_ab(c[3], w[2]), cut(c[4], w[3])]
-            lines.append("| " + " | ".join(c) + " |")
-        ha, hv = len(active) - len(act), len(ver) - len(vis)
-        lines += [f"> 另 {ha} 项活跃 / {hv} 项已闭环(略)"] if ha else ([f"> 另 {hv} 项已闭环(略)"] if hv else [])
+        lines = [f"> 更新: {latest.strftime('%Y-%m-%d %H:%M')} (+08:00)"]
+        if act or vis:
+            lines += ["| 改进项 | 当前阶段 | 关键进展 | A/B 实测指标 | 下一步 |", "|---|---|---|---|---|"]
+            for it in act + vis:
+                st = it["stage"]
+                c = [clean(it.get("title")), STAGES[st], _progress_for(it), _ab_for(it), clean(it.get("next_check")) or "-"]
+                if w: c = [cut(c[0], w[0]), c[1], cut(c[2], w[1]), cut_ab(c[3], w[2]), cut(c[4], w[3])]
+                lines.append("| " + " | ".join(c) + " |")
+        else:
+            lines.append("- 暂无活跃及今日闭环改进项")
+        ha, ht = len(active) - len(act), len(recent) - len(vis)
+        if ha or ht: lines.append("> 另 " + " / ".join(([f"{ha} 项活跃"] if ha else []) + ([f"{ht} 项今日闭环"] if ht else [])) + "(略)")
         return "\n".join(lines) + "\n"
     def fit(a, v, w): raw = build(a, v, w); return raw if len(raw.encode("utf-8")) <= max_bytes else None
     cands = [(active, recent, None), (active, recent[:3], None)]
@@ -240,7 +248,7 @@ def render(data, out, max_bytes=DEFAULT_MAX_BYTES, stale_ids=None):
     if len(raw.encode("utf-8")) > max_bytes: raw = raw.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
     raw_b = raw.encode("utf-8"); same = os.path.isfile(out) and pathlib.Path(out).read_bytes() == raw_b
     if not same: write_atomic(out, raw)
-    return {"ok": True, "out": out, "bytes": len(raw_b), "total": len(items), "active": len(active), "verified": len(ver)}
+    return {"ok": True, "out": out, "bytes": len(raw_b), "total": len(items), "active": len(active), "verified": len(ver), "verified_today": len(recent)}
 def cmd_list(a):
     for it in [i for i in load_json(a.json)["items"] if not a.stage or i.get("stage") == a.stage]:
         if it.get("stage") not in STAGES: raise ValueError(f"invalid stage: {it.get('stage')!r}")
@@ -281,7 +289,7 @@ def cmd_sync(a):
             if it.get("stage") in CLOSED or not row: continue
             st = row["status"]; entry = parse_ts(it.get("updated_at")); upd = ms_ts(row.get("updated_at")); cts = ms_ts(row.get("closed_at")) or upd
             if st == "done" and cts and (entry is None or cts > entry) and it.get("stage") in ("apply", "ab"): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "done_needs_review"})
-            elif st == "canceled" and cts and (entry is None or cts > entry) and it.get("stage") != "plan": it["stage"] = "canceled"; it["next_check"] = "已取消"; it["updated_at"] = cts.isoformat(timespec="seconds"); closed.append(it.get("id")); changed = True
+            elif st == "canceled" and cts and (entry is None or cts > entry) and it.get("stage") != "plan": it["stage"] = "canceled"; it["next_check"] = "已取消"; it["closed_at"] = cts.isoformat(timespec="seconds"); it["updated_at"] = cts.isoformat(timespec="seconds"); closed.append(it.get("id")); changed = True
             elif st == "waiting" and upd and (entry is None or upd > entry):
                 note = row.get("wait_note") or ""; win = extract_window(note, ref=upd, roll_midnight=True) or extract_window(row.get("wait_until") or "", ref=upd, roll_midnight=True); touched = False
                 if win and extract_window(it.get("next_check"), ref=entry, roll_midnight=False) != win: it["next_check"] = f"{win}验收"; touched = True
@@ -331,14 +339,27 @@ def main():
                 ids = [int(i["id"]) for i in items]; nid = a.id if a.id is not None else (max(ids) + 1 if ids else 1)
                 if nid in ids: raise ValueError(f"duplicate id: {nid}")
                 validate_write(a, a.stage, a.ab_metrics or "")
-                items.append({"id": nid, "title": a.title, "item_id": a.item_id, "stage": a.stage, "plan_note": a.plan_note or "", "code_note": a.code_note or "", "apply_note": a.apply_note or "", "ab_metrics": a.ab_metrics or "", "next_check": a.next_check or "", "updated_at": now_iso, "reviewed_by": clean(a.reviewed_by or "")})
+                rec = {"id": nid, "title": a.title, "item_id": a.item_id, "stage": a.stage, "plan_note": a.plan_note or "", "code_note": a.code_note or "", "apply_note": a.apply_note or "", "ab_metrics": a.ab_metrics or "", "next_check": a.next_check or "", "updated_at": now_iso, "reviewed_by": clean(a.reviewed_by or "")}
+                if a.stage in CLOSED: rec["closed_at"] = now_iso
+                items.append(rec)
             else:
                 it = next((i for i in items if int(i.get("id", -1)) == a.id), None)
                 if it is None: raise ValueError(f"id not found: {a.id}")
+                prev_stage, prev_upd = it.get("stage"), it.get("updated_at")
                 validate_write(a, a.stage if a.stage is not None else it.get("stage"), a.ab_metrics if a.ab_metrics is not None else it.get("ab_metrics"), it)
                 for f in FIELDS:
                     if getattr(a, f, None) is not None: it[f] = getattr(a, f)
                 if a.reviewed_by is not None: it["reviewed_by"] = clean(a.reviewed_by)
+                if it.get("stage") in CLOSED:
+                    if prev_stage in CLOSED:
+                        if not it.get("closed_at"):
+                            pt = parse_ts(prev_upd)
+                            if pt: it["closed_at"] = pt.isoformat(timespec="seconds")
+                            elif prev_upd: it["closed_at"] = prev_upd
+                    else:
+                        it["closed_at"] = now_iso
+                elif prev_stage in CLOSED:
+                    it.pop("closed_at", None)
                 it["updated_at"] = now_iso
             data["updated_at"] = now_iso
             write_atomic(a.json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")

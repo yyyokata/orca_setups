@@ -180,6 +180,14 @@ def _iso_ms(val: Any) -> int | None:
         return None
 
 
+def _cst_day_start_ms(now_ms: int) -> int:
+    return int(dt.datetime.fromtimestamp(now_ms / 1000.0, TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+
+def _merged_ts_ms(r: dict[str, Any]) -> int:
+    return (_iso_ms(r.get("merged_at")) or 0) or (_iso_ms(r.get("updated_at")) or 0)
+
+
 def _age(start_ms: int | None, now_ms: int) -> str:
     if not start_ms:
         return "?"
@@ -292,7 +300,7 @@ def _fetch_items(db_path: str, now_ms: int, names: dict[str, str], anomalies: li
             for r in con.execute(
                 "SELECT number,owner_bot_id,status,title,closed_at FROM items "
                 "WHERE status='done' AND closed_at>=? ORDER BY closed_at DESC LIMIT 20",
-                (now_ms - 86_400_000,),
+                (_cst_day_start_ms(now_ms),),
             )
         ]
         ev_ids = [r[k] for r in active for k in ("wait_event", "question_event") if r[k]]
@@ -522,11 +530,12 @@ def _fetch_from_ledger(ledger_db: str, now_ms: int, max_age_s: float = LEDGER_MA
         con = sqlite3.connect("file:" + ledger_db + "?mode=ro", uri=True, timeout=5.0)
         con.row_factory = sqlite3.Row
         open_rows = [dict(r) for r in con.execute("SELECT * FROM mrs WHERE state='open'")]
-        now_s = now_ms // 1000
-        merged_rows = [
-            dict(r)
-            for r in con.execute("SELECT * FROM mrs WHERE state='merged' AND last_synced_at>=?", (now_s - 86400,))
-        ]
+        today_start_ms = _cst_day_start_ms(now_ms)
+        merged_rows = []
+        for r in con.execute("SELECT * FROM mrs WHERE state='merged'"):
+            d = dict(r)
+            if _merged_ts_ms(d) >= today_start_ms:
+                merged_rows.append(d)
         meta_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(item_meta)")}
         meta_defaults = {
             "decided_note": "''",
@@ -672,6 +681,7 @@ def _mr_status_live(row: dict[str, Any], end: float) -> dict[str, Any]:
 def _fetch_live(now_ms: int, end: float, anomalies: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     open_rows: list[dict[str, Any]] = []
     merged_rows: list[dict[str, Any]] = []
+    today_start_ms = _cst_day_start_ms(now_ms)
     calls = 0
     with cf.ThreadPoolExecutor(max_workers=8) as ex:
         futs = {}
@@ -688,7 +698,7 @@ def _fetch_live(now_ms: int, end: float, anomalies: list[str]) -> tuple[list[dic
                 continue
             if kind == "merged":
                 for r in rows:
-                    if r["updated_at"] and (now_ms - (_iso_ms(r["updated_at"]) or 0)) <= 86_400_000:
+                    if (_iso_ms(r["updated_at"]) or 0) >= today_start_ms:
                         merged_rows.append(r)
             else:
                 for r in rows:
@@ -2228,10 +2238,10 @@ def build_pack(
     done_lines: list[tuple[str, list[dict[str, str]]]] = []
     merged_rows = data.get("merged_rows") or []
     if merged_rows or done_24h:
-        done_lines.append(("## 近24h合入与结案", []))
+        done_lines.append(("## 今日合入与结案", []))
         if merged_rows:
             pieces = []
-            for r in sorted(merged_rows, key=lambda x: _iso_ms(x.get("updated_at")) or 0, reverse=True):
+            for r in sorted(merged_rows, key=_merged_ts_ms, reverse=True):
                 code = REPO_TO_SPEC.get(str(r.get("repo") or ""), ("?", None))[0]
                 pieces.append(code + "!" + str(r.get("iid")) + " " + _bclip(r.get("title"), 4096))
             done_lines.append(("- 合入MR: " + "；".join(pieces), []))
@@ -2288,7 +2298,7 @@ def build_pack(
         if chosen is not None:
             break
     if chosen is None:
-        # Core fallback keeps pinned + improvement ledger + near-24h section and
+        # Core fallback keeps pinned + improvement ledger + today merged/done section and
         # active title/summary/next floors; unchanged/deferred MRs are folded first.
         # If dense active content still overflows, drop whole lowest-priority lines
         # and report them explicitly (never byte-clip a half sentence).
@@ -2413,6 +2423,8 @@ def build_pack(
         "open_mrs": len(rows),
         "ancient_torch": len(ctx["ancient"]),
         "merged_24h": len(merged_rows),
+        "merged_today": len(merged_rows),
+        "done_today": len(done_24h),
         "active_items": len(items),
         "needs_you": pin_meta["needs_you"],
         "pinned_individual": pin_meta["pinned_individual"],

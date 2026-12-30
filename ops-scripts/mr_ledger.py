@@ -20,9 +20,9 @@ DEFAULT_DB = os.environ.get("ORCA_MR_LEDGER_DB") or os.path.join(ORCA_ROOT, "sta
 DEFAULT_ITEMS_DB = os.path.join(ORCA_ROOT, "bot-items.sqlite")
 DEFAULT_SHADOW = os.path.join(ORCA_ROOT, "state", "mr_ledger_shadow.jsonl")
 COMPARE_FIELDS = ("head_sha", "state", "draft", "author", "title", "merge_status", "approval", "ci_summary", "unresolved_threads", "target_branch")
-MR_DATA_COLS = ("head_sha", "state", "draft", "author", "title", "merge_status", "approval", "ci_summary", "unresolved_threads", "updated_at", "source_branch", "target_branch", "reviewers")
+MR_DATA_COLS = ("head_sha", "state", "draft", "author", "title", "merge_status", "approval", "ci_summary", "unresolved_threads", "updated_at", "merged_at", "source_branch", "target_branch", "reviewers")
 MR_COLS = ("repo", "iid") + MR_DATA_COLS
-SCHEMA = """CREATE TABLE IF NOT EXISTS mrs(repo TEXT NOT NULL,iid INTEGER NOT NULL,head_sha TEXT DEFAULT '',state TEXT DEFAULT 'open',draft INTEGER DEFAULT 0,author TEXT DEFAULT '',title TEXT DEFAULT '',merge_status TEXT DEFAULT '',approval TEXT DEFAULT '',ci_summary TEXT DEFAULT '',unresolved_threads INTEGER DEFAULT 0,updated_at TEXT DEFAULT '',last_synced_at INTEGER DEFAULT 0,workstream TEXT DEFAULT '',owner_ack_sha TEXT DEFAULT '',decided_note TEXT DEFAULT '',track TEXT DEFAULT '',track_source TEXT DEFAULT '',track_override TEXT DEFAULT '',source_branch TEXT DEFAULT '',target_branch TEXT DEFAULT '',reviewers TEXT DEFAULT '',linked_item_ids TEXT DEFAULT '[]',PRIMARY KEY(repo,iid));
+SCHEMA = """CREATE TABLE IF NOT EXISTS mrs(repo TEXT NOT NULL,iid INTEGER NOT NULL,head_sha TEXT DEFAULT '',state TEXT DEFAULT 'open',draft INTEGER DEFAULT 0,author TEXT DEFAULT '',title TEXT DEFAULT '',merge_status TEXT DEFAULT '',approval TEXT DEFAULT '',ci_summary TEXT DEFAULT '',unresolved_threads INTEGER DEFAULT 0,updated_at TEXT DEFAULT '',merged_at TEXT DEFAULT '',last_synced_at INTEGER DEFAULT 0,workstream TEXT DEFAULT '',owner_ack_sha TEXT DEFAULT '',decided_note TEXT DEFAULT '',track TEXT DEFAULT '',track_source TEXT DEFAULT '',track_override TEXT DEFAULT '',source_branch TEXT DEFAULT '',target_branch TEXT DEFAULT '',reviewers TEXT DEFAULT '',linked_item_ids TEXT DEFAULT '[]',PRIMARY KEY(repo,iid));
 CREATE TABLE IF NOT EXISTS item_meta(item_id INTEGER PRIMARY KEY,bot TEXT DEFAULT '',status TEXT DEFAULT '',workstream TEXT DEFAULT '',linked_mrs TEXT DEFAULT '[]',updated_at INTEGER DEFAULT 0,decided_note TEXT DEFAULT '',decided_shas TEXT DEFAULT '{}',wait_kind TEXT DEFAULT '',wait_until TEXT DEFAULT '',wait_ts INTEGER DEFAULT 0,wait_shas TEXT DEFAULT '{}',track TEXT DEFAULT '',track_source TEXT DEFAULT '',track_override TEXT DEFAULT '',latest_event_id INTEGER DEFAULT 0,latest_summary TEXT DEFAULT '',blocker TEXT DEFAULT '',next_step TEXT DEFAULT '',title TEXT DEFAULT '',wait_note TEXT DEFAULT '',wait_note_raw TEXT NOT NULL DEFAULT '',recent_events_json TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS broadcast_seen(entity_key TEXT PRIMARY KEY,entity_kind TEXT NOT NULL,section TEXT NOT NULL,last_fingerprint TEXT NOT NULL,last_shown_slot TEXT DEFAULT '',last_shown_at INTEGER DEFAULT 0,shown_count INTEGER DEFAULT 1);"""
 _NEW_COLS = {
@@ -34,6 +34,7 @@ _NEW_COLS = {
         ("target_branch", "TEXT DEFAULT ''"),
         ("reviewers", "TEXT DEFAULT ''"),
         ("linked_item_ids", "TEXT DEFAULT '[]'"),
+        ("merged_at", "TEXT DEFAULT ''"),
     ),
     "item_meta": (
         ("decided_shas", "TEXT DEFAULT '{}'"),
@@ -58,7 +59,11 @@ _MR_INSERT_COLS = MR_COLS + ("last_synced_at", "workstream")
 UPSERT_MR = (
     "INSERT INTO mrs(" + ",".join(_MR_INSERT_COLS) + ") VALUES(" + ",".join("?" * len(_MR_INSERT_COLS)) + ") "
     "ON CONFLICT(repo,iid) DO UPDATE SET "
-    + ",".join(c + "=excluded." + c for c in MR_DATA_COLS + ("last_synced_at", "workstream"))
+    + ",".join(
+        "merged_at=CASE WHEN mrs.merged_at != '' AND excluded.state = 'merged' THEN mrs.merged_at ELSE excluded.merged_at END"
+        if c == "merged_at" else c + "=excluded." + c
+        for c in MR_DATA_COLS + ("last_synced_at", "workstream")
+    )
 )
 _ITEM_INSERT_COLS = ("item_id", "bot", "status", "workstream", "linked_mrs", "updated_at", "wait_kind", "wait_until", "wait_ts", "wait_shas", "latest_event_id", "latest_summary", "blocker", "next_step", "title", "wait_note", "wait_note_raw", "recent_events_json")
 UPSERT_ITEM = (
@@ -69,13 +74,17 @@ UPSERT_ITEM = (
 
 
 def _ensure_cols(con: sqlite3.Connection) -> None:
-    changed = False
+    changed = merged_at_added = False
     for table, cols in _NEW_COLS.items():
         have = {r[1] for r in con.execute("PRAGMA table_info(" + table + ")")}
         for col, decl in cols:
             if col not in have:
                 con.execute("ALTER TABLE " + table + " ADD COLUMN " + col + " " + decl)
                 changed = True
+                if table == "mrs" and col == "merged_at":
+                    merged_at_added = True
+    if merged_at_added:
+        con.execute("UPDATE mrs SET merged_at = CASE WHEN last_synced_at > 0 THEN strftime('%Y-%m-%dT%H:%M:%SZ', last_synced_at, 'unixepoch') ELSE updated_at END WHERE state='merged' AND merged_at=''")
     if changed:
         con.commit()
 
@@ -548,6 +557,7 @@ def _fetch_status(repo: str, iid: int, base: dict | None = None, ws: str = "") -
         "ci_summary": ci,
         "unresolved_threads": int(th.get("unresolved_count") or 0),
         "updated_at": str(b.get("updated_at") or mrd.get("updated_at") or ""),
+        "merged_at": str(mrd.get("merged_at") or mrd.get("MergedAt") or b.get("merged_at") or ""),
         "workstream": _ws(repo, title + " " + src_b, ws),
         "source_branch": src_b,
         "target_branch": tgt_b,
@@ -1129,6 +1139,8 @@ def sync_ledger(db_path: str = DEFAULT_DB, *, items_db: str = DEFAULT_ITEMS_DB, 
                     else:
                         if is_gone and rec["state"] == "open":
                             rec["state"] = "archived"
+                        if rec["state"] == "merged" and not rec.get("merged_at"):
+                            rec["merged_at"] = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                         with con:
                             con.execute(UPSERT_MR, tuple(rec[c] for c in MR_COLS) + (int(time.time()), rec["workstream"]))
                         st["arc" if is_gone else "ref"] += 1
