@@ -6,13 +6,17 @@ Features:
   - Explicit cron-safe PATH & ORCA_CLI_COMMAND setup
   - Non-blocking flock re-entrancy guard
   - Enforces 5 hard protection redlines with strict fail-safe on CLI/JSON parse errors
-  - Enforces cleanup rules (periodic/one-shot runs, bot notify/cron >=30m, cross-bot handoff / project sub-chat / collab / sync >=15m, idle >24h)
+  - Enforces cleanup rules (periodic/one-shot runs, bot notify/cron >=30m, untitled non-Home >=2h,
+    cross-bot handoff / project sub-chat / collab / sync >=15m, owner chat >=6h, idle >24h)
   - Removes expired disabled --once automations after >=24h grace, protecting enabled/recurring/Stage2
     registry/active-run entries; corrupt registry fails closed
   - Tracks first_refused_at for refused chats in live state and auto-clears on close/recovery
-  - Classifies >24h refused zombies into 3 categories (open_bot_request_replyable /
-    virtual_handle_terminal_not_found / orphan_blocked_task_fenced); auto-settles only
-    open_bot_request_replyable and skips fruitless close retries on the other two
+  - Classifies >24h refused zombies into categories (open_bot_request_replyable /
+    virtual_handle_terminal_not_found / orphan_blocked_task_fenced / ...); auto-settles only
+    open_bot_request_replyable (>=2h grace); for genuine orphan_blocked_task_fenced chats with
+    active_dc==0 and idle >=2h sends one concise self-clean wake to the original chat through a
+    real native Orca sender (never task-update, never impersonating the target), records the
+    sent message id in state to prevent repeat wakes, and skips fruitless close retries
   - Auto-rolls over idle over-limit Bot Home chats (>=4MB or >=1 compact, idle >=15m,
     0 running workers, no unanswered user turn/unread mail) via extract_handoff_card.py
     + `orca bot new-chat` + 1-line status pointer
@@ -107,6 +111,7 @@ ACTIVE_WINDOW_MS = 5 * 60 * 1000         # Redline 3: active within 5 minutes
 BOT_COLLAB_IDLE_MS = 15 * 60 * 1000      # Rule 2a: internal collab / sync / tmp idle >= 15 minutes
 ONE_SHOT_RUN_IDLE_MS = 30 * 60 * 1000    # Rule 1b: inactive/disabled/one-shot/shell run idle >= 30 minutes
 FAST_NOTIFY_IDLE_MS = 30 * 60 * 1000     # Rule 2b: one-way bot notify / cron self-heal idle >= 30 minutes
+UNTITLED_CHAT_IDLE_MS = 2 * 3600 * 1000  # Rule 2c: untitled / "(untitled)" non-Home chat idle >= 2 hours
 OWNER_CHAT_IDLE_MS = 6 * 3600 * 1000     # Rule 3: owner-participated chat idle >= 6 hours
 GENERAL_IDLE_MS = 24 * 60 * 60 * 1000    # Rule 3: idle > 24 hours
 AUTOMATION_ONCE_GRACE_MS = 24 * 60 * 60 * 1000
@@ -115,12 +120,14 @@ DAILY_REVIEW_TITLE_MARKER = "每日全天效率与质量复盘"
 BROADCAST_MIN_PROTECT_MS = 2 * 60 * 60 * 1000
 BROADCAST_UNREAD_MAX_PROTECT_MS = 6 * 60 * 60 * 1000
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> zombie classification / auto-settle
+REPLYABLE_SETTLE_GRACE_H = 2.0           # replyable zombie auto-settle grace (hours)
+ORPHAN_WAKE_GRACE_H = 2.0                # orphan blocked task self-clean wake grace (hours, idle)
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 HOME_AUTO_RESET_BYTES = 4 * 1024 * 1024
 HOME_AUTO_RESET_COMPACTS = 1
 HOME_AUTO_RESET_IDLE_MS = 15 * 60 * 1000
 OVERLIMIT_SUBCHAT_BYTES, OVERLIMIT_SUBCHAT_COMPACTS, OVERLIMIT_SUBCHAT_IDLE_MS = 5 * 1024 * 1024, 2, 30 * 60 * 1000
-ZOMBIE_SETTLE_BODY = "超24h无活动且无在途Worker，自动归档销账"
+ZOMBIE_SETTLE_BODY = "超2h无活动且无在途Worker，自动归档销账"
 CLOSE_BATCH_SIZE = 100
 TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
     {
@@ -160,18 +167,15 @@ BRIDGE_CHAT_PREFIX = "fei" + "shu-bridge:"
 BRIDGE_SENDER_ADDRESS = "fei" + "shu-bridge"
 HOUSEKEEPING_TEXT_PREFIXES = ("Tidy-up: tidy your memory", "Look around: find what is waiting", "[长会话轻提醒]")
 _UTILITY_BOT_NAME = str(_BOTS_MAP.get("utility") or "utility")
-_NOTIFY_PREFIX_NAMES = [
-    str(x)
-    for x in (
-        _CFG.get("notify_prefix_names")
-        or [_UTILITY_BOT_NAME, "cron-health-patrol", "cron-canary-gate", "cron-cleanup-gate", "ci-watcher"]
-    )
-    if x
-]
+_NOTIFY_PREFIX_NAMES = list(dict.fromkeys(
+    [str(x) for x in (_CFG.get("notify_prefix_names") or [_UTILITY_BOT_NAME, "cron-health-patrol", "cron-canary-gate", "cron-cleanup-gate", "ci-watcher"]) if x]
+    + ["orca:background-tasks"]
+))
 FAST_NOTIFY_PREFIX_RE = re.compile(
     r"^(?:(?:(?:" + "|".join(re.escape(x) for x in _NOTIFY_PREFIX_NAMES) + r")|cron-[a-z0-9_-]+)\s*:\s*|\[cron-[a-z0-9_-]+\]\s*)",
     re.IGNORECASE,
 )
+UNTITLED_CHAT_TITLES = frozenset({"", "(untitled)"})
 ITEM_REF_RE = re.compile(r"\bitem\s*[:#]?\s*(\d+)\b", re.IGNORECASE)
 MR_BANG_RE = re.compile(r"(?:^|[^\w])!(\d{2,6})\b")
 MR_WORD_RE = re.compile(r"\bMR\s*#?\s*(\d{2,6})\b", re.IGNORECASE)
@@ -637,6 +641,10 @@ def is_fast_notify_chat(title: str) -> bool:
     return bool(FAST_NOTIFY_PREFIX_RE.match((title or "").strip()))
 
 
+def is_untitled_chat(title: str) -> bool:
+    return (title or "").strip().lower() in UNTITLED_CHAT_TITLES
+
+
 def is_cross_bot_handoff_title(bot: str, title: str) -> bool:
     m = BOT_HANDOFF_PREFIX_RE.match((title or "").strip())
     return bool(m and m.group(1).strip().lower() != (bot or "").strip().lower())
@@ -687,15 +695,19 @@ def _is_bot_initiated_by_journal(bodies: list[Any]) -> bool:
     return bool(non) and non[0] in ("bot_agent", "automation") and all(k in ("bot_agent", "automation") for k in non)
 
 
-def load_bot_initiated_chat_ids(
-    chats: list[dict[str, Any]], *, session_db_path: str | None = None, orch_db_path: str | None = None, profile_db_path: str | None = None
-) -> set[str]:
-    """Read-only: chat IDs whose native journal first non-housekeeping input is Bot/Agent/Automation with no human participation."""
+def load_chat_journal_participation(
+    chats: list[dict[str, Any]], *, session_db_path: str | None = None
+) -> tuple[set[str], set[str]]:
+    """Read-only: return (bot_initiated_chat_ids, human_participated_chat_ids) from native journals.
+
+    human_participated_chat_ids requires an explicit human journal message (typedBy / bridge
+    sender) and is never inferred from title/lastAsked heuristics.
+    """
     cids = list(dict.fromkeys(str(c.get("id") or "").strip() for c in chats
                               if isinstance(c, dict) and c.get("id") and not c.get("closed")))
     cids = [c for c in cids if c]
     if not cids:
-        return set()
+        return set(), set()
     rows_by_sid: dict[str, list[Any]] = {}
     try:
         for i in range(0, len(cids), 400):
@@ -712,8 +724,10 @@ def load_bot_initiated_chat_ids(
                     body = None
                 rows_by_sid.setdefault(str(sid), []).append(body)
     except Exception:
-        return set()
-    return {cid for cid in cids if _is_bot_initiated_by_journal(rows_by_sid.get(cid, []))}
+        return set(), set()
+    bot_ids = {cid for cid in cids if _is_bot_initiated_by_journal(rows_by_sid.get(cid, []))}
+    human_ids = {cid for cid in cids if any(_journal_message_kind(b) == "human" for b in rows_by_sid.get(cid, []))}
+    return bot_ids, human_ids
 
 
 def is_excluded_from_text_item_protection(title: str) -> bool:
@@ -736,6 +750,7 @@ def is_owner_participated_chat(
     chat: dict[str, Any],
     person_session_ids: set[str],
     automation_session_ids: set[str],
+    human_participated_chat_ids: set[str] | None = None,
 ) -> bool:
     cid = str(chat.get("id") or "")
     if cid in person_session_ids:
@@ -754,6 +769,10 @@ def is_owner_participated_chat(
         return False
     if any(kw in title for kw in BOT_SYNC_KEYWORDS):
         return False
+    if cid in (human_participated_chat_ids or set()):
+        # Explicit human journal evidence is authoritative over latest automation run
+        # state, while pure bot/automation chats (no human journal input) stay non-owner.
+        return True
     if cid in automation_session_ids:
         return False
 
@@ -896,8 +915,20 @@ def classify_bot_chats(
     broadcast_state_chat_id: str = "", broadcast_state_created_ms: int = 0,
     broadcast_meta: dict[str, dict[str, Any]] | None = None, broadcast_guard_fail_closed: bool = False,
     bot_initiated_chat_ids: set[str] | None = None,
+    human_participated_chat_ids: set[str] | None = None,
+    time_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Classify all non-closed chats of a bot into protected / kept / close candidates."""
+    ts = float(time_scale) if time_scale and time_scale > 0 else 1.0
+    active_window_ms = int(ACTIVE_WINDOW_MS * ts)
+    bot_collab_idle_ms = int(BOT_COLLAB_IDLE_MS * ts)
+    one_shot_run_idle_ms = int(ONE_SHOT_RUN_IDLE_MS * ts)
+    fast_notify_idle_ms = int(FAST_NOTIFY_IDLE_MS * ts)
+    untitled_chat_idle_ms = int(UNTITLED_CHAT_IDLE_MS * ts)
+    owner_chat_idle_ms = int(OWNER_CHAT_IDLE_MS * ts)
+    general_idle_ms = int(GENERAL_IDLE_MS * ts)
+    broadcast_min_protect_ms = int(BROADCAST_MIN_PROTECT_MS * ts)
+    broadcast_unread_max_protect_ms = int(BROADCAST_UNREAD_MAX_PROTECT_MS * ts)
     open_chats = [c for c in chats if isinstance(c, dict) and not c.get("closed")]
     initiated_ids = bot_initiated_chat_ids or set()
     chats_by_id = {str(c.get("id") or ""): c for c in open_chats if c.get("id")}
@@ -963,7 +994,7 @@ def classify_bot_chats(
         # Redline 3: Working or active <5m (or targeted by enabled automation)
         if cid in working_session_ids:
             reasons.append("working")
-        if age_ms < ACTIVE_WINDOW_MS:
+        if age_ms < active_window_ms:
             reasons.append("active_under_5m")
         if cid in targeted_auto_chat_ids:
             reasons.append("automation_target")
@@ -972,8 +1003,10 @@ def classify_bot_chats(
         if item_reason:
             reasons.append(item_reason)
         # Redline 5: Owner participated (>=6h idle flows to rule3_owner_chat_idle_6h)
-        owner_participated = is_owner_participated_chat(bot, c, person_session_ids, automation_session_ids)
-        if owner_participated and age_ms < OWNER_CHAT_IDLE_MS:
+        owner_participated = is_owner_participated_chat(
+            bot, c, person_session_ids, automation_session_ids, human_participated_chat_ids
+        )
+        if owner_participated and age_ms < owner_chat_idle_ms:
             reasons.append("owner_participated_under_6h")
         if broadcast_state_chat_id and cid == broadcast_state_chat_id:
             reasons.append("latest_broadcast_state")
@@ -1000,30 +1033,32 @@ def classify_bot_chats(
                 last_out = max(int(raw_act), int(meta["lastOutputAtMs"]) if _is_positive_number(meta.get("lastOutputAtMs")) else 0)
                 created_ms = int(meta.get("createdAtMs") or c.get("createdAt") or 0)
                 is_unread = meta.get("unread") is True or c.get("unread") is True
-                unread_guard = is_unread and now_ms - max(created_ms, last_out) < BROADCAST_UNREAD_MAX_PROTECT_MS
+                unread_guard = is_unread and now_ms - max(created_ms, last_out) < broadcast_unread_max_protect_ms
                 guard_reason = ("broadcast_meta_unavailable" if broadcast_guard_fail_closed else "broadcast_unread" if unread_guard else
-                    "broadcast_created_under_2h" if created_ms > 0 and now_ms - created_ms < BROADCAST_MIN_PROTECT_MS else "broadcast_output_under_2h" if now_ms - last_out < BROADCAST_MIN_PROTECT_MS else None)
+                    "broadcast_created_under_2h" if created_ms > 0 and now_ms - created_ms < broadcast_min_protect_ms else "broadcast_output_under_2h" if now_ms - last_out < broadcast_min_protect_ms else None)
             if guard_reason is None: close_rule = "rule1_old_periodic_run"
         elif cid in inactive_or_oneshot_run_ids:
-            if age_ms >= ONE_SHOT_RUN_IDLE_MS:
+            if age_ms >= one_shot_run_idle_ms:
                 close_rule = "rule1_inactive_or_oneshot_run_30m"
         elif cid not in active_latest_periodic_ids:
-            if is_sync_or_tmp and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
+            if is_sync_or_tmp and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_sync_or_tmp_15m"
             elif is_fast_notify:
-                if age_ms >= FAST_NOTIFY_IDLE_MS:
+                if age_ms >= fast_notify_idle_ms:
                     close_rule = "rule2_bot_notify_or_cron_30m"
-            elif is_cross_bot_handoff_title(bot, title) and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
+            elif is_cross_bot_handoff_title(bot, title) and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_cross_bot_or_project_15m"
-            elif is_project_subchat_chat(title, str(c.get("lastAsked") or "")) and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
+            elif is_project_subchat_chat(title, str(c.get("lastAsked") or "")) and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_cross_bot_or_project_15m"
-            elif bot in INTERNAL_COLLAB_BOTS and cid in initiated_ids and age_ms >= BOT_COLLAB_IDLE_MS:
+            elif bot in INTERNAL_COLLAB_BOTS and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_internal_collab_15m"
+            elif is_untitled_chat(title) and not owner_participated and age_ms >= untitled_chat_idle_ms:
+                close_rule = "rule2_untitled_idle_2h"
 
         if close_rule is None and cid not in active_latest_periodic_ids:
-            if owner_participated and age_ms >= OWNER_CHAT_IDLE_MS and guard_reason is None:
+            if owner_participated and age_ms >= owner_chat_idle_ms and guard_reason is None:
                 close_rule = "rule3_owner_chat_idle_6h"
-            elif age_ms > GENERAL_IDLE_MS:
+            elif age_ms > general_idle_ms:
                 close_rule = "rule3_idle_over_24h"
 
         if close_rule:
@@ -1044,6 +1079,8 @@ def classify_bot_chats(
                 kept_reason = "oneshot_run_under_30m"
             elif is_fast_notify:
                 kept_reason = "notify_under_30m"
+            elif is_untitled_chat(title) and not owner_participated:
+                kept_reason = "untitled_under_2h"
             else:
                 kept_reason = "under_24h"
             kept.append(
@@ -1135,7 +1172,7 @@ def close_chats_batched(
 
 
 def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
-    empty = {"version": 1, "refused_chats": {}, "owner_participated_chats": {}}
+    empty = {"version": 1, "refused_chats": {}, "owner_participated_chats": {}, "orphan_task_wakes": {}}
     if not path or not os.path.exists(path):
         return empty, ""
     try:
@@ -1149,9 +1186,13 @@ def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
         owners = data.get("owner_participated_chats")
         if owners is not None and not isinstance(owners, dict):
             raise ValueError("owner_participated_chats is not an object")
+        wakes = data.get("orphan_task_wakes")
+        if wakes is not None and not isinstance(wakes, dict):
+            raise ValueError("orphan_task_wakes is not an object")
         data["version"] = 1
         data["refused_chats"] = dict(refused or {})
         data["owner_participated_chats"] = dict(owners or {})
+        data["orphan_task_wakes"] = dict(wakes or {})
         return data, ""
     except Exception as exc:
         return empty, f"cleanup_state_corrupt: {path}: {exc}"
@@ -1294,6 +1335,29 @@ def reconcile_owner_participated_chats(
     return _carry_live_state_entries(
         prev_raw, bot_plans, bot_chats_map, failed_bots, closed_ids
     )
+
+
+def reconcile_orphan_task_wakes(
+    state: dict[str, Any] | None,
+    bot_plans: dict[str, dict[str, Any]] | None,
+    bot_chats_map: dict[str, list[dict[str, Any]]] | None,
+    failed_bots: set[str],
+    closed_ids: set[str],
+    blocker_snapshot: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Keep one wake marker per unresolved episode; evict closed/absent/clear chats."""
+    prev_raw = (state or {}).get("orphan_task_wakes") if isinstance(state, dict) else None
+    kept = _carry_live_state_entries(
+        prev_raw, bot_plans, bot_chats_map, failed_bots, closed_ids
+    )
+    if isinstance(blocker_snapshot, dict):
+        for cid in list(kept):
+            bot = str((kept.get(cid) or {}).get("bot") or "")
+            if bot in failed_bots or bot not in (bot_plans or {}):
+                continue
+            if classify_zombie_blocker(cid, blocker_snapshot)["category"] == "clear":
+                kept.pop(cid, None)
+    return kept
 
 
 def _merge_open_owner_person_ids(
@@ -1556,7 +1620,7 @@ def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session
         "  if(r.c) runToCoord[String(r.id)]=String(r.c).toLowerCase();"
         "  else if(!r.h) detachedRuns[String(r.id)]=1;}let ok=true,errs=[],resources={},contexts={},itemChatIds=[],itemLinks=[],textHashes=[],actorChatIds=[];try{for(const r of odb.prepare('SELECT owner_dispatch_id, ownership_state, release_state, retained_reason, auto_release_at, terminal_handle, updated_at FROM worker_terminal_resources').all()) resources[r.owner_dispatch_id]=r;for(const r of odb.prepare('SELECT id, status, assignee_orca_session_id, creator_orca_session_id, task_id, completed_at, progress_updated_at, last_heartbeat_at FROM dispatch_contexts').all()) contexts[r.id]=r;}catch(e){ok=false;errs.push('orchestration_ext:'+String(e&&e.message||e));}"
         "const openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, m.read mread, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
-        "const openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
+        "const openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c, r.coordinator_handle h FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
         "const activeDc=odb.prepare(\"SELECT r.coordinator_orca_session_id c, count(*) n FROM dispatch_contexts d JOIN runs r ON r.id=d.run_id WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id\").all();"
         "const unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();try{const bpath=process.argv[3];if(!bpath||!fs.existsSync(bpath))throw Error('missing bot-items');const bdb=new DatabaseSync(bpath,{readOnly:true});try{bdb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');itemChatIds=[...new Set(bdb.prepare(`SELECT DISTINCT chat_id c FROM items WHERE status NOT IN ('done','canceled') AND chat_id IS NOT NULL AND chat_id!=''`).all().map(r=>String(r.c)))];itemLinks=bdb.prepare(`SELECT l.kind k, l.ref ref FROM item_links l JOIN items i ON i.uid=l.item_uid WHERE i.status NOT IN ('done','canceled')`).all();const hs=new Set(),ac=new Set(),scan=t=>{if(!t)return;const re=new RegExp('chat-scratch/([0-9a-f]{32})','g');let m;while((m=re.exec(String(t))))hs.add(m[1]);};for(const r of bdb.prepare(`SELECT title, description FROM items WHERE status NOT IN ('done','canceled')`).all()){scan(r.title);scan(r.description);}for(const r of bdb.prepare(`SELECT e.data d, e.actor a FROM item_events e JOIN items i ON i.uid=e.item_uid WHERE i.status NOT IN ('done','canceled')`).all()){scan(r.d);try{const a=JSON.parse(r.a||'{}');if(a&&a.chatId)ac.add(String(a.chatId));}catch{}}textHashes=[...hs];actorChatIds=[...ac];}finally{try{bdb.close();}catch{}}}catch(e){ok=false;errs.push('bot_items:'+String(e&&e.message||e));}"
         "process.stdout.write(JSON.stringify({ok,errors:errs,liveSessions,launchDirs,openTurnSessions,globalOpenSessions,runToCoord,detachedRuns,openReqs,openTasks,activeDc,unread,sessions,resources,contexts,itemChatIds,itemLinks,textHashes,actorChatIds}));}catch(e){process.stderr.write('snapshot:'+String(e&&e.message||e));process.exitCode=1;}finally{try{adb.close();}catch{}try{odb.close();}catch{}}"
@@ -1617,12 +1681,22 @@ def _recipient_confirmed_closed(to_handle: str, tsid: str, snapshot: dict[str, A
 def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """Classify a chat's close blockers into canonical categories using global DB positive evidence."""
     if not isinstance(snapshot, dict):
-        return {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "outboundOpenReqs": [], "taskIds": []}
+        return {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "outboundOpenReqs": [], "taskIds": [], "taskRuns": []}
     cid, live, r2c = str(chat_id or "").strip().lower(), snapshot.get("liveSessions") or {}, snapshot.get("runToCoord") or {}
     active_bots = snapshot.get("activeBotIds") if isinstance(snapshot.get("activeBotIds"), dict) else {}
     paused_bots = {str(x).strip() for x in (snapshot.get("pausedBotIds") or []) if str(x).strip()}
     active_dc = sum(int(x.get("n") or 0) for x in (snapshot.get("activeDc") or []) if str(x.get("c") or "").lower() == cid)
-    tasks = [str(t.get("id") or "") for t in (snapshot.get("openTasks") or []) if str(t.get("c") or "").lower() == cid and t.get("id")]
+    task_runs: list[dict[str, str]] = []
+    for t in snapshot.get("openTasks") or []:
+        if str(t.get("c") or "").lower() != cid or not t.get("id"):
+            continue
+        task_runs.append({
+            "id": str(t.get("id") or "").strip(),
+            "runId": str(t.get("run_id") or "").strip(),
+            "coordinatorSessionId": str(t.get("c") or "").strip().lower(),
+            "coordinatorHandle": str(t.get("h") or "").strip(),
+        })
+    tasks = [row["id"] for row in task_runs if row["id"]]
     replyable_msgs, replyable_owners, decomm_reqs, virtual_reqs, outbound_open = [], [], [], [], []
     for q in snapshot.get("openReqs") or []:
         fh, th, mid = str(q.get("mf") or q.get("rf") or ""), str(q.get("mt") or ""), str(q.get("mid") or "")
@@ -1650,12 +1724,12 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
             else: outbound_open.append({"messageId": mid, "toHandle": th})
     if active_dc > 0: cat = "active_worker"
     elif virtual_reqs: cat = "virtual_handle_terminal_not_found"
-    elif tasks: cat = "orphan_blocked_task_fenced"
     elif decomm_reqs: cat = "decommissioned_bot_recipient"
     elif outbound_open: cat = "outbound_waiting_open_recipient"
     elif replyable_msgs: cat = "open_bot_request_replyable"
+    elif tasks: cat = "orphan_blocked_task_fenced"
     else: cat = "clear"
-    return {"category": cat, "activeDc": active_dc, "replyableMsgIds": replyable_msgs, "replyableOwners": replyable_owners, "decommissionedReqs": decomm_reqs, "virtualReqs": virtual_reqs, "outboundOpenReqs": outbound_open, "taskIds": tasks}
+    return {"category": cat, "activeDc": active_dc, "replyableMsgIds": replyable_msgs, "replyableOwners": replyable_owners, "decommissionedReqs": decomm_reqs, "virtualReqs": virtual_reqs, "outboundOpenReqs": outbound_open, "taskIds": tasks, "taskRuns": task_runs}
 
 
 def _resolve_caller_bot_id(env: dict[str, str], snapshot: dict[str, Any] | None) -> str:
@@ -1673,9 +1747,18 @@ def _resolve_caller_bot_id(env: dict[str, str], snapshot: dict[str, Any] | None)
 
 
 def settle_replyable_requests(orca_bin: str, msg_ids: list[str], *, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default) -> tuple[bool, list[str]]:
+    """Reply to legitimately replyable zombie requests using the ambient caller identity (never spoofed)."""
     errors: list[str] = []
-    for mid in msg_ids:
-        rc, out, err = cmd_runner([orca_bin, "orchestration", "reply", "--id", mid, "--body", ZOMBIE_SETTLE_BODY, "--json"], timeout=30, env=env)
+    for raw_mid in msg_ids:
+        mid = str(raw_mid or "").strip()
+        if not mid:
+            errors.append("empty message id")
+            continue
+        try:
+            rc, out, err = cmd_runner([orca_bin, "orchestration", "reply", "--id", mid, "--body", ZOMBIE_SETTLE_BODY, "--json"], timeout=30, env=env)
+        except Exception as exc:
+            errors.append(f"{mid}: exception {exc}")
+            continue
         if rc != 0:
             errors.append(f"{mid}: rc={rc} {(err or out).strip()[:200]}")
             continue
@@ -1686,6 +1769,160 @@ def settle_replyable_requests(orca_bin: str, msg_ids: list[str], *, env: dict[st
         except Exception:
             pass
     return (len(errors) == 0), errors
+
+
+def validate_time_scale(
+    *,
+    bots: list[str] | None,
+    only_chats: set[str] | list[str] | None,
+    only_phase: str | None,
+    time_scale: float,
+) -> float:
+    """Single entry hard gate for test-only time compression."""
+    if only_phase not in (None, "chats"):
+        raise ValueError(f"unsupported only_phase: {only_phase}")
+    try:
+        ts = float(time_scale)
+    except Exception as exc:
+        raise ValueError(f"invalid time_scale: {time_scale}") from exc
+    if not (ts > 0):
+        raise ValueError(f"invalid time_scale: {time_scale}")
+    bot_list = [str(x) for x in (bots or [])]
+    chat_ids = {str(x).strip() for x in (only_chats or []) if str(x).strip()}
+    if ts != 1.0 and (bot_list != ["测试员"] or not chat_ids):
+        raise ValueError("time_scale is test-only: requires --bots 测试员 and explicit non-empty --only-chats")
+    return ts
+
+
+def _resolve_wake_sender_home(
+    orca_bin: str,
+    *,
+    env: dict[str, str],
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> tuple[str, str]:
+    """Resolve the utility bot's live Home chat session id as the real wake sender."""
+    try:
+        rc, out, err = cmd_runner(
+            [orca_bin, "bot", "chats", "--bot", _UTILITY_BOT_NAME, "--json"],
+            timeout=20,
+            env=env,
+        )
+    except Exception as exc:
+        return "", f"resolve sender home exception: {exc}"
+    if rc != 0 or not (out or "").strip():
+        return "", f"resolve sender home rc={rc}: {(err or out).strip()[:200]}"
+    try:
+        parsed = json.loads(out)
+    except Exception as exc:
+        return "", f"resolve sender home invalid json: {exc}"
+    if isinstance(parsed, dict) and parsed.get("ok") is False:
+        return "", f"resolve sender home ok=false: {out.strip()[:200]}"
+    chats = (parsed.get("result") or {}).get("chats") if isinstance(parsed, dict) else None
+    if not isinstance(chats, list):
+        chats = parsed.get("chats") if isinstance(parsed, dict) else []
+    for ch in chats or []:
+        if isinstance(ch, dict) and ch.get("home") is True and not ch.get("closed"):
+            cid = str(ch.get("id") or "").strip()
+            if cid:
+                return cid, ""
+    return "", f"no live Home chat for sender bot {_UTILITY_BOT_NAME}"
+
+
+def _orphan_wake_body(task_ids: list[str], task_runs: list[dict[str, Any]] | None) -> str:
+    run_by_id = {
+        str(row.get("id") or "").strip(): str(row.get("runId") or "").strip()
+        for row in (task_runs or [])
+        if isinstance(row, dict) and str(row.get("id") or "").strip()
+    }
+    lines = ["[自动清理] 本对话存在遗留阻塞 task，请源会话核实后自行处理："]
+    for tid in task_ids:
+        run_id = run_by_id.get(tid, "")
+        lines.append(f"- task {tid}" + (f" (run {run_id})" if run_id else ""))
+    lines.extend([
+        "处理方式：请使用本对话自身的合法 coordinator 执行 "
+        "`orca orchestration task-update --id <task_id> --run <run_id> --status failed --result cancelled --from <本会话合法句柄> --json`，",
+        "完成后用合法 reply 回复本条消息销账（`orca orchestration reply --id <本条消息ID> --body '已处理' --json`）。",
+        "若本会话无权处理，请如实回报，不要绕过权限；源会话处理完成后，下一轮清理会自然关闭本对话。",
+    ])
+    return "\n".join(lines)
+
+
+def send_orphan_self_clean_wake(
+    orca_bin: str,
+    bot: str,
+    chat_id: str,
+    task_ids: list[str],
+    task_runs: list[dict[str, Any]] | None,
+    *,
+    env: dict[str, str],
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+    sender_cache: dict[str, str] | None = None,
+) -> tuple[bool, dict[str, str]]:
+    """Send one native Orca self-clean wake to the original chat; never impersonates target identity."""
+    sender_chat = ""
+    sender_err = ""
+    if isinstance(sender_cache, dict):
+        sender_chat = str(sender_cache.get("chatId") or "")
+        sender_err = str(sender_cache.get("error") or "")
+    if not sender_chat and not sender_err:
+        sender_chat, sender_err = _resolve_wake_sender_home(orca_bin, env=env, cmd_runner=cmd_runner)
+        if isinstance(sender_cache, dict):
+            sender_cache["chatId"] = sender_chat
+            sender_cache["error"] = sender_err
+    if not sender_chat:
+        return False, {"error": sender_err or "sender home unavailable"}
+    sender = f"orca_session_id:{sender_chat}"
+    if sender_chat == chat_id:
+        return False, {"error": "sender home equals target chat", "sender": sender}
+    # A chat session is identified only by the Orca session ID its own environment sends;
+    # the native CLI carries that as ORCA_AGENT_SESSION_ID (explicit --from chat handles are rejected).
+    wake_env = dict(env)
+    for key in (
+        "ORCA_TERMINAL_HANDLE",
+        "ORCA_SESSION_ID",
+        "ORCA_CHAT_ID",
+        "ORCA_AGENT_PANE",
+        "ORCA_PANE_KEY",
+        "ORCA_AGENT_LAUNCH_TOKEN",
+        "ORCA_STRUCTURED_SESSION",
+    ):
+        wake_env.pop(key, None)
+    wake_env["ORCA_AGENT_SESSION_ID"] = sender_chat
+    body = _orphan_wake_body(task_ids, task_runs)
+    subject = "[自动清理] 遗留 task 待源会话自清"
+    try:
+        rc, out, err = cmd_runner(
+            [orca_bin, "orchestration", "send",
+             "--to", f"bot:{bot}",
+             "--chat", chat_id,
+             "--type", "handoff",
+             "--subject", subject,
+             "--body", body,
+             "--json"],
+            timeout=30,
+            env=wake_env,
+        )
+    except Exception as exc:
+        return False, {"error": f"send exception: {exc}", "sender": sender}
+    if rc != 0:
+        return False, {"error": f"send rc={rc}: {(err or out).strip()[:200]}", "sender": sender}
+    try:
+        parsed = json.loads(out) if out and out.strip() else None
+    except Exception as exc:
+        return False, {"error": f"send invalid json: {exc}", "sender": sender}
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return False, {"error": f"send rejected: {(out or err).strip()[:200]}", "sender": sender}
+    result = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
+    message_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
+    mid = str(
+        result.get("messageId")
+        or result.get("message_id")
+        or message_obj.get("id")
+        or ""
+    ).strip()
+    if not mid:
+        return False, {"error": f"send missing messageId: {(out or err).strip()[:200]}", "sender": sender}
+    return True, {"messageId": mid, "sender": sender}
 
 
 def _home_has_unanswered_user_turn(jsonl_path: str) -> bool:
@@ -2070,6 +2307,7 @@ def scan_overlimit_subchats(
     bots: list[str], bot_chats_map: dict[str, list[dict[str, Any]]], *,
     now_ms: int, live: bool, snapshot: dict[str, Any] | None,
     working_ids: set[str], needs_human_ids: set[str], person_ids: set[str] | None = None, automation_ids: set[str] | None = None,
+    human_participated_chat_ids: set[str] | None = None,
     owner_entries: Any = None, session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None, session_db_path: str | None = None,
     closed_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -2093,7 +2331,7 @@ def scan_overlimit_subchats(
             if stats is None: continue
             path, size_bytes, compacts, idle_ms = stats
             if (size_bytes < OVERLIMIT_SUBCHAT_BYTES and compacts < OVERLIMIT_SUBCHAT_COMPACTS) or idle_ms < OVERLIMIT_SUBCHAT_IDLE_MS: continue
-            bucket = "owner_participated" if is_owner_participated_chat(bot, chat, bot_person_ids, automation_ids or set()) else ("open_item_idle" if cid_l in item_chat_ids else "active_subchat")
+            bucket = "owner_participated" if is_owner_participated_chat(bot, chat, bot_person_ids, automation_ids or set(), human_participated_chat_ids) else ("open_item_idle" if cid_l in item_chat_ids else "active_subchat")
             entry: dict[str, Any] = {"bot": bot, "chatId": cid[:8], "bucket": bucket, "sizeMB": round(size_bytes / 1048576.0, 2), "compacts": compacts, "idleMin": round(idle_ms / 60000.0, 1)}
             state = str(chat.get("state") or chat.get("status") or "").lower()
             gates = [
@@ -2148,7 +2386,15 @@ def execute_cleanup(
     orch_db_path: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
     session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None,
+    only_chats: set[str] | None = None,
+    only_phase: str | None = None,
+    time_scale: float = 1.0,
 ) -> dict[str, Any]:
+    allowed_chat_ids = {str(x).strip() for x in (only_chats or []) if str(x).strip()} if only_chats is not None else None
+    ts = validate_time_scale(bots=bots, only_chats=only_chats, only_phase=only_phase, time_scale=time_scale)
+    chats_only = only_phase == "chats" or allowed_chat_ids is not None
+    orphan_grace_h = ORPHAN_WAKE_GRACE_H * ts
+    replyable_grace_h = REPLYABLE_SETTLE_GRACE_H * ts
     run_env = env if env is not None else build_cron_env(strip_session_id=False)
     send_env = dict(run_env)
     send_env.pop("ORCA_AGENT_SESSION_ID", None)
@@ -2179,6 +2425,8 @@ def execute_cleanup(
         "refusedZombieCount": 0,
         "zombieDiagnostics": [],
         "zombieSettled": 0,
+        "zombieWakesSent": 0,
+        "zombieWakesFailed": 0,
         "homeAutoResets": [],
         "overlimitSubchats": [],
     }
@@ -2241,6 +2489,11 @@ def execute_cleanup(
                 raise RuntimeError(f"bot({b}) returned non-list chats/items")
             bot_chats_map[b] = chats_list
             bot_items_map[b] = items_list
+            if allowed_chat_ids is not None:
+                bot_chats_map[b] = [
+                    c for c in chats_list
+                    if isinstance(c, dict) and str(c.get("id") or "").strip() in allowed_chat_ids
+                ]
             for it in items_list:
                 if isinstance(it, dict) and is_open_item(it) and isinstance(it.get("number"), int):
                     all_open_item_numbers.add(it["number"])
@@ -2259,7 +2512,7 @@ def execute_cleanup(
 
     # Load cleanup state before Step 4 so persisted Owner facts protect chats from closing.
     state_obj: dict[str, Any] = {
-        "version": 1, "refused_chats": {}, "owner_participated_chats": {}
+        "version": 1, "refused_chats": {}, "owner_participated_chats": {}, "orphan_task_wakes": {}
     }
     state_warn = ""
     if state_file:
@@ -2267,6 +2520,12 @@ def execute_cleanup(
         if state_warn:
             summary["warnings"].append(state_warn)
     prev_owner_entries = state_obj.get("owner_participated_chats")
+    next_wakes: dict[str, dict[str, Any]] = {
+        str(cid): dict(entry)
+        for cid, entry in (state_obj.get("orphan_task_wakes") or {}).items()
+        if isinstance(entry, dict)
+    }
+    wake_sender_cache: dict[str, str] = {}
 
     try:
         with open(broadcast_state_file if broadcast_state_file is not None else resolve_broadcast_state_file(), "r", encoding="utf-8") as fh:
@@ -2277,12 +2536,12 @@ def execute_cleanup(
     b_state_chat_id = str(b_state.get("chatId") or "").strip()
     b_state_created_ms = int(b_state["createdAtMs"]) if _is_positive_number(b_state.get("createdAtMs")) else 0
     broadcast_meta, broadcast_fail_closed = load_broadcast_chat_metadata(bot_chats_map, session_db_path=session_db_path, profile_db_path=profile_db_path)
-    bot_initiated_chat_ids = load_bot_initiated_chat_ids(
+    bot_initiated_chat_ids, human_participated_chat_ids = load_chat_journal_participation(
         [c for cs in bot_chats_map.values() for c in (cs or []) if isinstance(c, dict)],
         session_db_path=session_db_path,
     )
 
-    # 4. Classify, settle >24h replyable zombies (skipping unreplyable/fenced retries), and close in batches of <=100
+    # 4. Classify, settle replyable zombies, cancel orphan fenced tasks, and close in batches of <=100
     blocker_snapshot = load_orchestration_blocker_snapshot(
         orch_db_path=orch_db_path, session_db_path=session_db_path, profile_db_path=profile_db_path
     )
@@ -2308,6 +2567,8 @@ def execute_cleanup(
             self_session_id=self_sid,
             broadcast_state_chat_id=b_state_chat_id, broadcast_state_created_ms=b_state_created_ms, broadcast_meta=broadcast_meta, broadcast_guard_fail_closed=broadcast_fail_closed,
             bot_initiated_chat_ids=bot_initiated_chat_ids,
+            human_participated_chat_ids=human_participated_chat_ids,
+            time_scale=ts,
         )
         close_ids: list[str] = []
         for cand in plan["candidates"]:
@@ -2315,7 +2576,59 @@ def execute_cleanup(
             age_h = float(cand.get("ageHours") or 0.0)
             blk = classify_zombie_blocker(cid, blocker_snapshot)
             cat = blk["category"]
-            if cat in ("virtual_handle_terminal_not_found", "orphan_blocked_task_fenced", "outbound_waiting_open_recipient", "decommissioned_bot_recipient"):
+            if cat == "orphan_blocked_task_fenced":
+                seen_diag_ids.add(cid)
+                task_ids = sorted({str(t).strip() for t in (blk.get("taskIds") or []) if str(t).strip()})
+                diag = {
+                    "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
+                    "category": cat, "activeDc": blk["activeDc"], "taskIds": task_ids,
+                }
+                prior = next_wakes.get(cid)
+                if int(blk.get("activeDc") or 0) != 0 or not task_ids:
+                    diag["action"] = "skip_retry"
+                elif isinstance(prior, dict) and (prior.get("messageId") or prior.get("status") in ("sent", "failed")):
+                    if prior.get("status") == "sent":
+                        diag["action"] = "already_woken"
+                        if prior.get("messageId"):
+                            diag["messageId"] = str(prior.get("messageId"))
+                    else:
+                        diag["action"] = "wake_failed_previously"
+                        if prior.get("error"):
+                            diag["errors"] = [str(prior.get("error"))]
+                elif age_h < orphan_grace_h:
+                    diag["action"] = "wait_2h"
+                elif not live:
+                    diag["action"] = "would-wake"
+                else:
+                    ok_w, wake_info = send_orphan_self_clean_wake(
+                        orca_bin, b, cid, task_ids, blk.get("taskRuns") or [],
+                        env=send_env, cmd_runner=cmd_runner, sender_cache=wake_sender_cache,
+                    )
+                    if ok_w:
+                        mid = str(wake_info.get("messageId") or "").strip()
+                        next_wakes[cid] = {
+                            "bot": b, "taskIds": task_ids, "status": "sent",
+                            "messageId": mid, "sender": str(wake_info.get("sender") or ""),
+                            "sentAt": now_ts_ms,
+                        }
+                        summary["zombieWakesSent"] += 1
+                        diag["action"] = "woken"
+                        diag["messageId"] = mid
+                        diag["sender"] = str(wake_info.get("sender") or "")
+                    else:
+                        err_msg = str(wake_info.get("error") or "wake send failed")
+                        next_wakes[cid] = {
+                            "bot": b, "taskIds": task_ids, "status": "failed",
+                            "attemptedAt": now_ts_ms, "error": err_msg,
+                        }
+                        summary["zombieWakesFailed"] += 1
+                        diag["action"] = "wake_failed"
+                        diag["errors"] = [err_msg]
+                        summary["ok"] = False
+                        summary["errors"].append(f"zombie_wake({b}:{cid[:8]}): {err_msg}")
+                zombie_diagnostics.append(diag)
+                continue
+            if cat in ("virtual_handle_terminal_not_found", "outbound_waiting_open_recipient", "decommissioned_bot_recipient"):
                 seen_diag_ids.add(cid)
                 zombie_diagnostics.append({
                     "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
@@ -2338,12 +2651,13 @@ def execute_cleanup(
                 caller_bid = _resolve_caller_bot_id(run_env, blocker_snapshot)
                 owner_names = sorted({str(o.get("toBotName") or o.get("toBotId") or "") for o in owners if o.get("toBotName") or o.get("toBotId")})
                 can_reply_here = (not owners) or (bool(caller_bid) and all(str(o.get("toBotId") or "") == caller_bid for o in owners))
+                task_ids = [str(t).strip() for t in (blk.get("taskIds") or []) if str(t).strip()]
                 diag: dict[str, Any] = {
                     "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
                     "category": cat, "replyableMsgIds": blk["replyableMsgIds"],
-                    "ownerBots": owner_names, "action": "wait_24h",
+                    "ownerBots": owner_names, "taskIds": task_ids, "action": "wait_2h",
                 }
-                if age_h >= 24.0:
+                if age_h >= replyable_grace_h:
                     if not can_reply_here:
                         diag["action"] = "needs_owner_bot_reply"
                     elif live:
@@ -2351,16 +2665,19 @@ def execute_cleanup(
                             orca_bin, blk["replyableMsgIds"], env=run_env, cmd_runner=cmd_runner
                         )
                         if ok_s:
-                            diag["action"] = "settled_and_close"
                             summary["zombieSettled"] += 1
-                            close_ids.append(cid)
+                            if task_ids:
+                                diag["action"] = "settled_tasks_remain"
+                            else:
+                                diag["action"] = "settled_and_close"
+                                close_ids.append(cid)
                         else:
                             diag["action"] = "settle_failed"
                             diag["errors"] = s_errs
                             summary["ok"] = False
                             summary["errors"].extend(f"zombie_settle({b}:{cid[:8]}): {e}" for e in s_errs)
                     else:
-                        diag["action"] = "would_settle_and_close"
+                        diag["action"] = "would_settle_tasks_remain" if task_ids else "would_settle_and_close"
                 zombie_diagnostics.append(diag)
                 continue
             close_ids.append(cid)
@@ -2395,7 +2712,28 @@ def execute_cleanup(
     next_owner = reconcile_owner_participated_chats(
         state_obj, summary["bots"], bot_chats_map, failed_bots, parsed_close[0]
     )
+    next_wakes = reconcile_orphan_task_wakes(
+        {"orphan_task_wakes": next_wakes},
+        summary["bots"],
+        bot_chats_map,
+        failed_bots,
+        parsed_close[0],
+        blocker_snapshot=blocker_snapshot,
+    )
+    if allowed_chat_ids is not None:
+        for state_key, dest in (
+            ("refused_chats", next_refused),
+            ("owner_participated_chats", next_owner),
+            ("orphan_task_wakes", next_wakes),
+        ):
+            prev = state_obj.get(state_key)
+            if isinstance(prev, dict):
+                for cid, entry in prev.items():
+                    cid_s = str(cid or "").strip()
+                    if cid_s and cid_s not in allowed_chat_ids and isinstance(entry, dict):
+                        dest.setdefault(cid_s, dict(entry))
     state_obj["owner_participated_chats"] = next_owner
+    state_obj["orphan_task_wakes"] = next_wakes
     refused_admission = summarize_refused_view(next_refused, now_ts_ms)
     summary["refusedZombies"] = refused_admission["zombies"]
     summary["refusedZombieCount"] = len(refused_admission["zombies"])
@@ -2404,6 +2742,8 @@ def execute_cleanup(
             info["refusedZombies"] = refused_admission["byBot"].get(b, [])
     chat_by_id = {str(c.get("id") or ""): c for cs in bot_chats_map.values() for c in cs if isinstance(c, dict)}
     for rcid, rentry in next_refused.items():
+        if allowed_chat_ids is not None and rcid not in allowed_chat_ids:
+            continue
         if rcid in seen_diag_ids or not isinstance(rentry, dict):
             continue
         blk = classify_zombie_blocker(rcid, blocker_snapshot)
@@ -2420,54 +2760,6 @@ def execute_cleanup(
             })
     summary["zombieDiagnostics"] = zombie_diagnostics
 
-    # 4c. Idle over-limit Home auto new-chat (>=4MB or >=1 compact, idle >=15m, safe gates)
-    home_now_ms = int(time.time() * 1000) if now_ms is None else now_ts_ms
-    home_resets, home_errs = plan_and_execute_home_auto_resets(
-        [b for b in bots if b not in failed_bots],
-        bot_chats_map,
-        now_ms=home_now_ms,
-        live=live,
-        orca_bin=orca_bin,
-        send_env=send_env,
-        working_ids=working_ids,
-        self_session_id=self_sid,
-        snapshot=blocker_snapshot,
-        needs_human_ids=needs_human_ids,
-        session_meta_resolver=session_meta_resolver,
-        session_db_path=session_db_path,
-        cmd_runner=cmd_runner,
-    )
-    summary["homeAutoResets"] = home_resets
-    for herr in home_errs:
-        summary["ok"] = False
-        summary["errors"].append(herr)
-
-    # 4c2. Over-limit subchat 0-Token pre-dump + bucketed telemetry (never closes chats)
-    summary["overlimitSubchats"] = scan_overlimit_subchats(
-        [b for b in bots if b not in failed_bots], bot_chats_map,
-        now_ms=now_ts_ms, live=live, snapshot=blocker_snapshot,
-        working_ids=working_ids, needs_human_ids=needs_human_ids,
-        person_ids=person_ids, automation_ids=automation_ids,
-        owner_entries=state_obj.get("owner_participated_chats"),
-        session_meta_resolver=session_meta_resolver, session_db_path=session_db_path, closed_ids=parsed_close[0],
-    )
-
-    # 4d. Idle worker safe release (retained/user_requested >=30m; overdue reclaimable >=2m; fail-closed gates)
-    worker_env = {k: v for k, v in run_env.items() if k not in WORKER_STRIP_ENV}
-    bot_chats_all, bot_chats_err = None, ""
-    if not failed_bots and isinstance(blocker_snapshot, dict) and blocker_snapshot.get("ok") is True:
-        try: bot_chats_all = collect_all_bot_chats(orca_bin, worker_env, cmd_runner)
-        except Exception as exc: bot_chats_err = "bot_chats_all: " + str(exc)
-    else: bot_chats_err = "bot_chats_all_skipped: failed_bots or snapshot incomplete"
-    enabled_auto_sessions = set(targeted_auto_chat_ids) | set(automation_ids) | {v.strip() for auto in (automations_for_cleanup or []) if isinstance(auto, dict) and auto.get("enabled") is True for v in re.findall(r'"sessionId"\s*:\s*"([^"]+)"', json.dumps(auto)) if v.strip()}
-    summary["workerReap"] = cleanup_idle_workers_once(orca_bin, live=live, env=worker_env, snapshot=blocker_snapshot, bot_chat_ids=(set(bot_chats_all["chat_map"]) | set(bot_chats_all.get("home_ids") or [])) if isinstance(bot_chats_all, dict) else (set(chat_by_id) | {cid for cid, c in chat_by_id.items() if c.get("home") is True}), automation_ids=enabled_auto_sessions, now_ms=now_ts_ms, cmd_runner=cmd_runner)
-    for werr in summary["workerReap"]["errors"]: summary["ok"] = False; summary["errors"].append(f"worker_reap: {werr}")
-    # 4e. Cleanup direct chat-scratch subdirectories (positive whitelist + dual threshold; dry-run by default)
-    summary["chatScratch"] = cleanup_chat_scratch_once(live=live, snapshot=blocker_snapshot, bot_chats=bot_chats_all, bot_chats_error=bot_chats_err, scratch_days=scratch_days, now_ms=now_ts_ms, working_ids=working_ids, person_ids=person_ids, needs_human_ids=needs_human_ids, automation_ids=enabled_auto_sessions)
-    for cerr in summary["chatScratch"]["errors"]: summary["ok"] = False; summary["errors"].append(f"chat_scratch: {cerr}")
-    for cwarn in summary["chatScratch"]["warnings"]: summary["warnings"].append(f"chat_scratch: {cwarn}")
-
-    # 5. Clean up expired disabled --once automations (hard whitelist + grace + active-run gates)
     registry_path = (
         stage2_registry_file if stage2_registry_file is not None else resolve_stage2_registry_file()
     )
@@ -2482,16 +2774,66 @@ def execute_cleanup(
         "warnings": [],
         "errors": [],
     }
-    if automations_for_cleanup is not None:
-        auto_cleanup = cleanup_expired_once_automations(
-            automations_for_cleanup,
-            orca_bin=orca_bin,
-            now_ms=now_ts_ms,
+    if not chats_only:
+        # 4c. Idle over-limit Home auto new-chat (>=4MB or >=1 compact, idle >=15m, safe gates)
+        home_now_ms = int(time.time() * 1000) if now_ms is None else now_ts_ms
+        home_resets, home_errs = plan_and_execute_home_auto_resets(
+            [b for b in bots if b not in failed_bots],
+            bot_chats_map,
+            now_ms=home_now_ms,
             live=live,
-            registry_file=registry_path,
-            env=run_env,
+            orca_bin=orca_bin,
+            send_env=send_env,
+            working_ids=working_ids,
+            self_session_id=self_sid,
+            snapshot=blocker_snapshot,
+            needs_human_ids=needs_human_ids,
+            session_meta_resolver=session_meta_resolver,
+            session_db_path=session_db_path,
             cmd_runner=cmd_runner,
         )
+        summary["homeAutoResets"] = home_resets
+        for herr in home_errs:
+            summary["ok"] = False
+            summary["errors"].append(herr)
+
+        # 4c2. Over-limit subchat 0-Token pre-dump + bucketed telemetry (never closes chats)
+        summary["overlimitSubchats"] = scan_overlimit_subchats(
+            [b for b in bots if b not in failed_bots], bot_chats_map,
+            now_ms=now_ts_ms, live=live, snapshot=blocker_snapshot,
+            working_ids=working_ids, needs_human_ids=needs_human_ids,
+            person_ids=person_ids, automation_ids=automation_ids,
+            human_participated_chat_ids=human_participated_chat_ids,
+            owner_entries=state_obj.get("owner_participated_chats"),
+            session_meta_resolver=session_meta_resolver, session_db_path=session_db_path, closed_ids=parsed_close[0],
+        )
+
+        # 4d. Idle worker safe release (retained/user_requested >=30m; overdue reclaimable >=2m; fail-closed gates)
+        worker_env = {k: v for k, v in run_env.items() if k not in WORKER_STRIP_ENV}
+        bot_chats_all, bot_chats_err = None, ""
+        if not failed_bots and isinstance(blocker_snapshot, dict) and blocker_snapshot.get("ok") is True:
+            try: bot_chats_all = collect_all_bot_chats(orca_bin, worker_env, cmd_runner)
+            except Exception as exc: bot_chats_err = "bot_chats_all: " + str(exc)
+        else: bot_chats_err = "bot_chats_all_skipped: failed_bots or snapshot incomplete"
+        enabled_auto_sessions = set(targeted_auto_chat_ids) | set(automation_ids) | {v.strip() for auto in (automations_for_cleanup or []) if isinstance(auto, dict) and auto.get("enabled") is True for v in re.findall(r'"sessionId"\s*:\s*"([^"]+)"', json.dumps(auto)) if v.strip()}
+        summary["workerReap"] = cleanup_idle_workers_once(orca_bin, live=live, env=worker_env, snapshot=blocker_snapshot, bot_chat_ids=(set(bot_chats_all["chat_map"]) | set(bot_chats_all.get("home_ids") or [])) if isinstance(bot_chats_all, dict) else (set(chat_by_id) | {cid for cid, c in chat_by_id.items() if c.get("home") is True}), automation_ids=enabled_auto_sessions, now_ms=now_ts_ms, cmd_runner=cmd_runner)
+        for werr in summary["workerReap"]["errors"]: summary["ok"] = False; summary["errors"].append(f"worker_reap: {werr}")
+        # 4e. Cleanup direct chat-scratch subdirectories (positive whitelist + dual threshold; dry-run by default)
+        summary["chatScratch"] = cleanup_chat_scratch_once(live=live, snapshot=blocker_snapshot, bot_chats=bot_chats_all, bot_chats_error=bot_chats_err, scratch_days=scratch_days, now_ms=now_ts_ms, working_ids=working_ids, person_ids=person_ids, needs_human_ids=needs_human_ids, automation_ids=enabled_auto_sessions)
+        for cerr in summary["chatScratch"]["errors"]: summary["ok"] = False; summary["errors"].append(f"chat_scratch: {cerr}")
+        for cwarn in summary["chatScratch"]["warnings"]: summary["warnings"].append(f"chat_scratch: {cwarn}")
+
+        # 5. Clean up expired disabled --once automations (hard whitelist + grace + active-run gates)
+        if automations_for_cleanup is not None:
+            auto_cleanup = cleanup_expired_once_automations(
+                automations_for_cleanup,
+                orca_bin=orca_bin,
+                now_ms=now_ts_ms,
+                live=live,
+                registry_file=registry_path,
+                env=run_env,
+                cmd_runner=cmd_runner,
+            )
     summary["automationsScanned"] = int(auto_cleanup["scanned"])
     summary["automationsCandidates"] = len(auto_cleanup["candidates"])
     summary["automationsRemoved"] = len(auto_cleanup["removed"])
@@ -2509,6 +2851,7 @@ def execute_cleanup(
     if live and state_file:
         state_obj["refused_chats"] = next_refused
         state_obj["owner_participated_chats"] = next_owner
+        state_obj["orphan_task_wakes"] = next_wakes
         state_obj["version"] = 1
         state_obj["updated_at"] = now_str
         state_obj.pop("long_session_reminders", None)
@@ -2595,15 +2938,24 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
             cat = str(zd.get("category") or "unknown")
             by_cat[cat] = by_cat.get(cat, 0) + 1
         cat_str = " ".join(f"{k}={v}" for k, v in sorted(by_cat.items()))
-        parts.append(f"  - zombie_diagnostics: total={len(z_diags)} settled={summary.get('zombieSettled', 0)} {cat_str}")
+        parts.append(
+            f"  - zombie_diagnostics: total={len(z_diags)} settled={summary.get('zombieSettled', 0)} "
+            f"wakes_sent={summary.get('zombieWakesSent', 0)} wakes_failed={summary.get('zombieWakesFailed', 0)} {cat_str}"
+        )
         for zd in z_diags:
             extra_bits = []
+            if zd.get("messageId"):
+                extra_bits.append("msg=" + str(zd["messageId"]))
+            if zd.get("sender"):
+                extra_bits.append("sender=" + str(zd["sender"]))
             if zd.get("replyableMsgIds"):
                 extra_bits.append("msgs=" + ",".join(zd["replyableMsgIds"]))
             if zd.get("virtualReqs"):
                 extra_bits.append("virtual=" + ",".join(f"{x['messageId']}({x['fromHandle']})" for x in zd["virtualReqs"]))
             if zd.get("taskIds"):
                 extra_bits.append("tasks=" + ",".join(zd["taskIds"]))
+            if zd.get("errors"):
+                extra_bits.append("errors=" + " | ".join(str(e) for e in zd["errors"]))
             parts.append(
                 f"      ZOMBIE [{zd.get('category')}:{zd.get('action')}] {zd.get('bot')}:{str(zd.get('id') or '')[:8]} "
                 f"({zd.get('ageHours')}h) {' '.join(extra_bits)}"
@@ -2697,9 +3049,21 @@ def main() -> int:
     parser.add_argument("--broadcast-state-file", default=None, help="Hourly broadcast state JSON path")
     parser.add_argument("--verbose", action="store_true", help="Include protected chat/automation breakdown")
     parser.add_argument("--scratch-days", type=float, default=7.0, help="Days threshold for chat-scratch cleanup (default 7.0)")
+    parser.add_argument("--only-chats", nargs="+", default=None, help="Isolation: restrict scanned/acted chats to these chat IDs")
+    parser.add_argument("--only-phase", choices=["chats"], default=None, help="Isolation: run only the chat cleanup phase")
+    parser.add_argument("--time-scale", type=float, default=1.0, help="Test-only time threshold scale (requires --bots 测试员 and explicit non-empty --only-chats)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
     if not (args.scratch_days > 0): parser.error("--scratch-days must be > 0")
+    try:
+        validate_time_scale(
+            bots=args.bots,
+            only_chats=args.only_chats,
+            only_phase=args.only_phase,
+            time_scale=args.time_scale,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     live = bool(args.live)
     env = build_cron_env(strip_session_id=False)
@@ -2727,6 +3091,9 @@ def main() -> int:
                 state_file=args.state_file,
                 stage2_registry_file=args.stage2_registry_file,
                 broadcast_state_file=args.broadcast_state_file,
+                only_chats=set(args.only_chats) if args.only_chats else None,
+                only_phase=args.only_phase,
+                time_scale=args.time_scale,
             )
         except Exception as exc:
             now_str = dt.datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M:%S")
