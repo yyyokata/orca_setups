@@ -120,14 +120,14 @@ DAILY_REVIEW_TITLE_MARKER = "每日全天效率与质量复盘"
 BROADCAST_MIN_PROTECT_MS = 2 * 60 * 60 * 1000
 BROADCAST_UNREAD_MAX_PROTECT_MS = 6 * 60 * 60 * 1000
 REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> zombie classification / auto-settle
-REPLYABLE_SETTLE_GRACE_H = 2.0           # replyable zombie auto-settle grace (hours)
 ORPHAN_WAKE_GRACE_H = 2.0                # orphan blocked task self-clean wake grace (hours, idle)
+MAIL_SETTLE_GRACE_H = 2.0                # mail self-clean wake target idle/grace (hours, scaled)
+MAIL_FENCED_CLOSED_NOTE = "目标已关受 Orca `consumer_fenced` 锁定，需 UI 手动关闭"
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 HOME_AUTO_RESET_BYTES = 4 * 1024 * 1024
 HOME_AUTO_RESET_COMPACTS = 1
 HOME_AUTO_RESET_IDLE_MS = 15 * 60 * 1000
 OVERLIMIT_SUBCHAT_BYTES, OVERLIMIT_SUBCHAT_COMPACTS, OVERLIMIT_SUBCHAT_IDLE_MS = 5 * 1024 * 1024, 2, 30 * 60 * 1000
-ZOMBIE_SETTLE_BODY = "超2h无活动且无在途Worker，自动归档销账"
 CLOSE_BATCH_SIZE = 100
 TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
     {
@@ -1174,7 +1174,7 @@ def close_chats_batched(
 
 
 def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
-    empty = {"version": 1, "refused_chats": {}, "owner_participated_chats": {}, "orphan_task_wakes": {}}
+    empty = {"version": 1, "refused_chats": {}, "owner_participated_chats": {}, "orphan_task_wakes": {}, "mail_settle_wakes": {}}
     if not path or not os.path.exists(path):
         return empty, ""
     try:
@@ -1182,19 +1182,12 @@ def load_cleanup_state(path: str | None) -> tuple[dict[str, Any], str]:
             data = json.load(fh)
         if not isinstance(data, dict):
             raise ValueError("state root is not a JSON object")
-        refused = data.get("refused_chats")
-        if refused is not None and not isinstance(refused, dict):
-            raise ValueError("refused_chats is not an object")
-        owners = data.get("owner_participated_chats")
-        if owners is not None and not isinstance(owners, dict):
-            raise ValueError("owner_participated_chats is not an object")
-        wakes = data.get("orphan_task_wakes")
-        if wakes is not None and not isinstance(wakes, dict):
-            raise ValueError("orphan_task_wakes is not an object")
+        for key in ("refused_chats", "owner_participated_chats", "orphan_task_wakes", "mail_settle_wakes"):
+            val = data.get(key)
+            if val is not None and not isinstance(val, dict):
+                raise ValueError(f"{key} is not an object")
+            data[key] = dict(val or {})
         data["version"] = 1
-        data["refused_chats"] = dict(refused or {})
-        data["owner_participated_chats"] = dict(owners or {})
-        data["orphan_task_wakes"] = dict(wakes or {})
         return data, ""
     except Exception as exc:
         return empty, f"cleanup_state_corrupt: {path}: {exc}"
@@ -1346,19 +1339,37 @@ def reconcile_orphan_task_wakes(
     failed_bots: set[str],
     closed_ids: set[str],
     blocker_snapshot: dict[str, Any] | None = None,
+    *,
+    state_key: str = "orphan_task_wakes",
 ) -> dict[str, dict[str, Any]]:
     """Keep one wake marker per unresolved episode; evict closed/absent/clear chats."""
-    prev_raw = (state or {}).get("orphan_task_wakes") if isinstance(state, dict) else None
-    kept = _carry_live_state_entries(
-        prev_raw, bot_plans, bot_chats_map, failed_bots, closed_ids
-    )
+    prev_raw = (state or {}).get(state_key) if isinstance(state, dict) else None
+    if state_key == "mail_settle_wakes" and isinstance(prev_raw, dict):
+        prev_raw = {k: ({**v, "bot": str(v.get("targetBot") or "")} if isinstance(v, dict) else v) for k, v in prev_raw.items()}
+    kept = _carry_live_state_entries(prev_raw, bot_plans, bot_chats_map, failed_bots, closed_ids)
     if isinstance(blocker_snapshot, dict):
+        open_mids = {str(q.get("mid") or "").strip() for q in (blocker_snapshot.get("openReqs") or []) if isinstance(q, dict)}
         for cid in list(kept):
-            bot = str((kept.get(cid) or {}).get("bot") or "")
-            if bot in failed_bots or bot not in (bot_plans or {}):
-                continue
-            if classify_zombie_blocker(cid, blocker_snapshot)["category"] == "clear":
-                kept.pop(cid, None)
+            entry = kept.get(cid) or {}
+            bot = str(entry.get("bot") or "")
+            if state_key != "mail_settle_wakes" and (bot in failed_bots or bot not in (bot_plans or {})): continue
+            mids = [str(m).strip() for m in (entry.get("msgIds") or []) if str(m).strip()]
+            own_open = state_key == "mail_settle_wakes" and str(entry.get("messageId") or "").strip() in open_mids
+            if not own_open:
+                if mids and not any(m in open_mids for m in mids):
+                    kept.pop(cid, None); continue
+                sources = [s for s in (entry.get("sources") or []) if isinstance(s, dict)]
+                alive = False
+                for src in sources:
+                    sb, sc = str(src.get("bot") or ""), str(src.get("chatId") or "").strip()
+                    chats = (bot_chats_map or {}).get(sb)
+                    if sc and sc not in closed_ids and (sb in failed_bots or sb not in (bot_plans or {}) or not isinstance(chats, list) or sc in {str(c.get("id") or "") for c in chats if isinstance(c, dict) and not c.get("closed")}):
+                        alive = True; break
+                if sources and not alive:
+                    kept.pop(cid, None); continue
+            if classify_zombie_blocker(cid, blocker_snapshot)["category"] == "clear": kept.pop(cid, None)
+    if state_key == "mail_settle_wakes":
+        for entry in kept.values(): entry.pop("bot", None)
     return kept
 
 
@@ -1680,10 +1691,19 @@ def _recipient_confirmed_closed(to_handle: str, tsid: str, snapshot: dict[str, A
     return False
 
 
+def _snapshot_session_title(snapshot: dict[str, Any], sid: str) -> str:
+    rows = snapshot.get("sessions") if isinstance(snapshot, dict) and isinstance(snapshot.get("sessions"), dict) else {}
+    for key, row in rows.items():
+        if str(key or "").strip().lower() == str(sid or "").strip().lower():
+            return str(row.get("conv") or "") if isinstance(row, dict) else ""
+    return ""
+
+
 def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """Classify a chat's close blockers into canonical categories using global DB positive evidence."""
+    empty = {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "inboundOpenReqs": [], "outboundOpenReqs": [], "fencedClosedReqs": [], "taskIds": [], "taskRuns": []}
     if not isinstance(snapshot, dict):
-        return {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "outboundOpenReqs": [], "taskIds": [], "taskRuns": []}
+        return empty
     cid, live, r2c = str(chat_id or "").strip().lower(), snapshot.get("liveSessions") or {}, snapshot.get("runToCoord") or {}
     active_bots = snapshot.get("activeBotIds") if isinstance(snapshot.get("activeBotIds"), dict) else {}
     paused_bots = {str(x).strip() for x in (snapshot.get("pausedBotIds") or []) if str(x).strip()}
@@ -1699,7 +1719,10 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
             "coordinatorHandle": str(t.get("h") or "").strip(),
         })
     tasks = [row["id"] for row in task_runs if row["id"]]
-    replyable_msgs, replyable_owners, decomm_reqs, virtual_reqs, outbound_open = [], [], [], [], []
+    replyable_msgs, replyable_owners, decomm_reqs, virtual_reqs = [], [], [], []
+    inbound_reqs, outbound_open, fenced_closed = [], [], []
+    sessions = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), dict) else {}
+    session_ids = {str(k or "").strip().lower() for k in sessions}
     for q in snapshot.get("openReqs") or []:
         fh, th, mid = str(q.get("mf") or q.get("rf") or ""), str(q.get("mt") or ""), str(q.get("mid") or "")
         fsid, tsid = _handle_to_sid(fh, r2c), _handle_to_sid(th, r2c)
@@ -1713,64 +1736,35 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
             decomm_reqs.append({"messageId": mid, "toBotId": tbi, "toBotName": to_bot_name or "unknown"})
             continue
         if tsid == cid:
-            if q.get("mread") in (1, "1", True):
-                continue
-            if fsid and fsid in live:
+            # mread=1 still leaves open_bot_requests blocking the sender; the recipient cid owns legal reply permission.
+            hlow = fh.strip().lower()
+            rid = hlow[4:] if hlow.startswith("run:") else ""
+            sender_known = bool(fsid and (fsid in live or fsid in session_ids)) or bool(rid and (rid in r2c or rid in (snapshot.get("detachedRuns") or {})))
+            if sender_known:
+                inbound_reqs.append({
+                    "messageId": mid, "fromHandle": fh, "fromSessionId": fsid,
+                    "fromTitle": _snapshot_session_title(snapshot, fsid),
+                    "toHandle": th, "toBotId": tbi, "toBotName": to_bot_name,
+                })
                 replyable_msgs.append(mid)
                 if tbi: replyable_owners.append({"messageId": mid, "toBotId": tbi, "toBotName": to_bot_name})
-            else: virtual_reqs.append({"messageId": mid, "fromHandle": fh})
-        else:  # outbound (fsid == cid): only settle with positive global DB proof that recipient is closed/detached
+            else:
+                virtual_reqs.append({"messageId": mid, "fromHandle": fh})
+        else:
+            req_info = {"messageId": mid, "toHandle": th, "toSessionId": tsid, "toBotId": tbi, "toBotName": to_bot_name}
             if _recipient_confirmed_closed(th, tsid, snapshot):
-                replyable_msgs.append(mid)
-                if tbi: replyable_owners.append({"messageId": mid, "toBotId": tbi, "toBotName": to_bot_name})
-            else: outbound_open.append({"messageId": mid, "toHandle": th})
+                fenced_closed.append(req_info)
+            else:
+                outbound_open.append(req_info)
     if active_dc > 0: cat = "active_worker"
     elif virtual_reqs: cat = "virtual_handle_terminal_not_found"
     elif decomm_reqs: cat = "decommissioned_bot_recipient"
+    elif inbound_reqs: cat = "inbound_open_request_unreplied"
     elif outbound_open: cat = "outbound_waiting_open_recipient"
-    elif replyable_msgs: cat = "open_bot_request_replyable"
+    elif fenced_closed: cat = "outbound_closed_recipient_fenced"
     elif tasks: cat = "orphan_blocked_task_fenced"
     else: cat = "clear"
-    return {"category": cat, "activeDc": active_dc, "replyableMsgIds": replyable_msgs, "replyableOwners": replyable_owners, "decommissionedReqs": decomm_reqs, "virtualReqs": virtual_reqs, "outboundOpenReqs": outbound_open, "taskIds": tasks, "taskRuns": task_runs}
-
-
-def _resolve_caller_bot_id(env: dict[str, str], snapshot: dict[str, Any] | None) -> str:
-    """Identify the real caller bot ID from existing session env (never spoofs any handle)."""
-    sid = str(env.get("ORCA_AGENT_SESSION_ID") or env.get("ORCA_SESSION_ID") or "").strip().lower()
-    if not sid or not isinstance(snapshot, dict): return ""
-    ldir = str((snapshot.get("launchDirs") or {}).get(sid) or "")
-    bj = os.path.join(ldir, "bot.json") if ldir else ""
-    if bj and os.path.isfile(bj):
-        try:
-            with open(bj, encoding="utf-8") as fh:
-                return str(json.load(fh).get("id") or "").strip()
-        except Exception: pass
-    return ""
-
-
-def settle_replyable_requests(orca_bin: str, msg_ids: list[str], *, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default) -> tuple[bool, list[str]]:
-    """Reply to legitimately replyable zombie requests using the ambient caller identity (never spoofed)."""
-    errors: list[str] = []
-    for raw_mid in msg_ids:
-        mid = str(raw_mid or "").strip()
-        if not mid:
-            errors.append("empty message id")
-            continue
-        try:
-            rc, out, err = cmd_runner([orca_bin, "orchestration", "reply", "--id", mid, "--body", ZOMBIE_SETTLE_BODY, "--json"], timeout=30, env=env)
-        except Exception as exc:
-            errors.append(f"{mid}: exception {exc}")
-            continue
-        if rc != 0:
-            errors.append(f"{mid}: rc={rc} {(err or out).strip()[:200]}")
-            continue
-        try:
-            parsed = json.loads(out) if out and out.strip() else {}
-            if isinstance(parsed, dict) and parsed.get("ok") is False:
-                errors.append(f"{mid}: ok=false {out.strip()[:200]}")
-        except Exception:
-            pass
-    return (len(errors) == 0), errors
+    return {"category": cat, "activeDc": active_dc, "replyableMsgIds": replyable_msgs, "replyableOwners": replyable_owners, "decommissionedReqs": decomm_reqs, "virtualReqs": virtual_reqs, "inboundOpenReqs": inbound_reqs, "outboundOpenReqs": outbound_open, "fencedClosedReqs": fenced_closed, "taskIds": tasks, "taskRuns": task_runs}
 
 
 def validate_time_scale(
@@ -1849,6 +1843,73 @@ def _orphan_wake_body(task_ids: list[str], task_runs: list[dict[str, Any]] | Non
     return "\n".join(lines)
 
 
+def _mail_wake_body(messages: list[dict[str, Any]]) -> str:
+    lines = ["[自动清理] 本对话存在未销账阻塞 mail，请收件会话核实后自行处理："]
+    for msg in messages:
+        if not isinstance(msg, dict): continue
+        mid = str(msg.get("messageId") or "").strip()
+        if not mid: continue
+        sid = str(msg.get("sourceSessionId") or msg.get("sourceHandle") or "").strip()
+        title = str(msg.get("sourceTitle") or "").strip()
+        pipeline = ([f"源会话 {sid}"] if sid else []) + ([f"标题 {title}"] if title else [])
+        lines.append(f"- 阻塞 messageId={mid}" + (f" ({'; '.join(pipeline)})" if pipeline else ""))
+    lines.extend([
+        "处理方式：请使用本会话自身的合法权限回复原消息销账：",
+        "1. 原任务已完结/无须继续：`orca orchestration reply --id <msg_id> --body '任务已完结，补回执销账' --json`；",
+        "2. 仍在等待外部依赖：回复原消息当前等待原因，例如 `orca orchestration reply --id <msg_id> --body '<当前等待原因>' --json`；",
+        "3. 处理完毕后务必同时回复本唤醒消息销账（避免新僵尸锁）：`orca orchestration reply --id <本条消息ID> --body '已处理' --json`。",
+        "若本会话无权处理，请如实回报，不要绕过权限；原消息销账后下一轮清理会自然回收本对话。",
+    ])
+    return "\n".join(lines)
+
+
+def _mail_wake_target_gate(
+    target_chat_id: str, target_bot_id: str, snapshot: dict[str, Any] | None, *,
+    allowed_chat_ids: set[str] | None, bot_chats_map: dict[str, list[dict[str, Any]]],
+    sender_home_chat_id: str, working_ids: set[str], targeted_ids: set[str],
+    person_ids: set[str], automation_ids: set[str], human_ids: set[str],
+    owner_entries: Any, now_ms: int, time_scale: float,
+) -> tuple[str, str, str]:
+    """Return (action, reason, target_bot_name); empty action means target is admissible."""
+    tid, bid = str(target_chat_id or "").strip(), str(target_bot_id or "").strip()
+    if not tid: return "skip_unsafe_target", "target_session_missing", ""
+    if allowed_chat_ids is not None and tid not in allowed_chat_ids: return "skip_unsafe_target", "target_out_of_scope", ""
+    if not isinstance(snapshot, dict): return "skip_unsafe_target", "snapshot_unavailable", ""
+    active = snapshot.get("activeBotIds") if isinstance(snapshot.get("activeBotIds"), dict) else {}
+    paused = {str(x).strip() for x in (snapshot.get("pausedBotIds") or []) if str(x).strip()}
+    if not bid or bid not in active: return "skip_unsafe_target", "target_bot_unknown_or_inactive", ""
+    if bid in paused: return "skip_unsafe_target", "target_bot_paused", ""
+    bot_name = str(active.get(bid) or "").strip()
+    if not bot_name: return "skip_unsafe_target", "target_bot_name_missing", ""
+    if not sender_home_chat_id: return "skip_unsafe_target", "sender_home_unavailable", bot_name
+    if tid == sender_home_chat_id: return "skip_unsafe_target", "target_is_sender_home", bot_name
+    chat, owner_bot, home_ids = None, "", set()
+    for ob, ocs in (bot_chats_map or {}).items():
+        for oc in ocs or []:
+            if not isinstance(oc, dict): continue
+            ocid = str(oc.get("id") or "").strip()
+            if ocid == tid: chat, owner_bot = oc, ob
+            if oc.get("home") is True and ocid: home_ids.add(ocid)
+    if not isinstance(chat, dict): return "skip_unsafe_target", "target_chat_not_found", bot_name
+    if owner_bot != bot_name: return "skip_unsafe_target", "target_bot_mismatch", bot_name
+    if chat.get("closed") is True: return "skip_unsafe_target", "target_chat_closed", bot_name
+    if chat.get("home") is True or tid in home_ids: return "skip_unsafe_target", "target_is_home", bot_name
+    tlow = tid.lower()
+    if tid in (targeted_ids or set()): return "wait_recipient_idle", "target_automation_target", bot_name
+    if tlow in {str(x).strip().lower() for x in (working_ids or set())}: return "wait_recipient_idle", "target_working", bot_name
+    if sum(int(x.get("n") or 0) for x in (snapshot.get("activeDc") or []) if isinstance(x, dict) and str(x.get("c") or "").strip().lower() == tlow) > 0: return "wait_recipient_idle", "target_active_dc", bot_name
+    if tlow in {str(k or "").strip().lower() for k in (snapshot.get("openTurnSessions") or {})}: return "wait_recipient_idle", "target_open_turn", bot_name
+    if any(isinstance(ctx, dict) and str(ctx.get("status") or "").strip() in ("pending", "dispatched") and str(ctx.get("assignee_orca_session_id") or "").strip().lower() == tlow for ctx in (snapshot.get("contexts") or {}).values()): return "wait_recipient_idle", "target_active_worker", bot_name
+    raw = chat.get("lastActivityAt")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool) or raw <= 0: return "skip_unsafe_target", "target_metadata_invalid", bot_name
+    age_ms = int(now_ms) - int(raw)
+    ts = float(time_scale) if time_scale and time_scale > 0 else 1.0
+    if age_ms < int(MAIL_SETTLE_GRACE_H * 3600000 * ts): return "wait_recipient_idle", "target_idle_under_2h", bot_name
+    target_person = _merge_open_owner_person_ids(bot_name, (bot_chats_map or {}).get(bot_name) or [], person_ids, owner_entries)
+    if is_owner_participated_chat(bot_name, chat, target_person, automation_ids, human_ids) and age_ms < int(OWNER_CHAT_IDLE_MS * ts): return "wait_recipient_idle", "target_owner_participated_under_6h", bot_name
+    return "", "", bot_name
+
+
 def send_orphan_self_clean_wake(
     orca_bin: str,
     bot: str,
@@ -1856,6 +1917,8 @@ def send_orphan_self_clean_wake(
     task_ids: list[str],
     task_runs: list[dict[str, Any]] | None,
     *,
+    subject: str | None = None,
+    body: str | None = None,
     env: dict[str, str],
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
     sender_cache: dict[str, str] | None = None,
@@ -1890,8 +1953,10 @@ def send_orphan_self_clean_wake(
     ):
         wake_env.pop(key, None)
     wake_env["ORCA_AGENT_SESSION_ID"] = sender_chat
-    body = _orphan_wake_body(task_ids, task_runs)
-    subject = "[自动清理] 遗留 task 待源会话自清"
+    if body is None:
+        body = _orphan_wake_body(task_ids, task_runs)
+    if subject is None:
+        subject = "[自动清理] 遗留 task 待源会话自清"
     try:
         rc, out, err = cmd_runner(
             [orca_bin, "orchestration", "send",
@@ -2396,7 +2461,6 @@ def execute_cleanup(
     ts = validate_time_scale(bots=bots, only_chats=only_chats, only_phase=only_phase, time_scale=time_scale)
     chats_only = only_phase == "chats" or allowed_chat_ids is not None
     orphan_grace_h = ORPHAN_WAKE_GRACE_H * ts
-    replyable_grace_h = REPLYABLE_SETTLE_GRACE_H * ts
     run_env = env if env is not None else build_cron_env(strip_session_id=False)
     send_env = dict(run_env)
     send_env.pop("ORCA_AGENT_SESSION_ID", None)
@@ -2471,6 +2535,7 @@ def execute_cleanup(
 
     # 3. Collect chats & items for all bots first (fail-safe per bot & global open item numbers)
     bot_chats_map: dict[str, list[dict[str, Any]]] = {}
+    all_bot_chats_map: dict[str, list[dict[str, Any]]] = {}
     bot_items_map: dict[str, list[dict[str, Any]]] = {}
     failed_bots: set[str] = set()
     all_open_item_numbers: set[int] = set()
@@ -2489,6 +2554,7 @@ def execute_cleanup(
             items_list = items_res.get("items")
             if not isinstance(chats_list, list) or not isinstance(items_list, list):
                 raise RuntimeError(f"bot({b}) returned non-list chats/items")
+            all_bot_chats_map[b] = chats_list
             bot_chats_map[b] = chats_list
             bot_items_map[b] = items_list
             if allowed_chat_ids is not None:
@@ -2514,7 +2580,7 @@ def execute_cleanup(
 
     # Load cleanup state before Step 4 so persisted Owner facts protect chats from closing.
     state_obj: dict[str, Any] = {
-        "version": 1, "refused_chats": {}, "owner_participated_chats": {}, "orphan_task_wakes": {}
+        "version": 1, "refused_chats": {}, "owner_participated_chats": {}, "orphan_task_wakes": {}, "mail_settle_wakes": {}
     }
     state_warn = ""
     if state_file:
@@ -2527,7 +2593,12 @@ def execute_cleanup(
         for cid, entry in (state_obj.get("orphan_task_wakes") or {}).items()
         if isinstance(entry, dict)
     }
-    wake_sender_cache: dict[str, str] = {}
+    next_mail: dict[str, dict[str, Any]] = {
+        str(cid): dict(entry)
+        for cid, entry in (state_obj.get("mail_settle_wakes") or {}).items()
+        if isinstance(entry, dict)
+    }
+    wake_sender_cache: dict[str, Any] = {}
 
     try:
         with open(broadcast_state_file if broadcast_state_file is not None else resolve_broadcast_state_file(), "r", encoding="utf-8") as fh:
@@ -2548,6 +2619,7 @@ def execute_cleanup(
         orch_db_path=orch_db_path, session_db_path=session_db_path, profile_db_path=profile_db_path
     )
     zombie_diagnostics: list[dict[str, Any]] = []
+    pending_mail: list[dict[str, Any]] = []
     seen_diag_ids: set[str] = set()
     for b in bots:
         if b in failed_bots:
@@ -2630,7 +2702,17 @@ def execute_cleanup(
                         summary["errors"].append(f"zombie_wake({b}:{cid[:8]}): {err_msg}")
                 zombie_diagnostics.append(diag)
                 continue
-            if cat in ("virtual_handle_terminal_not_found", "outbound_waiting_open_recipient", "decommissioned_bot_recipient"):
+            if cat == "outbound_closed_recipient_fenced":
+                seen_diag_ids.add(cid)
+                zombie_diagnostics.append({"bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""), "category": cat, "action": "skip_fenced_closed_recipient", "fencedClosedReqs": blk.get("fencedClosedReqs") or [], "outboundOpenReqs": blk.get("outboundOpenReqs") or [], "taskIds": blk.get("taskIds") or [], "note": MAIL_FENCED_CLOSED_NOTE})
+                continue
+            if cat in ("inbound_open_request_unreplied", "outbound_waiting_open_recipient"):
+                seen_diag_ids.add(cid)
+                diag = {"bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""), "category": cat, "activeDc": blk["activeDc"], "inboundOpenReqs": blk.get("inboundOpenReqs") or [], "outboundOpenReqs": blk.get("outboundOpenReqs") or [], "fencedClosedReqs": blk.get("fencedClosedReqs") or [], "replyableMsgIds": blk.get("replyableMsgIds") or [], "taskIds": blk.get("taskIds") or []}
+                if diag["fencedClosedReqs"]: diag["note"] = MAIL_FENCED_CLOSED_NOTE
+                pending_mail.append({"bot": b, "id": cid, "blk": blk, "age_h": age_h, "diag": diag})
+                continue
+            if cat in ("virtual_handle_terminal_not_found", "decommissioned_bot_recipient"):
                 seen_diag_ids.add(cid)
                 zombie_diagnostics.append({
                     "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
@@ -2638,6 +2720,8 @@ def execute_cleanup(
                     "virtualReqs": blk["virtualReqs"], "taskIds": blk["taskIds"],
                     "decommissionedReqs": blk.get("decommissionedReqs") or [],
                     "outboundOpenReqs": blk["outboundOpenReqs"], "replyableMsgIds": blk["replyableMsgIds"],
+                    "inboundOpenReqs": blk.get("inboundOpenReqs") or [],
+                    "fencedClosedReqs": blk.get("fencedClosedReqs") or [],
                 })
                 continue
             if cat == "active_worker":
@@ -2646,41 +2730,6 @@ def execute_cleanup(
                     "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
                     "category": cat, "action": "skip_active_worker", "activeDc": blk["activeDc"],
                 })
-                continue
-            if cat == "open_bot_request_replyable":
-                seen_diag_ids.add(cid)
-                owners = blk.get("replyableOwners") or []
-                caller_bid = _resolve_caller_bot_id(run_env, blocker_snapshot)
-                owner_names = sorted({str(o.get("toBotName") or o.get("toBotId") or "") for o in owners if o.get("toBotName") or o.get("toBotId")})
-                can_reply_here = (not owners) or (bool(caller_bid) and all(str(o.get("toBotId") or "") == caller_bid for o in owners))
-                task_ids = [str(t).strip() for t in (blk.get("taskIds") or []) if str(t).strip()]
-                diag: dict[str, Any] = {
-                    "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
-                    "category": cat, "replyableMsgIds": blk["replyableMsgIds"],
-                    "ownerBots": owner_names, "taskIds": task_ids, "action": "wait_2h",
-                }
-                if age_h >= replyable_grace_h:
-                    if not can_reply_here:
-                        diag["action"] = "needs_owner_bot_reply"
-                    elif live:
-                        ok_s, s_errs = settle_replyable_requests(
-                            orca_bin, blk["replyableMsgIds"], env=run_env, cmd_runner=cmd_runner
-                        )
-                        if ok_s:
-                            summary["zombieSettled"] += 1
-                            if task_ids:
-                                diag["action"] = "settled_tasks_remain"
-                            else:
-                                diag["action"] = "settled_and_close"
-                                close_ids.append(cid)
-                        else:
-                            diag["action"] = "settle_failed"
-                            diag["errors"] = s_errs
-                            summary["ok"] = False
-                            summary["errors"].extend(f"zombie_settle({b}:{cid[:8]}): {e}" for e in s_errs)
-                    else:
-                        diag["action"] = "would_settle_tasks_remain" if task_ids else "would_settle_and_close"
-                zombie_diagnostics.append(diag)
                 continue
             close_ids.append(cid)
 
@@ -2699,6 +2748,99 @@ def execute_cleanup(
 
         plan["closeResults"] = close_results
         summary["bots"][b] = plan
+
+    # 4a2. Unified single-shot mail self-clean wake (inbound unreplied / outbound waiting open)
+    if pending_mail:
+        sender_home, serr = str(wake_sender_cache.get("chatId") or ""), str(wake_sender_cache.get("error") or "")
+        if not sender_home and not serr:
+            sender_home, serr = _resolve_wake_sender_home(orca_bin, env=send_env, cmd_runner=cmd_runner)
+        wake_sender_cache.update(chatId=sender_home, error=serr)
+        mail_grace_h, groups = MAIL_SETTLE_GRACE_H * ts, {}
+        control_mids = {str(e.get("messageId") or "").strip(): str(e.get("targetChatId") or cid_s).strip()
+                        for m in (next_wakes, next_mail) for cid_s, e in m.items()
+                        if isinstance(e, dict) and e.get("status") == "sent" and str(e.get("messageId") or "").strip()}
+        for pm in pending_mail:
+            diag, blk, cid = pm["diag"], pm["blk"], pm["id"]
+            if float(pm["age_h"] or 0.0) < mail_grace_h:
+                diag["action"] = "wait_2h"; continue
+            inb = diag["category"] == "inbound_open_request_unreplied"
+            reqs = [r for r in ((blk.get("inboundOpenReqs") if inb else blk.get("outboundOpenReqs")) or []) if isinstance(r, dict) and str(r.get("messageId") or "").strip()]
+            own_mid = ""
+            if reqs:
+                kept_reqs = []
+                for req in reqs:
+                    rmid = str(req.get("messageId") or "").strip()
+                    rtgt = cid if inb else str(req.get("toSessionId") or "").strip()
+                    if rtgt and control_mids.get(rmid) == rtgt:
+                        own_mid = own_mid or rmid
+                    else:
+                        kept_reqs.append(req)
+                reqs = kept_reqs
+            if not reqs:
+                if own_mid:
+                    diag.update(action="already_woken", messageId=own_mid)
+                else:
+                    diag.update(action="skip_unsafe_target", blockedReason="no_open_mail_req")
+                continue
+            for req in reqs:
+                mid, treq = str(req.get("messageId") or "").strip(), cid if inb else str(req.get("toSessionId") or "").strip()
+                msg = {"messageId": mid, "direction": "inbound" if inb else "outbound",
+                       "sourceSessionId": str(req.get("fromSessionId") or req.get("fromHandle") or "").strip() if inb else cid,
+                       "sourceTitle": str(req.get("fromTitle") or "").strip() if inb else str(diag.get("title") or "").strip(),
+                       "sourceHandle": str(req.get("fromHandle") if inb else req.get("toHandle") or "").strip()}
+                gkey = treq or f"__missing__:{cid}:{mid}"
+                g = groups.get(gkey)
+                if g is None: g = groups[gkey] = {"targetChatId": treq, "targetBotIds": set(), "messages": [], "messageIds": set(), "sources": [], "pending": []}
+                if req.get("toBotId"): g["targetBotIds"].add(str(req["toBotId"]).strip())
+                if mid not in g["messageIds"]: g["messageIds"].add(mid); g["messages"].append(msg)
+                if not any((x.get("bot"), x.get("chatId")) == (pm["bot"], cid) for x in g["sources"]): g["sources"].append({"bot": pm["bot"], "chatId": cid, "title": str(diag.get("title") or "")})
+                if not any(x is pm for x in g["pending"]): g["pending"].append(pm)
+        for g in groups.values():
+            target = str(g.get("targetChatId") or "").strip()
+            bids, msg_ids = sorted(g["targetBotIds"]), sorted(g["messageIds"])
+            bid = bids[0] if len(bids) == 1 else ""
+            res: dict[str, Any] = {"targetChatId": target, "targetBot": "", "targetBotId": bid, "msgIds": msg_ids, "action": ""}
+            prior = next_mail.get(target) if target else None
+            if isinstance(prior, dict) and prior.get("status") in ("sent", "failed"):
+                res["targetBot"] = str(prior.get("targetBot") or "")
+                if prior["status"] == "sent":
+                    res["action"] = "already_woken"
+                    if prior.get("messageId"): res.update(messageId=str(prior["messageId"]), sender=str(prior.get("sender") or ""))
+                else:
+                    res["action"] = "wake_failed_previously"
+                    if prior.get("error"): res["errors"] = [str(prior.get("error"))]
+            elif len(bids) > 1:
+                res.update(action="skip_unsafe_target", blockedReason="target_bot_conflict")
+            else:
+                action, reason, tname = _mail_wake_target_gate(target, bid, blocker_snapshot, allowed_chat_ids=allowed_chat_ids, bot_chats_map=all_bot_chats_map, sender_home_chat_id=sender_home, working_ids=working_ids, targeted_ids=targeted_auto_chat_ids, person_ids=person_ids, automation_ids=automation_ids, human_ids=human_participated_chat_ids, owner_entries=prev_owner_entries, now_ms=now_ts_ms, time_scale=ts)
+                res["targetBot"] = tname
+                if action: res.update(action=action, blockedReason=reason)
+                elif not live: res["action"] = "would-wake"
+                else:
+                    ok_w, wi = send_orphan_self_clean_wake(orca_bin, tname, target, [], [], subject="[自动清理] 未销账 mail 待收件方自清", body=_mail_wake_body(g["messages"]), env=send_env, cmd_runner=cmd_runner, sender_cache=wake_sender_cache)
+                    base = {"targetChatId": target, "targetBot": tname, "targetBotId": bid, "msgIds": msg_ids, "sources": g["sources"]}
+                    if ok_w:
+                        mid, sender = str(wi.get("messageId") or "").strip(), str(wi.get("sender") or "")
+                        next_mail[target] = {**base, "status": "sent", "messageId": mid, "sender": sender, "sentAt": now_ts_ms}
+                        summary["zombieWakesSent"] += 1; res.update(action="woken", messageId=mid, sender=sender)
+                    else:
+                        emsg = str(wi.get("error") or "wake send failed")
+                        next_mail[target] = {**base, "status": "failed", "attemptedAt": now_ts_ms, "error": emsg}
+                        summary["zombieWakesFailed"] += 1; summary["ok"] = False
+                        summary["errors"].append(f"mail_settle_wake({tname}:{target[:8]}): {emsg}")
+                        res.update(action="wake_failed", errors=[emsg])
+            for pm in g["pending"]: pm["diag"].setdefault("targetResults", []).append(dict(res))
+        rank = ["wake_failed", "woken", "would-wake", "already_woken", "wake_failed_previously", "wait_recipient_idle", "skip_unsafe_target", "wait_2h"]
+        for pm in pending_mail:
+            diag, trs = pm["diag"], pm["diag"].pop("targetResults", []) or []
+            if not trs:
+                diag.setdefault("action", "wait_2h"); zombie_diagnostics.append(diag); continue
+            primary = min(trs, key=lambda r: rank.index(r["action"]) if r.get("action") in rank else len(rank))
+            diag["action"] = str(primary.get("action") or "skip_unsafe_target")
+            for key in ("targetChatId", "targetBot", "targetBotId", "msgIds", "messageId", "sender", "blockedReason", "errors"):
+                if primary.get(key) not in (None, "", []): diag[key] = primary[key]
+            if len(trs) > 1: diag["targetResults"] = trs
+            zombie_diagnostics.append(diag)
 
     # 4b. Refused admission + diagnostic coverage for previously refused still-open chats
     parsed_close = parse_close_results(summary["bots"])
@@ -2722,11 +2864,21 @@ def execute_cleanup(
         parsed_close[0],
         blocker_snapshot=blocker_snapshot,
     )
+    next_mail = reconcile_orphan_task_wakes(
+        {"mail_settle_wakes": next_mail},
+        summary["bots"],
+        bot_chats_map,
+        failed_bots,
+        parsed_close[0],
+        blocker_snapshot=blocker_snapshot,
+        state_key="mail_settle_wakes",
+    )
     if allowed_chat_ids is not None:
         for state_key, dest in (
             ("refused_chats", next_refused),
             ("owner_participated_chats", next_owner),
             ("orphan_task_wakes", next_wakes),
+            ("mail_settle_wakes", next_mail),
         ):
             prev = state_obj.get(state_key)
             if isinstance(prev, dict):
@@ -2736,6 +2888,7 @@ def execute_cleanup(
                         dest.setdefault(cid_s, dict(entry))
     state_obj["owner_participated_chats"] = next_owner
     state_obj["orphan_task_wakes"] = next_wakes
+    state_obj["mail_settle_wakes"] = next_mail
     refused_admission = summarize_refused_view(next_refused, now_ts_ms)
     summary["refusedZombies"] = refused_admission["zombies"]
     summary["refusedZombieCount"] = len(refused_admission["zombies"])
@@ -2753,13 +2906,20 @@ def execute_cleanup(
             rc_chat = chat_by_id.get(rcid) or {}
             ra = rc_chat.get("lastActivityAt")
             age_h = round(max(0, now_ts_ms - int(ra)) / 3600000.0, 2) if isinstance(ra, (int, float)) and not isinstance(ra, bool) and ra > 0 else None
-            zombie_diagnostics.append({
+            tracked_diag: dict[str, Any] = {
                 "bot": str(rentry.get("bot") or ""), "id": rcid, "ageHours": age_h,
                 "title": str(rentry.get("title") or ""), "category": blk["category"],
                 "action": "tracked_refused", "virtualReqs": blk["virtualReqs"],
-                "taskIds": blk["taskIds"], "outboundOpenReqs": blk["outboundOpenReqs"],
+                "taskIds": blk["taskIds"],
+                "inboundOpenReqs": blk.get("inboundOpenReqs") or [],
+                "outboundOpenReqs": blk["outboundOpenReqs"],
+                "fencedClosedReqs": blk.get("fencedClosedReqs") or [],
                 "replyableMsgIds": blk["replyableMsgIds"],
-            })
+            }
+            if blk["category"] == "outbound_closed_recipient_fenced":
+                tracked_diag["action"] = "skip_fenced_closed_recipient"
+                tracked_diag["note"] = MAIL_FENCED_CLOSED_NOTE
+            zombie_diagnostics.append(tracked_diag)
     summary["zombieDiagnostics"] = zombie_diagnostics
 
     registry_path = (
@@ -2854,6 +3014,7 @@ def execute_cleanup(
         state_obj["refused_chats"] = next_refused
         state_obj["owner_participated_chats"] = next_owner
         state_obj["orphan_task_wakes"] = next_wakes
+        state_obj["mail_settle_wakes"] = next_mail
         state_obj["version"] = 1
         state_obj["updated_at"] = now_str
         state_obj.pop("long_session_reminders", None)
@@ -2946,16 +3107,23 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
         )
         for zd in z_diags:
             extra_bits = []
+            if zd.get("targetChatId"): extra_bits.append("target=" + str(zd["targetChatId"]))
+            if zd.get("targetBot"): extra_bits.append("targetBot=" + str(zd["targetBot"]))
+            if zd.get("msgIds"): extra_bits.append("msgIds=" + ",".join(str(x) for x in zd["msgIds"]))
             if zd.get("messageId"):
                 extra_bits.append("msg=" + str(zd["messageId"]))
             if zd.get("sender"):
                 extra_bits.append("sender=" + str(zd["sender"]))
+            if zd.get("fencedClosedReqs"):
+                extra_bits.append("fenced=" + ",".join(f"{x.get('messageId')}->{x.get('toSessionId') or x.get('toHandle') or ''}" for x in zd["fencedClosedReqs"] if isinstance(x, dict)))
             if zd.get("replyableMsgIds"):
                 extra_bits.append("msgs=" + ",".join(zd["replyableMsgIds"]))
             if zd.get("virtualReqs"):
                 extra_bits.append("virtual=" + ",".join(f"{x['messageId']}({x['fromHandle']})" for x in zd["virtualReqs"]))
             if zd.get("taskIds"):
                 extra_bits.append("tasks=" + ",".join(zd["taskIds"]))
+            if zd.get("blockedReason"): extra_bits.append("blocked=" + str(zd["blockedReason"]))
+            if zd.get("note"): extra_bits.append("note=" + str(zd["note"]))
             if zd.get("errors"):
                 extra_bits.append("errors=" + " | ".join(str(e) for e in zd["errors"]))
             parts.append(
