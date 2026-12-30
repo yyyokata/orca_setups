@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Improvement ledger SSOT and <=4200B Markdown pack renderer."""
+"""Improvement ledger SSOT and <=12000B Markdown pack renderer."""
 import argparse, contextlib, datetime as dt, fcntl, json, os, pathlib, re, sqlite3, sys, tempfile
 CST = dt.timezone(dt.timedelta(hours=8))
 STAGES = {"plan": "规划", "code": "编码", "apply": "落地(Apply)", "ab": "效果实测(A/B)", "verified": "已闭环(A/B达标)", "canceled": "已取消"}
 NOTES = {"plan": "plan_note", "code": "code_note", "apply": "apply_note", "ab": "apply_note", "verified": "apply_note", "canceled": "apply_note"}
 CLOSED = ("verified", "canceled")
 FIELDS = ("title", "item_id", "stage", "plan_note", "code_note", "apply_note", "ab_metrics", "next_check")
-DEFAULT_MAX_BYTES = 4200
-WIDTHS = ((28, None, 22), (24, None, 18), (24, 280, 18), (22, 220, 16), (20, 170, 14), (18, 130, 12), (16, 96, 12), (14, 68, 10))
+DEFAULT_MAX_BYTES = 12000
+# (title_bytes, progress_bytes, ab_bytes, next_bytes); first tier is lossless, tightest floors: 60/120/120/56.
+WIDTHS = ((None, None, None, None), (240, 600, 600, 120), (180, 420, 420, 96), (120, 260, 260, 72), (80, 160, 160, 60), (60, 120, 120, 56))
 JSON_PATH = os.environ.get("IMPROVEMENT_LEDGER_JSON") or os.path.expanduser("~/.orca/state/improvement_ledger.json")
 PACK_PATH = os.environ.get("IMPROVEMENT_LEDGER_PACK") or os.path.expanduser("~/.orca/state/improvement_ledger_pack.md")
 ITEMS_DB_PATH = os.environ.get("IMPROVEMENT_LEDGER_ITEMS_DB") or os.path.expanduser("~/.orca/bot-items.sqlite")
@@ -23,8 +24,30 @@ ALLOWED_REVIEWERS = frozenset({"Planner", "planner", "owner"})
 def parse_ts(v):
     try: t = dt.datetime.fromisoformat(str(v or "")); return (t if t.tzinfo else t.replace(tzinfo=CST)).astimezone(CST)
     except Exception: return None
+_KEEP_TOKEN_RE = re.compile(r"https?://[^\s)\]|]+|[A-Za-z0-9_.-]+!\d+(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])!\d+(?![A-Za-z0-9_])|(?i:(?<![A-Za-z])(?:issue|pr|mr)\s*#\d+(?:\s*/\s*#\d+)*)")
+_INTERNAL_ID_RES = (
+    re.compile(r"[（(]\s*Item\s*#?\d+\s*[）)]", re.I),
+    re.compile(r"见\s*Item\s*#?\d+", re.I),
+    re.compile(r"(?i)(?<![A-Za-z0-9_./\\-])Item\s*#?\d+(?![A-Za-z0-9_]|[._\\-][A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])id\s*[:=：]\s*\d+", re.I),
+    re.compile(r"(?<![A-Za-z0-9_])#\s*\d+(?!\d)"),
+)
+def _strip_internal_ids(s):
+    parts, pos = [], 0
+    for m in _KEEP_TOKEN_RE.finditer(s):
+        seg = s[pos:m.start()]
+        for rx in _INTERNAL_ID_RES: seg = rx.sub(" ", seg)
+        parts.append(seg); parts.append(m.group(0)); pos = m.end()
+    seg = s[pos:]
+    for rx in _INTERNAL_ID_RES: seg = rx.sub(" ", seg)
+    parts.append(seg)
+    return "".join(parts)
 def clean(t):
-    return re.sub(r"\s+", " ", re.sub(r"(?<!\w)#\d+", "", str(t or "")).replace("|", "/")).strip()
+    s = str(t or "").replace("|", "/").replace("`", "'")
+    s = _strip_internal_ids(s)
+    s = re.sub(r"[（(]\s*[）)]", " ", s)
+    s = re.sub(r"\s+([，。；：、])", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
 # Shared G4 rule (write side + publish side): real outcome dimension on B side, no call-count-only / multiple-only / empty-run disguises.
 OUTCOME_METRIC_RE = re.compile(
     r"(?:\$\s*\d|\d+(?:\.\d+)?\s*(?:USD|美元|元|刀|tokens?)(?![A-Za-z0-9]))"
@@ -85,7 +108,13 @@ def cut(t, n):
     raw = t.encode("utf-8")
     if len(raw) <= n: return t
     if n < 3: return raw[:max(0, n)].decode("utf-8", "ignore")
-    return raw[:n - 3].decode("utf-8", "ignore") + "…"
+    s = raw[:n - 1].decode("utf-8", "ignore")
+    floor = max(1, int(len(s) * 0.6))
+    best = 0
+    for m in re.finditer(r"[。！？!?；;，,、：:\s]", s):
+        if m.end() >= floor: best = m.end()
+    if best: s = s[:best].rstrip()
+    return s + "…"
 AB_SEP_RES = (re.compile(r"\s*(?:→|->)\s*(?=B\s*[\(:：])"), re.compile(r"\s+(?:→|->)\s+"), re.compile(r"(?:→|->)"))
 def cut_ab(t, n):
     raw = t.encode("utf-8")
@@ -137,19 +166,52 @@ def win_ts(w, now):
     return min(ts, key=lambda x: abs((x - now).total_seconds()), default=None)
 def load_item_states(item_ids, items_db, ledger_db):
     if not (ids := sorted({int(i) for i in item_ids if i is not None})): return {}, os.path.isfile(items_db) or os.path.isfile(ledger_db)
-    q = ",".join("?" * len(ids)); out = {}
-    for db, sql in ((items_db, f"SELECT i.number, i.status, i.updated_at, i.closed_at, i.close_note, e.data FROM items i LEFT JOIN item_events e ON e.id = i.wait_event WHERE i.number IN ({q})"),
-                     (ledger_db, f"SELECT item_id, status, updated_at, NULL, decided_note, wait_until FROM item_meta WHERE item_id IN ({q})")):
+    q = ",".join("?" * len(ids)); out = {}; found = False
+    for db in (items_db, ledger_db):
         if not os.path.isfile(db): continue
+        found = True
         try:
-            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)) as con: rows = con.execute(sql, ids).fetchall()
+            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)) as con:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(items)")}
+                if db == items_db and cols:
+                    upd_expr = "i.updated_at" if "updated_at" in cols else "i.last_activity_at"
+                    note_expr = "i.close_note" if "close_note" in cols else "''"
+                    wait_expr = "i.wait_event" if "wait_event" in cols else "NULL"
+                    ev_cols = {r[1] for r in con.execute("PRAGMA table_info(item_events)")}
+                    if "id" in ev_cols and "data" in ev_cols:
+                        sql = f"SELECT i.number, i.status, {upd_expr}, i.closed_at, {note_expr}, e.data FROM items i LEFT JOIN item_events e ON e.id = {wait_expr} WHERE i.number IN ({q})"
+                    else:
+                        sql = f"SELECT i.number, i.status, {upd_expr}, i.closed_at, {note_expr}, NULL FROM items i WHERE i.number IN ({q})"
+                else:
+                    tcols = {r[1] for r in con.execute("PRAGMA table_info(item_meta)")}
+                    if not tcols: continue
+                    wait_expr = "wait_until" if "wait_until" in tcols else "''"
+                    sql = f"SELECT item_id, status, updated_at, NULL, decided_note, {wait_expr} FROM item_meta WHERE item_id IN ({q})"
+                rows = con.execute(sql, ids).fetchall()
         except Exception: continue
         for num, status, upd, cls, cnote, extra in rows:
             try: note = str(json.loads(extra).get("note", "")) if db == items_db and extra else ""
             except Exception: note = ""
-            out[int(num)] = {"status": str(status or ""), "updated_at": upd, "closed_at": cls, "close_note": str(cnote or ""), "wait_note": note, "wait_until": "" if db == items_db else str(extra or "")}
-        return out, True
-    return {}, False
+            rec = {"status": str(status or ""), "updated_at": upd, "closed_at": cls, "close_note": str(cnote or ""), "wait_note": note, "wait_until": "" if db == items_db else str(extra or "")}
+            prev = out.get(int(num))
+            if prev is None:
+                out[int(num)] = rec
+            else:
+                for k, v in rec.items():
+                    if not prev.get(k) and v: prev[k] = v
+    return out, found
+def _progress_for(it):
+    st = it.get("stage")
+    val = clean(it.get(NOTES.get(st, "apply_note")))
+    if val: return val
+    for k in ("apply_note", "code_note", "plan_note"):
+        val = clean(it.get(k))
+        if val: return val
+    return "-"
+def _ab_for(it):
+    val = clean(it.get("ab_metrics"))
+    if val: return val
+    return "待实测" if it.get("stage") in ("plan", "code", "apply") else "-"
 def render(data, out, max_bytes=DEFAULT_MAX_BYTES, stale_ids=None):
     items = data.get("items") or []
     if any(it.get("stage") not in STAGES for it in items): raise ValueError(f"invalid stage: {[it.get('stage') for it in items if it.get('stage') not in STAGES]}")
@@ -157,20 +219,19 @@ def render(data, out, max_bytes=DEFAULT_MAX_BYTES, stale_ids=None):
     active = [i for i in items if i["stage"] not in CLOSED]; ver = sorted([i for i in items if i["stage"] in CLOSED], key=lambda i: ts(i) or dt.datetime(1970, 1, 1, tzinfo=CST), reverse=True)
     recent = [i for i in ver if ts(i) and (now - ts(i)) <= dt.timedelta(hours=48)]
     def build(act, vis, w):
-        lines = [f"> 更新: {latest.strftime('%Y-%m-%d %H:%M')} (+08:00)", "| 改进项 | 当前阶段 | 关键进展 / A/B 实测指标 | 下一步 |", "|---|---|---|---|"]
+        lines = [f"> 更新: {latest.strftime('%Y-%m-%d %H:%M')} (+08:00)", "| 改进项 | 当前阶段 | 关键进展 | A/B 实测指标 | 下一步 |", "|---|---|---|---|---|"]
         for it in act + vis:
-            st = it["stage"]; m = clean(it.get("ab_metrics")) or clean(it.get(NOTES[st]) or it.get("apply_note") or it.get("code_note") or it.get("plan_note"))
-            c = [clean(it.get("title")), STAGES[st], m, clean(it.get("next_check")) or "-"]
-            if w: c = [cut(c[0], w[0]), c[1], c[2] if w[1] is None else cut_ab(c[2], w[1]), cut(c[3], w[2])]
+            st = it["stage"]
+            c = [clean(it.get("title")), STAGES[st], _progress_for(it), _ab_for(it), clean(it.get("next_check")) or "-"]
+            if w: c = [cut(c[0], w[0]), c[1], cut(c[2], w[1]), cut_ab(c[3], w[2]), cut(c[4], w[3])]
             lines.append("| " + " | ".join(c) + " |")
         ha, hv = len(active) - len(act), len(ver) - len(vis)
         lines += [f"> 另 {ha} 项活跃 / {hv} 项已闭环(略)"] if ha else ([f"> 另 {hv} 项已闭环(略)"] if hv else [])
-        if stale_ids: lines.append(f"> ⚠️ {len(stale_ids)}项滞后待刷新(id:{','.join(map(str, stale_ids))})")
         return "\n".join(lines) + "\n"
     def fit(a, v, w): raw = build(a, v, w); return raw if len(raw.encode("utf-8")) <= max_bytes else None
     cands = [(active, recent, None), (active, recent[:3], None)]
-    cands += [(active, recent[:3], w) for w in WIDTHS[:4]]
-    cands += [(active, recent[:vk], w) for vk in (2, 1, 0) for w in WIDTHS[:4]]
+    cands += [(active, recent[:3], w) for w in WIDTHS[1:4]]
+    cands += [(active, recent[:vk], w) for vk in (2, 1, 0) for w in WIDTHS[1:4]]
     cands += [(active, recent[:vk], w) for w in WIDTHS[4:] for vk in (3, 2, 1, 0)]
     raw = next((r for a, v, w in cands if (r := fit(a, v, w))), None)
     if not raw:
@@ -184,6 +245,30 @@ def cmd_list(a):
     for it in [i for i in load_json(a.json)["items"] if not a.stage or i.get("stage") == a.stage]:
         if it.get("stage") not in STAGES: raise ValueError(f"invalid stage: {it.get('stage')!r}")
         print(" | ".join("" if it.get(k) is None else str(it.get(k)) for k in ("id", "stage", "item_id", "title", "ab_metrics", "next_check")))
+_STATUS_STAGE_COMPAT = {
+    "planned": {"plan"},
+    "working": {"plan", "code", "apply", "ab"},
+    "waiting": {"plan", "code", "apply", "ab"},
+    "done": {"verified", "canceled"},
+    "canceled": {"canceled"},
+}
+def _is_standalone(it):
+    return it.get("standalone") is True or str(it.get("tracking") or "").strip() == "doc_only"
+def _wait_window_drift(it, row, entry, upd):
+    if not row or row.get("status") != "waiting": return False
+    db_win = extract_window(row.get("wait_note") or "", ref=upd, roll_midnight=True) or extract_window(row.get("wait_until") or "", ref=upd, roll_midnight=True)
+    if not db_win: return False
+    ledger_win = extract_window(it.get("next_check"), ref=entry, roll_midnight=False)
+    return ledger_win != db_win
+def _substantive_newer(it, row, entry, upd):
+    if not (upd and row and row.get("status") not in ("done", "canceled")): return False
+    if entry is not None and upd <= entry: return False
+    if _wait_window_drift(it, row, entry, upd): return True
+    st = row.get("status") or ""
+    compat = _STATUS_STAGE_COMPAT.get(st)
+    if compat is not None and (it.get("stage") or "") not in compat:
+        return True
+    return False
 def cmd_sync(a):
     os.makedirs(os.path.dirname(os.path.abspath(a.json)) or ".", exist_ok=True)
     with open(a.json + ".lock", "a+", encoding="utf-8") as lock:
@@ -191,6 +276,7 @@ def cmd_sync(a):
         data = load_json(a.json); items = data["items"]; now = dt.datetime.now(CST); changed, closed, active, stale = False, [], [], []
         states, db_ok = load_item_states([iid(it) for it in items if it.get("stage") not in CLOSED], a.items_db, a.ledger_db)
         for it in items if db_ok else []:
+            if _is_standalone(it): continue
             row = states.get(iid(it))
             if it.get("stage") in CLOSED or not row: continue
             st = row["status"]; entry = parse_ts(it.get("updated_at")); upd = ms_ts(row.get("updated_at")); cts = ms_ts(row.get("closed_at")) or upd
@@ -206,13 +292,17 @@ def cmd_sync(a):
                 if wt and (now - wt) > dt.timedelta(minutes=30): it["next_check"] = "验收/推进中"; it["updated_at"] = upd.isoformat(timespec="seconds"); active.append(it.get("id")); changed = True
         seen = {s["id"] for s in stale}
         for it in [x for x in items if x.get("stage") not in CLOSED and x.get("id") not in seen]:
-            row = states.get(iid(it)); upd = ms_ts(row.get("updated_at")) if row else None; entry = parse_ts(it.get("updated_at")); st = row["status"] if row else ""; cts = (ms_ts(row.get("closed_at")) or upd) if row else None
-            mismatch = row and cts and (entry is None or cts > entry) and ((st == "done" and it["stage"] in ("plan", "code")) or (st == "canceled" and it["stage"] == "plan"))
+            entry = parse_ts(it.get("updated_at"))
             wt = win_ts(extract_window(it.get("next_check"), ref=entry, roll_midnight=False), now)
+            if _is_standalone(it):
+                if wt and (now - wt) > dt.timedelta(minutes=30): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "next_check_overdue"})
+                continue
+            row = states.get(iid(it)); upd = ms_ts(row.get("updated_at")) if row else None; st = row["status"] if row else ""; cts = (ms_ts(row.get("closed_at")) or upd) if row else None
+            mismatch = row and cts and (entry is None or cts > entry) and ((st == "done" and it["stage"] in ("plan", "code")) or (st == "canceled" and it["stage"] == "plan"))
             if mismatch: stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "item_closed_mismatch"})
             elif db_ok and (iid(it) is None or row is None or st in ("done", "canceled")): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "orphaned_active_without_item"})
             elif wt and (now - wt) > dt.timedelta(minutes=30): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "next_check_overdue"})
-            elif upd and st not in ("done", "canceled") and (entry is None or upd > entry + dt.timedelta(seconds=600)): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "item_newer"})
+            elif _substantive_newer(it, row, entry, upd): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "item_newer"})
         if changed: data["updated_at"] = now.isoformat(timespec="seconds"); write_atomic(a.json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         res = render(data, a.out, a.max_bytes, stale_ids=[s["id"] for s in stale])
         return {"ok": True, "changed": changed, "synced_closed": closed, "synced_active": active, "stale": stale, "bytes": res["bytes"], "total": res["total"], "active": res["active"], "verified": res["verified"], "db_available": db_ok}

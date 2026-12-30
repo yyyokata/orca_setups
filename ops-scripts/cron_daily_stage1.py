@@ -91,6 +91,9 @@ def _sleep_before_next(delays: list[float], i: int) -> float:
 
 def collect_relay_health(path: str=RELAY_HEALTH_PATH, *, now_ts: float | None=None) -> dict[str, Any]:
     now = now_ts if now_ts is not None else dt.datetime.now(tz=dt.timezone.utc).timestamp(); out: dict[str, Any] = {'status': 'ok', 'path': path, 'detail': '', 'updated_at': None, 'age_seconds': None, 'bridge_phase': None, 'tunnel_state': None, 'tunnel_alive': None, 'channels': {}}
+    disabled_path = os.path.join(os.path.dirname(path), 'disabled')
+    if os.path.exists(disabled_path):
+        return {**out, 'status': 'disabled', 'detail': f'relay disabled via {disabled_path}'}
     if not os.path.exists(path):
         return {**out, 'status': 'missing', 'detail': 'health.json not found'}
     try:
@@ -117,6 +120,8 @@ def format_relay_appendix(relay: dict[str, Any], generated_at: str) -> str:
             lines.append(f"- channel `{name}`: local_to_hub={info.get('local_to_hub_status')} hub_to_peer={info.get('hub_to_peer_status')} unacked={info.get('hub_to_peer_unacked')}")
         if not relay.get('channels'):
             lines.append('- channels：无记录')
+    elif relay.get('status') == 'disabled':
+        lines.append('- 状态：disabled（已按标记停用中继，保留配置便于重启）')
     else:
         lines += [f"- 状态：**{str(relay.get('status')).upper()}**（{relay.get('path')}）；{relay.get('detail') or 'unavailable'}", '- 注意：中继健康状态缺失或损坏，请人工核查。']
     return '\n'.join(lines + [''])
@@ -1536,7 +1541,7 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
 def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None, now_cst: dt.datetime | None=None, archive_dir: str=ARCHIVE_DIR, relay_health_path: str=RELAY_HEALTH_PATH, report_script: str=REPORT_SCRIPT) -> dict[str, Any]:
     now = now_cst or dt.datetime.now(tz=CST); now = now.replace(tzinfo=CST) if now.tzinfo is None else now.astimezone(CST); (date_str, timestamp) = (resolve_target_date(date_str, now), now.strftime('%Y-%m-%d %H:%M:%S')); facts_path = os.path.join(archive_dir, f'daily-facts-{date_str}.md'); report_json_path = os.path.join(archive_dir, f'daily-report-{date_str}.json'); relay = collect_relay_health(relay_health_path, now_ts=now.timestamp())
     summary: dict[str, Any] = {'timestamp': timestamp, 'mode': 'live' if live else 'dry-run', 'date': date_str, 'ok': True, 'stage1_status': 'skipped_dry_run' if not live else 'ok', 'sendCount': 0, 'factsPath': facts_path, 'reportJsonPath': '', 'reportStatus': 'skipped_dry_run' if not live else 'pending', 'reportAttempts': [], 'reportCalls': 0, 'reportTimeline': [], 'relay': relay, 'sends': [], 'warnings': [], 'errors': []}
-    if relay.get('status') != 'ok':
+    if relay.get('status') not in ('ok', 'disabled'):
         summary['warnings'].append(f"relay_health_{relay.get('status')}: {relay.get('detail')}")
     if not live:
         summary['plannedRecipients'] = [{'from': BACKGROUND_SENDER, 'to': f'bot:{bot}', 'type': 'handoff', 'chat': 'new', 'subject': f'{date_str} 每日复盘事实征集 [Stage1]', 'replyPath': reply_path_for(date_str, bot)} for bot in TARGET_BOTS]; return summary

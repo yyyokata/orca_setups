@@ -23,7 +23,7 @@ COMPARE_FIELDS = ("head_sha", "state", "draft", "author", "title", "merge_status
 MR_DATA_COLS = ("head_sha", "state", "draft", "author", "title", "merge_status", "approval", "ci_summary", "unresolved_threads", "updated_at", "source_branch", "target_branch", "reviewers")
 MR_COLS = ("repo", "iid") + MR_DATA_COLS
 SCHEMA = """CREATE TABLE IF NOT EXISTS mrs(repo TEXT NOT NULL,iid INTEGER NOT NULL,head_sha TEXT DEFAULT '',state TEXT DEFAULT 'open',draft INTEGER DEFAULT 0,author TEXT DEFAULT '',title TEXT DEFAULT '',merge_status TEXT DEFAULT '',approval TEXT DEFAULT '',ci_summary TEXT DEFAULT '',unresolved_threads INTEGER DEFAULT 0,updated_at TEXT DEFAULT '',last_synced_at INTEGER DEFAULT 0,workstream TEXT DEFAULT '',owner_ack_sha TEXT DEFAULT '',decided_note TEXT DEFAULT '',track TEXT DEFAULT '',track_source TEXT DEFAULT '',track_override TEXT DEFAULT '',source_branch TEXT DEFAULT '',target_branch TEXT DEFAULT '',reviewers TEXT DEFAULT '',linked_item_ids TEXT DEFAULT '[]',PRIMARY KEY(repo,iid));
-CREATE TABLE IF NOT EXISTS item_meta(item_id INTEGER PRIMARY KEY,bot TEXT DEFAULT '',status TEXT DEFAULT '',workstream TEXT DEFAULT '',linked_mrs TEXT DEFAULT '[]',updated_at INTEGER DEFAULT 0,decided_note TEXT DEFAULT '',decided_shas TEXT DEFAULT '{}',wait_kind TEXT DEFAULT '',wait_until TEXT DEFAULT '',wait_ts INTEGER DEFAULT 0,wait_shas TEXT DEFAULT '{}',track TEXT DEFAULT '',track_source TEXT DEFAULT '',track_override TEXT DEFAULT '',latest_event_id INTEGER DEFAULT 0,latest_summary TEXT DEFAULT '',blocker TEXT DEFAULT '',next_step TEXT DEFAULT '',title TEXT DEFAULT '',wait_note TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS item_meta(item_id INTEGER PRIMARY KEY,bot TEXT DEFAULT '',status TEXT DEFAULT '',workstream TEXT DEFAULT '',linked_mrs TEXT DEFAULT '[]',updated_at INTEGER DEFAULT 0,decided_note TEXT DEFAULT '',decided_shas TEXT DEFAULT '{}',wait_kind TEXT DEFAULT '',wait_until TEXT DEFAULT '',wait_ts INTEGER DEFAULT 0,wait_shas TEXT DEFAULT '{}',track TEXT DEFAULT '',track_source TEXT DEFAULT '',track_override TEXT DEFAULT '',latest_event_id INTEGER DEFAULT 0,latest_summary TEXT DEFAULT '',blocker TEXT DEFAULT '',next_step TEXT DEFAULT '',title TEXT DEFAULT '',wait_note TEXT DEFAULT '',wait_note_raw TEXT NOT NULL DEFAULT '',recent_events_json TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS broadcast_seen(entity_key TEXT PRIMARY KEY,entity_kind TEXT NOT NULL,section TEXT NOT NULL,last_fingerprint TEXT NOT NULL,last_shown_slot TEXT DEFAULT '',last_shown_at INTEGER DEFAULT 0,shown_count INTEGER DEFAULT 1);"""
 _NEW_COLS = {
     "mrs": (
@@ -50,6 +50,8 @@ _NEW_COLS = {
         ("next_step", "TEXT DEFAULT ''"),
         ("title", "TEXT DEFAULT ''"),
         ("wait_note", "TEXT DEFAULT ''"),
+        ("wait_note_raw", "TEXT NOT NULL DEFAULT ''"),
+        ("recent_events_json", "TEXT NOT NULL DEFAULT '[]'"),
     ),
 }
 _MR_INSERT_COLS = MR_COLS + ("last_synced_at", "workstream")
@@ -58,7 +60,7 @@ UPSERT_MR = (
     "ON CONFLICT(repo,iid) DO UPDATE SET "
     + ",".join(c + "=excluded." + c for c in MR_DATA_COLS + ("last_synced_at", "workstream"))
 )
-_ITEM_INSERT_COLS = ("item_id", "bot", "status", "workstream", "linked_mrs", "updated_at", "wait_kind", "wait_until", "wait_ts", "wait_shas", "latest_event_id", "latest_summary", "blocker", "next_step", "title", "wait_note")
+_ITEM_INSERT_COLS = ("item_id", "bot", "status", "workstream", "linked_mrs", "updated_at", "wait_kind", "wait_until", "wait_ts", "wait_shas", "latest_event_id", "latest_summary", "blocker", "next_step", "title", "wait_note", "wait_note_raw", "recent_events_json")
 UPSERT_ITEM = (
     "INSERT INTO item_meta(" + ",".join(_ITEM_INSERT_COLS) + ") VALUES(" + ",".join("?" * len(_ITEM_INSERT_COLS)) + ") "
     "ON CONFLICT(item_id) DO UPDATE SET "
@@ -152,9 +154,14 @@ def parse_wait_tag(note: str) -> dict:
     return {"kind": m.group(1), "until": kvs.get("until", ""), "mr": mr_scoped, "mrs": mr_scoped, "reason": kvs.get("reason", ""), "kvs": kvs}
 
 
+_HANDOFF_TAG_RE = re.compile(r"\[handoff:[^\]]*\]", re.I)
+
+
 def _strip_wait_tag(note: str) -> str:
     s = _WAIT_TAG_RE.sub(" ", note or "")
+    s = _HANDOFF_TAG_RE.sub(" ", s)
     s = re.sub(r"(?:^|\s)wait:[A-Za-z0-9_-]+(?:\|[^\n]*)?", " ", s)
+    s = re.sub(r"^\s*handoff:[A-Za-z0-9_-]+(?:\|[^\n]*)?", " ", s)
     return " ".join(s.split())
 
 
@@ -424,11 +431,11 @@ def resolve_deferred_mr(mr_row: dict, items_by_mr: dict[str, list[dict]], now_ms
                     continue
         item_id = it.get("item_id")
         if kind == "owner-deferred":
-            label = ("#" + str(item_id) + "暂缓至" + ulabel) if ulabel else ("#" + str(item_id) + "暂缓")
+            label = ("暂缓至" + ulabel) if ulabel else "暂缓"
         elif kind == "external-approval":
-            label = ("#" + str(item_id) + "外批至" + ulabel) if ulabel else ("#" + str(item_id) + "外批")
+            label = ("外批至" + ulabel) if ulabel else "外批"
         else:
-            label = "#" + str(item_id) + "已决"
+            label = "已决"
         return {"kind": kind, "item_id": item_id, "label": label}
     return None
 
@@ -587,37 +594,28 @@ def _clean_text(val, max_chars: int = 0) -> str:
     return s
 
 
-def _first_sentence(s: str, max_chars: int = 90) -> str:
-    t = _clean_text(s)
-    if not t:
-        return ""
-    m = re.search(r"[。！？!?](?:\s|$)", t)
-    if not m:
-        m = re.search(r"\.(?:\s|$)", t)
-    if m:
-        t = t[:m.start() + 1].strip()
-    if len(t) > max_chars:
-        t = t[:max_chars]
-    return t
+def _soft_cap_text(val, max_chars: int = 480, hard_limit: int = 500) -> str:
+    """Whitespace-only compression with a soft natural-boundary close when overlong."""
+    t = " ".join(str(val or "").split())
+    if max_chars <= 0 or len(t) <= max_chars:
+        return t
+    cap = min(len(t), max(int(max_chars), int(hard_limit)))
+    window = t[:cap]
+    floor = max(1, int(max_chars * 0.6))
+    for pat in (r"[。！？!?；;](?:[\"'”’）)\]】]?)", r"[，,、：:]", r"\s"):
+        ends = [m.end() for m in re.finditer(pat, window)]
+        ends = [e for e in ends if floor <= e <= cap]
+        if ends:
+            return window[: ends[-1]].rstrip() + "…"
+    return t[:max_chars].rstrip() + "…"
 
 
-def _second_half(s: str, max_chars: int = 60) -> str:
-    t = _clean_text(s)
-    if not t:
+def _fmt_event_time(ts_ms: int) -> str:
+    try:
+        tz = dt.timezone(dt.timedelta(hours=8))
+        return dt.datetime.fromtimestamp(int(ts_ms) / 1000.0, tz).strftime("%m-%d %H:%M")
+    except Exception:
         return ""
-    parts = [p.strip() for p in re.split(r"[。；;？?\n]+", t) if p.strip()]
-    out = ""
-    if len(parts) >= 2:
-        out = parts[1]
-    else:
-        parts2 = [p.strip() for p in re.split(r"[，,]+", t) if p.strip()]
-        if len(parts2) >= 2:
-            out = parts2[-1]
-        elif len(t) > 30:
-            out = t[len(t) // 2:].strip()
-    if len(out) > max_chars:
-        out = out[:max_chars]
-    return out
 
 
 def _fmt_until_short(val: str) -> str:
@@ -655,48 +653,78 @@ def _is_system_comment(text: str) -> bool:
     return s.startswith("健康度巡检状态跃迁") or s.startswith("状态变更：") or s.startswith("状态变更:")
 
 
-def _item_event_meta(src: sqlite3.Connection, uid: str, status: str, wait_note: str) -> tuple[int, str, str, str, list[str]]:
+def _is_attachment_pointer(text: str) -> bool:
+    s = (text or "").strip()
+    if not s.startswith("@/"):
+        return False
+    rest = re.sub(r"@/\S+", " ", s)
+    return len(re.findall(r"[\u4e00-\u9fff]", rest)) < 6
+
+
+def _item_event_meta(src: sqlite3.Connection, uid: str, status: str, wait_note: str) -> dict:
+    empty = {
+        "latest_event_id": 0,
+        "summary": "",
+        "blocker": "",
+        "next_step": "",
+        "comment_texts": [],
+        "wait_note_raw": "",
+        "recent_events": [],
+    }
     if status not in _ITEM_ACTIVE:
-        return 0, "", "", "", []
+        return empty
     latest_row = src.execute("SELECT MAX(id) AS mid FROM item_events WHERE item_uid=?", (uid,)).fetchone()
     latest_event_id = int(latest_row["mid"] or 0) if latest_row else 0
-    comments: list[dict] = []
-    all_comments: list[dict] = []
-    try:
-        for r in src.execute("SELECT id,data,created_at FROM item_events WHERE item_uid=? AND kind='commented' ORDER BY id DESC LIMIT 6", (uid,)):
-            try:
-                d = json.loads(r["data"] or "{}")
-            except Exception:
-                d = {}
-            text = str(d.get("text") or "") if isinstance(d, dict) else ""
-            if text:
-                rec = {"id": int(r["id"] or 0), "text": text}
-                all_comments.append(rec)
-                if len(comments) < 2:
-                    comments.append(rec)
-    except Exception:
-        comments = []
-        all_comments = []
-    comment_texts = [c["text"] for c in comments]
     tag = parse_wait_tag(wait_note)
-    body = _strip_wait_tag(wait_note)
-    if body:
-        summary = _clean_text(body, 120)
+    wait_body = _strip_wait_tag(wait_note)
+    wait_note_raw = _soft_cap_text(wait_body, 500, 500)
+    recent_events: list[dict] = []
+    comment_texts: list[str] = []
+    try:
+        rows = src.execute(
+            "SELECT id,data,created_at FROM item_events WHERE item_uid=? AND kind='commented' ORDER BY created_at DESC, id DESC LIMIT 40",
+            (uid,),
+        ).fetchall()
+    except Exception:
+        rows = []
+    for r in rows:
+        try:
+            d = json.loads(r["data"] or "{}")
+        except Exception:
+            d = {}
+        text = str(d.get("text") or "") if isinstance(d, dict) else ""
+        if not text.strip() or _is_system_comment(text) or _is_attachment_pointer(text):
+            continue
+        ts = int(r["created_at"] or 0)
+        recent_events.append(
+            {
+                "id": int(r["id"] or 0),
+                "ts": ts,
+                "time": _fmt_event_time(ts),
+                "text": _soft_cap_text(text, 480, 500),
+            }
+        )
+        comment_texts.append(text)
+        if len(recent_events) >= 3:
+            break
+    if wait_note_raw:
+        summary = _soft_cap_text(wait_note_raw, 480, 480)
+    elif recent_events:
+        summary = _soft_cap_text(recent_events[0]["text"], 480, 480)
     else:
         summary = ""
-        for c in all_comments:
-            if _is_system_comment(c["text"]):
-                continue
-            summary = _first_sentence(c["text"], 90)
-            if summary:
-                break
     blocker = _build_blocker(tag)
     reason = str(tag.get("reason") or "").strip()
-    if reason:
-        next_step = _clean_text(reason, 60)
-    else:
-        next_step = _second_half(body, 60)
-    return latest_event_id, summary, blocker, next_step, comment_texts
+    next_step = _clean_text(reason, 60) if reason else ""
+    return {
+        "latest_event_id": latest_event_id,
+        "summary": summary,
+        "blocker": blocker,
+        "next_step": next_step,
+        "comment_texts": comment_texts,
+        "wait_note_raw": wait_note_raw,
+        "recent_events": recent_events,
+    }
 
 
 def _sync_items(con: sqlite3.Connection, items_db: str) -> int:
@@ -719,10 +747,13 @@ def _sync_items(con: sqlite3.Connection, items_db: str) -> int:
     prev_meta = {int(r["item_id"]): dict(r) for r in con.execute("SELECT item_id,wait_kind,wait_ts,wait_shas,decided_note FROM item_meta")}
     with contextlib.closing(sqlite3.connect("file:" + items_db + "?mode=ro", uri=True, timeout=5.0)) as src:
         src.row_factory = sqlite3.Row
+        icols = {str(r[1]) for r in src.execute("PRAGMA table_info(items)")}
+        upd_expr = "i.updated_at" if "updated_at" in icols else "i.last_activity_at"
+        wait_expr = "i.wait_event" if "wait_event" in icols else "NULL"
         rows = list(src.execute(
-            "SELECT i.uid,i.number,i.owner_bot_id,i.status,i.title,i.updated_at,i.wait_event,"
+            "SELECT i.uid,i.number,i.owner_bot_id,i.status,i.title," + upd_expr + " AS updated_at," + wait_expr + " AS wait_event,"
             "e.data AS wait_data,e.created_at AS wait_created_at,GROUP_CONCAT(DISTINCT l.ref) AS refs "
-            "FROM items i LEFT JOIN item_events e ON e.id=i.wait_event "
+            "FROM items i LEFT JOIN item_events e ON e.id=" + wait_expr + " "
             "LEFT JOIN item_links l ON l.item_uid=i.uid AND l.kind IN ('pr','url') GROUP BY i.uid"
         ))
         for r in rows:
@@ -734,7 +765,9 @@ def _sync_items(con: sqlite3.Connection, items_db: str) -> int:
             wait_note = str(wd.get("note") or "") if isinstance(wd, dict) else ""
             wait_ts, tag = int(r["wait_created_at"] or 0), parse_wait_tag(wait_note)
             wait_kind, wait_until = tag["kind"], tag["until"]
-            latest_event_id, latest_summary, blocker, next_step, comments = _item_event_meta(src, str(r["uid"]), status, wait_note)
+            meta = _item_event_meta(src, str(r["uid"]), status, wait_note)
+            latest_event_id, latest_summary = meta["latest_event_id"], meta["summary"]
+            blocker, next_step, comments = meta["blocker"], meta["next_step"], meta["comment_texts"]
             linked = extract_item_mrs(
                 r["title"] or "", r["refs"] or "", wait_note, all_repos, unique_open_iids,
                 open_iids_by_repo=open_iids_by_repo, comments=comments,
@@ -766,6 +799,7 @@ def _sync_items(con: sqlite3.Connection, items_db: str) -> int:
                 item_id, names.get(str(r["owner_bot_id"]), str(r["owner_bot_id"])[:6]), status, _ws("", blob),
                 json.dumps(linked, ensure_ascii=False), int(r["updated_at"] or 0), *wait_vals,
                 latest_event_id, latest_summary, blocker, next_step, r["title"] or "", wait_note,
+                meta["wait_note_raw"], json.dumps(meta["recent_events"], ensure_ascii=False),
             ))
     mr_to_items: dict[str, set[int]] = {}
     for r in con.execute("SELECT item_id,linked_mrs FROM item_meta"):
@@ -788,6 +822,32 @@ def _sync_items(con: sqlite3.Connection, items_db: str) -> int:
                 continue
             con.execute("UPDATE mrs SET linked_item_ids=? WHERE repo=? AND iid=?", (json.dumps(ids, ensure_ascii=False), repo, iid))
     return len(rows)
+
+
+def sync_items_only(db_path: str = DEFAULT_DB, *, items_db: str = DEFAULT_ITEMS_DB) -> dict:
+    if not items_db or not os.path.exists(items_db):
+        return {"ok": False, "errors": ["items db missing: " + str(items_db)]}
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)) or ".", exist_ok=True)
+    with open(db_path + ".lock", "a+", encoding="utf-8") as lfp:
+        try:
+            fcntl.flock(lfp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": True, "skipped_lock": True, "reason": "lock_held"}
+        try:
+            with contextlib.closing(_open_db(db_path)) as con:
+                with con:
+                    items_n = _sync_items(con, items_db)
+                track_res = _settle_tracks(con)
+            return {
+                "ok": True,
+                "items_synced": items_n,
+                "unclassified_mrs": track_res.get("unclassified_mrs", 0),
+                "unclassified_items": track_res.get("unclassified_items", 0),
+                "items": track_res.get("items", 0),
+                "mrs": track_res.get("mrs", 0),
+            }
+        finally:
+            fcntl.flock(lfp.fileno(), fcntl.LOCK_UN)
 
 
 def _track_catalog() -> list[dict]:
@@ -1359,6 +1419,9 @@ def main(argv: list[str] | None = None) -> int:
     g = ps.add_mutually_exclusive_group()
     g.add_argument("--full", action="store_true")
     g.add_argument("--incremental", action="store_true")
+    psi = sub.add_parser("sync-items")
+    psi.add_argument("--items-db", default=DEFAULT_ITEMS_DB)
+    psi.add_argument("--json", action="store_true", dest="as_json")
     pa = sub.add_parser("ack")
     pa.add_argument("--repo")
     pa.add_argument("--mr", type=int)
@@ -1398,6 +1461,10 @@ def main(argv: list[str] | None = None) -> int:
             kwargs["full"] = bool(a.full)
         res = fn(a.db, **kwargs)
         print(json.dumps(res, ensure_ascii=False, indent=2 if a.shadow else None))
+        return 0 if res.get("ok") else 1
+    if a.cmd == "sync-items":
+        res = sync_items_only(a.db, items_db=a.items_db)
+        print(json.dumps(res, ensure_ascii=False, indent=2 if getattr(a, "as_json", False) else None))
         return 0 if res.get("ok") else 1
     if a.cmd == "ack":
         res = ack_ledger(a.db, repo=a.repo, mr=a.mr, sha=a.sha, item_id=a.item, note=a.note, clear=a.clear)
