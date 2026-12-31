@@ -1016,6 +1016,97 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertEqual(sorted(mod._match_skills(prompt)), sorted(expected))
 
+    def test_pilotbench_mr_governance_route_table(self):
+        mod = load_module("pcp_pilotbench_table", str(HOOK_DIR / "post_compact_pointer.py"))
+
+        def handoff(subject, body):
+            return (
+                "──── From: ORCA_SESSION_ID:00000000-0000-0000-0000-000000000000 "
+                "(orca_session_id:00000000-0000-0000-0000-000000000000) (handoff) ────\n"
+                f"Subject: {subject}\n{body}"
+            )
+
+        cases = [
+            # Anonymized production false positives: bare pilotbench in MR/approval governance context.
+            ("fp_owner_mr_approval_no_tag",
+             "看下某同事最近和我的对话，基本都是 pilotbench 的提交要我通过，引导他以后直接找桥接机器人，"
+             "他提的 mr 随便看看，没有极大问题或者极大优化点直接给合入。", []),
+            ("fp_handoff_pilotbench_mr_authorization_tagged",
+             handoff(
+                 "[scope:small] 桥接层适配某同事 pilotbench MR 常设授权（readonly_guest 核查与必要放行）",
+                 "某同事（含其代提的同路径 pilotbench 团队 MR）通过桥转发来的仓库A/仓库B 纯 pilotbench 工具 MR"
+                 "（路径严限 inference/pilot/tools/pilotbench*），轻量看一眼 diff，"
+                 "无极大问题或极大优化点即 Approve 并 Merge。",
+             ), []),
+            # Tagged governance negative: intent passes on perf words, first_content alone rejects.
+            ("fp_scope_tag_pilotbench_mr_approval",
+             "[scope:small] PilotBench MR 审批授权\n该 MR 改动 P99/QPS 压测 timeline 统计，请核对 diff 后 Approve 并 Merge。", []),
+            # True perf_platform Perf positives keep routing on both normal and tagged/handoff entries.
+            ("perf_platform_cli_explicit_with_pilotbench", "用 perf_platform-cli 查 PilotBench 工具状态", ["perf_platform-cli"]),
+            ("perf_platform_cli_explicit_with_pilotbench_tagged",
+             handoff("[scope:small] 用 perf_platform-cli 查 PilotBench 工具状态", "请执行只读查询。"), ["perf_platform-cli"]),
+            ("pilotbench_perf_task_dataset", "在 PilotBench 上提交 Perf Task / 查 Perf Dataset", ["perf_platform-cli"]),
+            ("pilotbench_load_timeline_no_tag", "PilotBench 压测任务 timeline", ["perf_platform-cli"]),
+            ("pilotbench_load_timeline_scope_tagged", "[scope:small] PilotBench 压测任务 timeline", ["perf_platform-cli"]),
+            ("pilotbench_load_timeline_handoff_subject",
+             handoff("[scope:small] PilotBench 压测任务 timeline 对齐", "请按该任务继续整理结果。"), ["perf_platform-cli"]),
+            ("perf_platformperf_mutual_exclusion_pilotbench", "用 perf_platformperf 查 PilotBench 压测任务 timeline", []),
+            # Formal perf_platform Perf workflows from perf_platform-cli SKILL.md / A4 F1.
+            ("pilotbench_perf_dataset_cli", "在 PilotBench 查 perf-dataset 列表", ["perf_platform-cli"]),
+            ("pilotbench_perf_dataset_underscore", "PilotBench perf_dataset 版本对比", ["perf_platform-cli"]),
+            ("pilotbench_perf_plurals_english",
+             "select Perf Datasets, create and stop Perf Tasks in PilotBench, monitor Perf Jobs, export Timelines",
+             ["perf_platform-cli"]),
+            ("pilotbench_perf_tasks_jobs", "在 PilotBench 查看 Perf Tasks 和 Perf Jobs", ["perf_platform-cli"]),
+            ("pilotbench_perf_platform_perf_compare", "用 PilotBench 跑 perf_platform Perf 对比两个模型", ["perf_platform-cli"]),
+            ("pilotbench_benchmark_latency", "在 PilotBench 上跑 benchmark 看 TTFT/TPOT/P95 延迟", ["perf_platform-cli"]),
+            ("pilotbench_perf_compare_tagged",
+             "[scope:small] PilotBench 性能对比任务\n请拉取 Perf Task 123 的 QPS/P99 timeline", ["perf_platform-cli"]),
+        ]
+        for label, prompt, expected in cases:
+            with self.subTest(label=label):
+                got = sorted(mod._match_skills(prompt))
+                self.assertEqual(got, sorted(expected))
+                if not expected:
+                    self.assertNotIn("perf_platform-cli", got)
+
+        # F3: prove the tagged governance negative reaches _tagged_skill_allowed and is
+        # rejected there; restoring the old tagged guard makes this table case fail.
+        guarded_prompt = next(p for label, p, _ in cases if label == "fp_scope_tag_pilotbench_mr_approval")
+        rz, intent = mod._actionable_prompt(guarded_prompt)
+        self.assertEqual(mod._first_content_line(rz), "PilotBench MR 审批授权")
+        self.assertTrue(mod._perf_platform_cli_allowed(intent))
+        self.assertFalse(mod._perf_platform_cli_allowed(mod._first_content_line(rz)))
+        orig_tagged = mod._tagged_skill_allowed
+        calls = []
+
+        def spy(name, first_content):
+            result = orig_tagged(name, first_content)
+            calls.append((name, first_content, result))
+            return result
+
+        mod._tagged_skill_allowed = spy
+        try:
+            self.assertEqual(mod._match_skills(guarded_prompt), [])
+        finally:
+            mod._tagged_skill_allowed = orig_tagged
+        self.assertEqual(calls, [("perf_platform-cli", "PilotBench MR 审批授权", False)])
+
+        def old_tagged_guard(name, first_content):
+            if name != "perf_platform-cli":
+                return orig_tagged(name, first_content)
+            if not first_content:
+                return False
+            rx = next(r for n, r in mod.SKILL_RES if n == name)
+            return bool(rx.search(first_content)) and not mod._perf_platformPERF_RE.search(first_content)
+
+        mod._tagged_skill_allowed = old_tagged_guard
+        try:
+            mutated = mod._match_skills(guarded_prompt)
+        finally:
+            mod._tagged_skill_allowed = orig_tagged
+        self.assertEqual(mutated, ["perf_platform-cli"])
+
     def test_channel_c_manual_poll_shadow_and_relay_host_health_allow(self):
         pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
         cmd = "while true; do sleep 1; nvidia-smi; done"

@@ -53,6 +53,15 @@ SKILL_RULES = (
     ("tune-component-a-serving", r"tune-component-a|component-a\s*调优|serving\s+tuning|maximum\s+stable\s+QPS|(?<![A-Za-z0-9_])infcli(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Pareto(?![A-Za-z0-9_])"),
 )
 SKILL_RES = [(n, re.compile(p, re.I)) for n, p in SKILL_RULES]; _perf_platformPERF_RE = re.compile(r"(?<![A-Za-z0-9_])perf_platformperf(?![A-Za-z0-9_])", re.I)
+_PILOTBENCH_RE = re.compile(r"(?<![A-Za-z0-9_])PilotBench(?![A-Za-z0-9_])", re.I)
+_perf_platform_CLI_BASE_RE = re.compile(r"(?<![A-Za-z0-9_-])perf_platform-cli(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])Perf\s+(?:Dataset|Task)(?![A-Za-z0-9_])", re.I)
+_perf_platform_PERF_INTENT_RE = re.compile(r"压测|发压|吞吐|(?<![A-Za-z0-9_])(?:P99|QPS|timelines?|OpenPerf)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])perf[\s_-]+(?:tasks?|jobs?|runs?|datasets?)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])perf_platform\s+Perf(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])benchmarks?(?![A-Za-z0-9_])|性能对比", re.I)
+def _perf_platform_cli_allowed(text: str) -> bool:
+    if _perf_platformPERF_RE.search(text):
+        return False
+    if _perf_platform_CLI_BASE_RE.search(text):
+        return True
+    return bool(_PILOTBENCH_RE.search(text) and _perf_platform_PERF_INTENT_RE.search(text))
 ALL_SKILLS = tuple(n for n, _ in SKILL_RULES); SKILL_REAL = {n: os.path.realpath(f"{SKILL_ROOT}/{n}/SKILL.md") for n in ALL_SKILLS}
 
 
@@ -255,7 +264,7 @@ def _tagged_skill_allowed(name: str, first_content: str) -> bool:
     )
     if not (extra or rx.search(first_content)):
         return False
-    return name != "perf_platform-cli" or not _perf_platformPERF_RE.search(first_content)
+    return name != "perf_platform-cli" or _perf_platform_cli_allowed(first_content)
 
 
 def _actionable_prompt(prompt: str) -> tuple[str, str] | None:
@@ -364,7 +373,7 @@ def _match_skills(prompt: str) -> list[str]:
                 and "模型" in intent
             )
             if extra or rx.search(intent):
-                if n != "perf_platform-cli" or not _perf_platformPERF_RE.search(intent):
+                if n != "perf_platform-cli" or _perf_platform_cli_allowed(intent):
                     hits.append(n)
     if arch_doc:
         keep_perf = bool(
