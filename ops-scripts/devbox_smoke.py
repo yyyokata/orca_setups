@@ -657,7 +657,7 @@ def scan_targets(clang_tidy, cdb_dir, targets, changed, repo, deadline_mono, wor
         rem = deadline_mono - time.monotonic()
         if rem <= 0: return _scan_result("timeout", "deadline_exceeded", scanned, stats)
         tf, fixes, log = entry["file"], os.path.join(work_dir, "fixes_%d.yaml" % idx), os.path.join(log_dir, "tidy_%d.log" % idx)
-        cmd = [clang_tidy, "-p", cdb_dir, "--checks=-*," + CHECKS, "--header-filter=" + HEADER_FILTER, "--export-fixes", fixes, "--quiet", tf]
+        cmd = [clang_tidy, "-p", cdb_dir, "--checks=-*," + CHECKS, "--header-filter=" + HEADER_FILTER, "--extra-arg=-Wno-error", "--export-fixes", fixes, "--quiet", tf]
         try:
             with open(log, "wb") as fh: proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, timeout=max(0.1, rem))
         except subprocess.TimeoutExpired: return _scan_result("timeout", "deadline_exceeded", scanned, stats, os.path.relpath(tf, repo))
