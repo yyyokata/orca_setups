@@ -2,6 +2,13 @@
 // shared by daily_topdown_report.mjs and its regression tests.
 
 export const BCAST_DEV_EXCL_RE = /整改|脚本化|验收|测试|实测|验证|提速|降本|优化|改造|修复/;
+export const FORMAL_BCAST_RE = /^(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}\s*全队事务播报/;
+export function isFormalBroadcast(bm, { parents = new Map(), dispatchMeta = new Map(), automation = new Set() } = {}) {
+  if (!bm || parents.has(bm.sid) || dispatchMeta.has(bm.sid)) return false;
+  const name = String(bm.name || '');
+  if (BCAST_DEV_EXCL_RE.test(name)) return false;
+  return FORMAL_BCAST_RE.test(name) || automation.has(bm.sid);
+}
 export const BENCH_ROLE = 'Worker:实机压测/环境/盲测';
 export const BENCH_RE = /压测|实机|真机|盲测|火焰图|环境准备|沙箱执行|沙箱复验|动态e2e|benchmark|perf[_-]?bench|perf\s*job|gpu\d|mlu\d|trace.*实证|端到端盲测|压力测试|写边界实核|写边界实测|性能实证/;
 const EXPLICIT_REV_RE = /\baction:a[34]\b|\ba[34]\b|二审|三审|复审|第[2-9]轮.*审|rerun.*review|终审|初审|盲审|独立审阅|对抗审阅|代码审查|代码审阅|code review|gap sweep|verify|verdict|裁决|主审|增量复核|增量主审/;
@@ -12,6 +19,7 @@ const HW_PROTOCOL_RE = /(?:\b(?:abba|abccba)\b|(?:对称)?(?:六|4|6)\s*臂|实�
 const HW_ROLE_RE = /(?:机械执行与(?:数据)?采集器|机械执行与事实采集|高轮次机械执行|纯机械执行与数据采集器|A2\s*执行与事实采集\s*Worker|执行端到端远端压测)/;
 const HW_TASK_ORDER_RE = /任务[:：]\s*在\s*(?:L20[^\n]{0,40})?GPU\s*\d+[^\n]{0,500}(?:对称\s*)?(?:ABBA|ABCCBA|(?:4|6|六)\s*臂)[^\n]{0,100}(?:实测|压测)[^\n]{0,80}清场/is;
 const NO_HW_RE = /(?:不启实机|不触实机|绝不连远端|绝不连远端机|非真实硬件|真实\s*gpu.{0,20}未联调|不把未验证硬件|不运行\s*(?:GPU|负载|压测|远端压测)|不执行(?:硬件|实机|压测|GPU|负载)|不连接\s*(?:GPU|远端|远程)|不登录\s*(?:远端|GPU)|不下载[^\n。；]{0,20}(?:GPU|部署)|(?:严禁|绝不|不)[^\n。；]{0,16}(?:重跑压测|运行远端压测|perf[^\n。；]{0,10}ABBA\s*压测)|而非实机压测)/i;
+const NON_HW_LOCAL_TASK_RE = /CAS\s*原子上线|零外发真机|真机惊舟|Skill\s*路由[^\n]{0,40}窄修|隔离强审/i;
 const BENCH_TOOLING_RE = /(?:bench_runner|bench[-_ ]?runner|压测\s*runner|0-token\s*runner)/i;
 const HW_TOOL_EXEC_RE = /(?:调用|使用|通过|借助|运行)\s*(?:bench_runner|bench[-_ ]?runner|压测\s*runner|0-token\s*runner)/i;
 const HW_DIRECT_EXEC_RE = /(?:执行|做|跑|完成)[^\n。；]{0,12}(?:对称\s*)?(?:ABBA|ABCCBA|(?:4|6|六)\s*臂)\s*(?:实机|真机)?\s*(?:压测|实测|采集)/i;
@@ -103,7 +111,7 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
   if (hasPositiveHwExec) return BENCH_ROLE;
   if (isBlindCodeReview) return hasR2 ? 'Worker:R2+复审' : 'Worker:A3初审';
   if (/\baction:a2\b/.test(tagSrc)) {
-    if (dmTitle && BENCH_RE.test(dmTitle) && !isRework && !DEV_TOOL_RE.test(dmTitle) && !/原子部署|同步推送|脚本/.test(dmTitle) && !hasNoHw && !isBlindCodeReview && !isReadOnlyResearch && !isBenchImplementation) return BENCH_ROLE;
+    if (dmTitle && BENCH_RE.test(dmTitle) && !isRework && !DEV_TOOL_RE.test(dmTitle) && !NON_HW_LOCAL_TASK_RE.test(dmTitle) && !/原子部署|同步推送|脚本/.test(dmTitle) && !hasNoHw && !isBlindCodeReview && !isReadOnlyResearch && !isBenchImplementation) return BENCH_ROLE;
     return (isRework || (hasR2 && !isPostApprovalFollowUp)) ? 'Worker:A2返工' : 'Worker:A2编码首轮';
   }
   if (/\baction:a1\b/.test(tagSrc)) return 'Worker:A1调研';

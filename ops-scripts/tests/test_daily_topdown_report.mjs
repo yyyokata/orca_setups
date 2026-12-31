@@ -6,10 +6,11 @@ import {
   classifyReadStats,
   classifyRole,
   isBenchSkillName,
+  isFormalBroadcast,
   summarizeBenchDecay,
 } from '../daily_topdown_report_lib.mjs';
 
-function makeDispatchCtx(sid, title, spec) {
+function makeDispatchCtx(sid, title, spec, extra = {}) {
   const specHead = String(spec || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
   const dm = {
     id: 'ctx_test',
@@ -18,17 +19,17 @@ function makeDispatchCtx(sid, title, spec) {
     specHead,
     specFull: spec,
     creatorSid: '',
-    followUpOfId: '',
-    retryOfId: '',
-    isFollowUp: false,
-    isRetry: false,
+    followUpOfId: extra.followUpOfId || '',
+    retryOfId: extra.retryOfId || '',
+    isFollowUp: Boolean(extra.isFollowUp),
+    isRetry: Boolean(extra.isRetry),
   };
   return {
     s: { sid, label: title, bucket: 'item_direct' },
     ctx: {
       homes: new Set(),
       parents: new Map([[sid, 'coordinator']]),
-      dispatchMeta: new Map([[sid, { title, specHead, specFull: spec, creatorSid: '', isFollowUp: false, isRetry: false, dispatchIds: new Set(['ctx_test']) }]]),
+      dispatchMeta: new Map([[sid, { title, specHead, specFull: spec, creatorSid: '', isFollowUp: dm.isFollowUp, isRetry: dm.isRetry, dispatchIds: new Set(['ctx_test']) }]]),
       autoNameById: new Map(),
       autoNameBySid: new Map(),
       lookupRevEntry: () => null,
@@ -37,6 +38,24 @@ function makeDispatchCtx(sid, title, spec) {
     },
   };
 }
+
+test('isFormalBroadcast accepts date-prefixed/legacy names and keeps dev/child exclusions', () => {
+  const base = { parents: new Map(), dispatchMeta: new Map(), automation: new Set() };
+  const cases = [
+    [{ sid: 'date', name: '2026-12-30 10:01 全队事务播报' }, {}, true],
+    [{ sid: 'legacy', name: '10:01 全队事务播报' }, {}, true],
+    [{ sid: 'short-hour', name: '2026-12-30 9:05 全队事务播报' }, {}, true],
+    [{ sid: 'non-bcast', name: '2026-12-30 10:01 项目日报' }, {}, false],
+    [{ sid: 'dev', name: '2026-12-30 10:01 全队事务播报 整改回放' }, {}, false],
+    [{ sid: 'child', name: '2026-12-30 10:01 全队事务播报' }, { parents: new Map([['child', 'coordinator']]) }, false],
+    [{ sid: 'disp', name: '10:01 全队事务播报' }, { dispatchMeta: new Map([['disp', {}]]) }, false],
+    [{ sid: 'auto', name: '定时播报' }, { automation: new Set(['auto']) }, true],
+    [{ sid: 'auto-dev', name: '定时播报 测试' }, { automation: new Set(['auto-dev']) }, false],
+  ];
+  for (const [bm, over, expected] of cases) {
+    assert.equal(isFormalBroadcast(bm, { ...base, ...over }), expected, `${bm.sid} ${bm.name}`);
+  }
+});
 
 test('Read SKILL.md uses direct parent skill name, not ancestor path', () => {
   assert.equal(benchSkillNameFromReadPath('/workspace/shared_skills/cli-tool/SKILL.md'), 'cli-tool');
@@ -86,6 +105,50 @@ test('classifyRole restores normal A2 GPU/ABBA/bench_runner execution', () => {
     '[tier:T2|action:A2] 在远端独立沙箱执行 scripts/sandbox_e2e.py 三进程动态验收，并做非 root 生产只读观测。',
   );
   assert.equal(classifyRole(remoteSandbox.s, null, remoteSandbox.ctx), BENCH_ROLE);
+});
+
+test('classifyRole keeps local CAS/Hook narrow fixes out of bench role and retains real bench', () => {
+  const cases = [
+    [
+      '10f6b085',
+      '压测 Skill 路由 L20 误注入窄修与隔离强审',
+      '[scope:small][action:A2] 通道 B 二次窄修：刷新横幅邮件分类与火焰图/架构文档误注入\n精确修复2：裸火焰图及纯架构文档误触发，或与nsys/实机压测/GPU强共现。',
+      {},
+      'Worker:A2编码首轮',
+    ],
+    [
+      '10f6b085-r2',
+      '[scope:small][action:A2] 按A4确认2个P1原地整改与回放',
+      '[scope:small][action:A2] 通道B二次窄修 R2：仅按A4确认的2个P1原地整改',
+      { isFollowUp: true },
+      'Worker:A2返工',
+    ],
+    [
+      '5229d642',
+      '[scope:small][tier:T2|action:A2|m:fast-model-max] Item 415 CAS 原子上线与零外发真机回归',
+      '# [scope:small][tier:T2|action:A2|m:fast-model-max] Item 415 CAS 原子上线 + 重启验活 + 零外发真机回归\n你正在执行 Item 415（orca-chat-bridge 全入口拦截 NO_REPLY）的单出口 CAS 原子上线与真机零外发验收。',
+      {},
+      'Worker:A2编码首轮',
+    ],
+    [
+      'd567054f',
+      '[scope:small][tier:T2|action:A2|m:fast-model-max] Item 408 CAS 原子上线 + 真机惊舟双场景 LLM E...',
+      '[scope:small][tier:T2|action:A2|m:fast-model-max]\nItem 408（Planner Item 407）过审 commit CAS 原子上线、清理旧整群映射、重启验活、离线隔离真机惊舟双场景 LLM E2E 与 orca_setups dev 脱敏同步',
+      {},
+      'Worker:A2编码首轮',
+    ],
+    [
+      '1fc0116c',
+      'Item 348 曼哈顿过载保护 DEV包(1.0.9.5196) 4组构造流量实机对照压测 [review:none][tier:T2|action:A...',
+      '[review:none][tier:T2|action:A2|m:fast-model-max]\nItem 348（曼哈顿 org-a/torch 持续过载保护 !14177）在空闲 GPU 上完成 4 组构造流量对照实测，优先走 bench_runner.py 单次远端编排。',
+      {},
+      BENCH_ROLE,
+    ],
+  ];
+  for (const [sid, title, spec, extra, expected] of cases) {
+    const c = makeDispatchCtx(`s-${sid}`, title, spec, extra);
+    assert.equal(classifyRole(c.s, null, c.ctx), expected, `${sid}: ${title}`);
+  }
 });
 
 test('classifyRole keeps blind review, tool implementation and no-execution exclusions', () => {
