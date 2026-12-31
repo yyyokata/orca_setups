@@ -1186,6 +1186,40 @@ class TestPerfSkillRouteHooks(unittest.TestCase):
         rec = [r for r in self.tel_records() if r["action"] == "skill_route_bash_shadow"][-1]
         self.assertEqual((rec["pattern"], rec["mode"]), ("manual_poll", "shadow"))
 
+    def test_channel_c_ci_poll_allow_and_mixed_keep_manual_poll(self):
+        pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")
+        mod = load_module("pbg_ci_poll_allow", pbg_hook)
+        allow_cases = [
+            "for i in 1 2 3; do sleep 30; timeout 60 cli-tool --json ci-platform pipeline runs get -R org/repo --pipeline 'Unit Tests & Coverage' --run-id 1 > run_${i}.json; done",
+            "while true; do sleep 30; gh run view 123 --json status,conclusion | head -c 200; done",
+            "for i in 1 2; do sleep 25; gh pr checks 123 --watch; done",
+            "for i in 1 2; do sleep 30; python3 '/x/ci_watch.py' status --repo org/repo; done",
+            "for i in 1 2; do sleep 60; OUT=$(timeout 60 cli-tool --json ci-platform pipeline runs get --run-id 1); echo \"$(echo \"$OUT\" | head -1 | tail -c 200)\"; ACT=$(echo \"$OUT\" | tail -1); done",
+        ]
+        mixed_cases = [
+            "while true; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; nvidia-smi; done",
+            "while true; do sleep 30; gh run view 123; cnmon; done",
+            "for i in 1 2; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; pgrep -af bench_runner; ps -ef; done",
+            "for i in 1 2; do sleep 30; gh run view 123; python3 /x/jump_session.py status --session s | head -5; done",
+            "while true; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; ls /tmp/_pull/out; done",
+            "while true; do sleep 30; gh run view 123; tail -n 5 /tmp/artifact.log; done",
+            "for i in 1 2; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; tail -n 5 /tmp/run.log; done",
+            "for i in 1 2; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; cat /tmp/tasks/id.output | tail -40; done",
+            "for i in 1 2; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; bash -c 'tail -n 5 log'; done",
+            "for i in 1 2; do sleep 30; cli-tool --json ci-platform pipeline runs get --run-id 1; if grep -q READY /tmp/run.log; then break; fi; done",
+            "for i in 1 2; do sleep 30; gh run view 123; OUT=$(tail -n 5 /tmp/run.log); echo \"$OUT\"; done",
+            "sleep 30; echo 'cli-tool --json ci-platform pipeline runs get'; tail -n 5 /tmp/run.log",
+            "# cli-tool --json ci-platform pipeline runs get\nsleep 30; tail -n 5 /tmp/run.log",
+        ]
+        for cmd in allow_cases:
+            with self.subTest(cmd=cmd, want="allow"):
+                self.assertFalse(mod._manual_poll(cmd))
+                self.assertNotEqual(mod._perf_bash_pattern(cmd), "manual_poll")
+        for cmd in mixed_cases:
+            with self.subTest(cmd=cmd, want="manual_poll"):
+                self.assertTrue(mod._manual_poll(cmd))
+                self.assertEqual(mod._perf_bash_pattern(cmd), "manual_poll")
+
     def test_channel_c_read_and_native_skill_allow_unread_jump_enforce(self):
         pcp_hook = str(HOOK_DIR / "post_compact_pointer.py")
         pbg_hook = str(HOOK_DIR / "pre_bash_guard.py")

@@ -304,20 +304,22 @@ def _unquoted_skeleton(text: str) -> str:
         out.append(c); i += 1
     return "".join(out)
 
-def _lex_segments(text: str) -> list[list[str]] | None:
+def _lex_segments(text: str, pipes: bool = False):
     try:
         lex = shlex.shlex(_argus_shell_text(text), posix=True, punctuation_chars=";&|\n()")
         lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""
         toks = list(lex)
     except Exception:
-        return None
-    segs, cur = [], []
+        return (None, None) if pipes else None
+    segs, cur, flags = [], [], []
+    pipe = False
     for t in toks:
         if t and set(t) <= _SEP_CHARS:
-            if cur: segs.append(cur); cur = []
+            if cur: segs.append(cur); cur = []; flags.append(pipe)
+            pipe = t == "|"
         else: cur.append(t)
-    if cur: segs.append(cur)
-    return segs
+    if cur: segs.append(cur); flags.append(pipe)
+    return (segs, flags) if pipes else segs
 
 def _exec_tokens(seg: list[str]) -> list[str]:
     i = 0
@@ -557,7 +559,19 @@ def _has_artifact(segs: list[list[str]]) -> bool:
             if _ARTIFACT_RE.search(t) or _QC_STATUS_RE.search(t):
                 return True
     return False
-
+_CI_EVIDENCE_RE = re.compile(r"(?i)nvidia-smi|\bcnmon\b|\bgpu|bench|qps|nsys|docker\s+run|component-a|jump[-_]session|_pull|artifact")
+def _ci_poll_only(text: str, segs: list[list[str]], pipes: list[bool]) -> bool:
+    ci = False
+    for seg in segs:
+        ex = _exec_tokens(seg)
+        while ex and os.path.basename(ex[0]).lower() in ("timeout","nohup","setsid","env","sudo","nice","command","builtin","exec","stdbuf","ionice"):
+            w = os.path.basename(ex.pop(0)).lower()
+            while ex and (ex[0].startswith("-") or _ASSIGN_RE.match(ex[0]) or (w in ("timeout","nice") and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", ex[0]))): ex.pop(0)
+        if not ex: continue
+        b, a = os.path.basename(ex[0]).lower(), [t.lower() for t in ex[1:]]
+        if b.startswith("python") or b in ("bash","sh","zsh"): rest = [t for t in ex[1:] if not t.startswith("-")]; b = os.path.basename(rest[0]).lower() if rest and "-c" not in ex[1:] and "-e" not in ex[1:] else ""; a = []
+        ci = ci or (b == "cli-tool" and "ci-platform" in a and "pipeline" in a and a.index("ci-platform") < a.index("pipeline")) or (b == "gh" and any(t in ("run","pr") for t in a) and any(t in ("view","checks","watch","list") for t in a)) or "ci-watch" in b or "ci_watch" in b
+    return ci and not (_CI_EVIDENCE_RE.search(text) or _has_artifact(segs) or any(not p and _has_readiness_cmd([s]) for s, p in zip(segs, pipes)))
 def _nested_readiness_poll(segs: list[list[str]]) -> bool:
     for nested in _iter_jump_commands(segs):
         text = _strip_heredocs(nested)
@@ -595,9 +609,10 @@ def _manual_poll(cmd: str, depth: int = 0, remote: bool = False) -> bool:
     if "sleep" not in low and not re.search(r"nvidia-smi|\bcnmon\b", low):
         return False
     skel = _unquoted_skeleton(text)
-    segs = _lex_segments(text)
+    segs, pipes = _lex_segments(text, True)
     if segs is None:
         return False
+    ci_only = _ci_poll_only(text, segs, pipes)
     scoped = _has_js(segs) or bool(_PERF_JUMP_RE.search(skel)) or _has_artifact(segs)
     for frag in _poll_loops(skel):
         fsegs = _lex_segments(frag)
@@ -609,7 +624,7 @@ def _manual_poll(cmd: str, depth: int = 0, remote: bool = False) -> bool:
     limit = _REMOTE_SLEEP_LIMIT if remote else _LOCAL_SLEEP_LIMIT
     local_long = _sleep_state(segs, limit) == "long"
     if _has_local_sleep(segs) and (local_long or loop_sleep):
-        if _sleep_probe_hit(segs, local_long, loop_sleep):
+        if _sleep_probe_hit(segs, local_long, loop_sleep) and not (ci_only and local_long and _has_readiness_cmd(segs)):
             return True
         for nested in _nested_commands(segs):
             if _nested_has_probe(nested, depth + 1, local_long, loop_sleep):

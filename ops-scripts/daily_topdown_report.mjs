@@ -1368,7 +1368,7 @@ L.push(`- 纯Bot无人协调按 Bot×主模型（Top ${Math.min(6, pureGroups.le
 const look = cbLayers.automationPatrol.lookAround, patrolOther = cbLayers.automationPatrol.otherPatrol;
 L.push(`- Automation定时巡检拆分：Look around ${look.sessions} 场 ${usd(look.cost)}；其他巡检/验收 ${patrolOther.sessions} 场 ${usd(patrolOther.cost)}（真人消息 ${patrolOther.humanMsgs}）`);
 const bcastLayer = cbLayers.broadcastBody;
-L.push(`- 定时播报本体拆分：fast-model:max run ${bcastLayer.fast-modelMaxRun.sessions} 场 ${usd(bcastLayer.fast-modelMaxRun.cost)}；真人追问会话 ${bcastLayer.humanFollowUp.sessions} 场 ${usd(bcastLayer.humanFollowUp.cost)}（真人消息 ${bcastLayer.humanFollowUp.humanMsgs}）；其他无真人 ${bcastLayer.other.sessions} 场 ${usd(bcastLayer.other.cost)}`);
+L.push(`- 定时播报本体拆分：fast-model:max run ${bcastLayer.dpskMaxRun.sessions} 场 ${usd(bcastLayer.dpskMaxRun.cost)}；真人追问会话 ${bcastLayer.humanFollowUp.sessions} 场 ${usd(bcastLayer.humanFollowUp.cost)}（真人消息 ${bcastLayer.humanFollowUp.humanMsgs}）；其他无真人 ${bcastLayer.other.sessions} 场 ${usd(bcastLayer.other.cost)}`);
 L.push(`- 四层守恒：层次合计 ${usd(coordBreakdown.conservation.layerSum)} = 协调角色合计 ${usd(coordBreakdown.conservation.coordRoleSum)}，Δ=${coordBreakdown.conservation.displayDelta}`);
 L.push('', '### 1.3 各子阶段 / Action 内部逐操作解剖表', '',
   '| Action/角色 | 会话数 | 总USD | 均USD/场 | 均API轮 | bad reread率(postCompactDup+exactSame) | pre_read_guard | 内部 Top 6 操作占比 |',
