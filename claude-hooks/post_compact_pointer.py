@@ -115,6 +115,11 @@ _META_PREFIXES = (
     "<task-notification>",
 )
 _FROM_HEAD_RE = re.compile(r"^\s*(?:────|----)\s+From: .*?\(([^()\n]+)\)\s*(?:────|----)\s*", re.I)
+_chat_BRIDGE_HEAD_RE = re.compile(
+    r"^\s*(?:────|----)\s+From:\s*chat-BRIDGE\s+\(chat-bridge\)\s+\(handoff\)\s+(?:────|----)[ \t]*(?:\r?\n|\Z)",
+    re.I,
+)
+_READONLY_GUEST_LINE_RE = re.compile(r"^permission_mode:[ \t]*readonly_guest[ \t]*\r?$", re.M)
 _WORKER_PREAMBLE = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker."
 _QUOTED_LINE_RE = re.compile(r"^\s*>", re.M)
 _INJECT_LINE_RE = re.compile(r"^\s*(?:\[Your [^\n]*|\[Orca:[^\n]*|\[perf-skill-route\][^\n]*|──── From:[^\n]*)$", re.M)
@@ -280,6 +285,15 @@ def _actionable_prompt(prompt: str) -> tuple[str, str] | None:
         mtype = fm.group(1).strip().lower()
         if mtype != "handoff":
             return None
+        if _chat_BRIDGE_HEAD_RE.match(stripped):
+            zone = stripped[fm.end():]
+            cut = zone.find("<<<chat_MESSAGE_BEGIN")
+            if cut >= 0:
+                zone = zone[:cut]
+            else:
+                zone = re.split(r"\r?\n[ \t]*\r?\n", zone.lstrip(), 1)[0]
+            if _READONLY_GUEST_LINE_RE.search(zone):
+                return None
         body = stripped[fm.end():].strip()
         if body.lower().startswith("subject:"):
             body = body.split(":", 1)[1].lstrip()
