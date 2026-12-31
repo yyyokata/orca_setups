@@ -1,5 +1,6 @@
 """Real temporary Git repos for A/B routing; mocks only at token/triage boundary."""
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
@@ -7,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -470,6 +472,125 @@ class RoutingAndGateTests(unittest.TestCase):
                     rc, manifest, _, _, stderr = self.run_pack(ops_repo, ops_base, f'bad-{label}')
                 self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']), (0, 'PASS', 'v1', 'unknown'))
                 self.assertIn('WARNING: prep_review_pack v2 unavailable', stderr)
+
+
+    def test_shadow_structured_fields_three_states_both_entrypoints(self):
+        repo, base = self.make_repo('orca_setups')
+        self.write(repo, 'scripts/helper.py', 'VALUE = 1\n')
+        self.commit(repo)
+        v2 = pack._load_v2_module()
+        ok_payload = {'content': [{'type': 'text', 'text': '{"level":"L1","triggers":[],"reason":"mock"}'}]}
+
+        def api_ok(*_a, **_k):
+            return ok_payload
+
+        def api_fail(*_a, **_k):
+            raise RuntimeError('simulated api failure')
+
+        channel = {'ORCA_TRIAGE_BASE_URL': 'http://127.0.0.1:1', 'ORCA_TRIAGE_API_KEY': 'test-key',
+                   'ORCA_TRIAGE_MODEL': 'test-model'}
+        cases = (
+            ('min-level-l3', ('--min-level', 'L3'), api_ok,
+             {'min_level': 'L3', 'dpsk_median_level': 'L1', 'triage_skipped_by_flag': False, 'triage_fallback': False}),
+            ('no-llm', ('--no-llm-triage',), api_fail,
+             {'min_level': None, 'dpsk_median_level': None, 'triage_skipped_by_flag': True, 'triage_fallback': True}),
+            ('api-fail', (), api_fail,
+             {'min_level': None, 'dpsk_median_level': None, 'triage_skipped_by_flag': False, 'triage_fallback': True}),
+        )
+        for name, flags, api, expected in cases:
+            with self.subTest(entry='prep_review_pack', state=name):
+                log = self.root / f'prep-{name}.jsonl'
+                with patch.dict(os.environ, {**channel, 'ORCA_PREP_SHADOW_DISABLE': '',
+                                             'ORCA_PREP_SHADOW_LOG': str(log)}), \
+                        patch.object(v2, '_call_triage_api', side_effect=api):
+                    rc, manifest, out, _, _ = self.run_pack(repo, base, f'prep-{name}', '--scope', 'small', *flags)
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line']), (0, 'PASS', 'v2'))
+                self.assertEqual({k: manifest.get(k) for k in expected}, expected)
+                record = json.loads(log.read_text(encoding='utf-8').splitlines()[0])
+                record_keys = ('min_level', 'dpsk_median_level', 'triage_skipped_by_flag')
+                self.assertEqual({k: record.get(k) for k in record_keys}, {k: expected[k] for k in record_keys})
+                self.assertEqual(record['b_triage_fallback'], expected['triage_fallback'])
+            with self.subTest(entry='v2_shadow_main', state=name):
+                out = self.root / 'out' / f'v2-{name}'
+                with patch.dict(os.environ, {**channel, 'ORCA_PREP_SHADOW_DISABLE': '1'}), \
+                        patch.object(v2, '_call_triage_api', side_effect=api), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    rc = v2.main(['--repo', str(repo), '--base', base, '--out', str(out),
+                                  '--scope', 'small', '--skip-static', '--json', *flags])
+                manifest = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+                self.assertEqual((rc, manifest['gate']), (0, 'PASS'))
+                self.assertEqual({k: manifest.get(k) for k in expected}, expected)
+
+    def test_shadow_compare_reject_static_exit2_fields(self):
+        repo, base = self.make_repo('torch')
+        self.write(repo, 'scripts/helper.py', 'VALUE = 1\n')
+        self.commit(repo)
+        log = self.root / 'static2-shadow.jsonl'
+        static2 = {'status': 'rejected', 'exit_code': 2, 'summary': 'simulated static identity mismatch'}
+        env = {'ORCA_PREP_SHADOW_DISABLE': '', 'ORCA_PREP_SHADOW_LOG': str(log), 'ORCA_PREP_SHADOW_SYNC': '1'}
+        with patch.dict(os.environ, env), patch.object(pack, 'static_review', return_value=static2):
+            rc, manifest, _, _, _ = self.run_pack(repo, base, 'static2', '--scope', 'small', skip_static=False)
+        self.assertEqual((rc, manifest['gate'], manifest['routing_line']), (2, 'REJECT_STATIC_EXIT2', 'v1'))
+        record = json.loads(log.read_text(encoding='utf-8').splitlines()[0])
+        self.assertEqual((record['b_gate'], record['b_triage_fallback']), ('REJECT_STATIC_EXIT2', False))
+        self.assertEqual({k: record.get(k) for k in ('min_level', 'dpsk_median_level', 'triage_skipped_by_flag')},
+                         {'min_level': None, 'dpsk_median_level': None, 'triage_skipped_by_flag': False})
+
+    def test_shadow_compare_v1_nonstatic_three_states(self):
+        repo, base = self.make_repo('project-a')
+        self.write(repo, 'scripts/helper.py', 'VALUE = 1\n')
+        self.commit(repo)
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                requests.append(1)
+                text = json.dumps({'level': 'L1', 'triggers': [], 'reason': 'mock'})
+                body = json.dumps({'content': [{'type': 'text', 'text': text}]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        stub = {'ORCA_TRIAGE_BASE_URL': f'http://127.0.0.1:{srv.server_address[1]}',
+                'ORCA_TRIAGE_API_KEY': 'test-key', 'ORCA_TRIAGE_MODEL': 'test-model'}
+        cases = (
+            ('v1-explicit-no-llm', ('--no-llm-triage',), stub, 0,
+             {'min_level': None, 'dpsk_median_level': None, 'triage_skipped_by_flag': True, 'b_triage_fallback': True}),
+            ('v1-explicit-no-llm-no-creds', ('--no-llm-triage',), {}, 0,
+             {'min_level': None, 'dpsk_median_level': None, 'triage_skipped_by_flag': True, 'b_triage_fallback': True}),
+            ('v1-real-fallback', (), {}, 0,
+             {'min_level': None, 'dpsk_median_level': None, 'triage_skipped_by_flag': False, 'b_triage_fallback': True}),
+            ('v1-normal-triage', (), stub, 3,
+             {'min_level': None, 'dpsk_median_level': 'L1', 'triage_skipped_by_flag': False, 'b_triage_fallback': False}),
+            ('v1-no-llm-min-l3', ('--min-level', 'L3', '--no-llm-triage'), stub, 0,
+             {'min_level': 'L3', 'dpsk_median_level': None, 'triage_skipped_by_flag': True, 'b_triage_fallback': True}),
+        )
+        for name, flags, channel, expected_requests, expected in cases:
+            with self.subTest(name=name):
+                log = self.root / f'{name}.jsonl'
+                requests.clear()
+                env = {'ORCA_PREP_SHADOW_DISABLE': '', 'ORCA_PREP_SHADOW_LOG': str(log), 'ORCA_PREP_SHADOW_SYNC': '1'}
+                env.update(channel)
+                with patch.dict(os.environ, env):
+                    rc, manifest, _, _, _ = self.run_pack(repo, base, name, '--scope', 'small', *flags)
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['scenario']),
+                                 (0, 'PASS', 'v1', 'project-a'))
+                records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+                self.assertEqual(len(records), 1)
+                record = records[0]
+                self.assertEqual((record['a_gate'], record['b_gate']), ('PASS', 'PASS'))
+                self.assertEqual({k: record.get(k) for k in expected}, expected)
+                self.assertEqual(len(requests), expected_requests)
 
 
 class ByteCapTests(unittest.TestCase):

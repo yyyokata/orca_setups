@@ -1510,6 +1510,8 @@ def _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, tri
             'b_gate': gate, 'b_level': final_level, 'b_net_prod': d['net_prod'],
             'b_triage_fallback': bool(triage.get('triage_fallback')),
             'code_floor': d['floor']['level'], 'dpsk_median_level': triage.get('dpsk_median_level'),
+            'min_level': d.get('min_level'),
+            'triage_skipped_by_flag': bool(triage.get('triage_skipped_by_flag')),
             'skip_llm_review': bool(d['skip_llm_review']),
             'est_cost_a': round(a_cost, 4), 'est_cost_b': round(b_cost, 4), 'est_delta': round(b_cost - a_cost, 4),
         }
@@ -1625,6 +1627,7 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         'dpsk_reason': triage['dpsk_reason'], 'diff_truncated': triage['diff_truncated'],
         'triage_context': triage['triage_context'],
         'triage_fallback': triage['triage_fallback'], 'fallback_floor': triage['fallback_floor'],
+        'triage_skipped_by_flag': bool(triage.get('triage_skipped_by_flag')),
         'disagreement': d['disagreement'], 'min_level': d['min_level'],
         'seat_plan': v2.SEAT_PLAN.get(final_level, '') if final_level else '',
         'level_reasons': level_reasons,

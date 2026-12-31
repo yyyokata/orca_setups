@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Single review launcher: `start` runs prep_review_pack + static seats; `verify` runs A4 verdict."""
-import argparse, datetime, fcntl, json, os, re, shlex, subprocess, sys, tempfile, time
+import argparse, datetime, fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 PREP_SCRIPT = os.environ.get("ORCA_PREP_SCRIPT", os.path.expanduser("~/.orca/bots/shared-rules/prep_review_pack.py"))
 DISPATCH_REG = os.environ.get("ORCA_REVIEW_DISPATCHES", os.path.expanduser("~/.orca/state/review_dispatches.json"))
 ORCA_BIN = os.environ.get("ORCA_CLI_COMMAND", "orca")
@@ -12,6 +12,16 @@ A1_PROMPT_BYTES = 30 * 1024; A1_DIFF_BYTES = 16 * 1024; A1_FACTS_BYTES = 10 * 10
 A1_MPRE_BYTES = 4 * 1024; A1_FACTS_TAIL_BYTES = 3 * 1024
 A1_PROMPT_HEAD = "你是 A1 预整理助手，仅做客观事实整理，不做主观裁决。仅输出四节 Markdown：1) 文件/模块改动地图；2) 关键改动符号与 1 跳调用影响面；3) 高风险优先核查点；4) 未验证边界。严禁输出 P0/P1 评级、阻断或放行结论、修复建议。\n\n"
 VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "..."}'
+SLIM_FINAL_STAGE = "slim-final"
+SLIM_FINAL_EXEMPT_REASON = "single-round small/L0-L1 exempt"
+SLIM_FINAL_VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "...", "stage": "slim-final"}'
+SLIM_FINAL_ITEMS = (
+    "(a) 整单结构精简：跨文件死代码、过度拆碎封装/冗余胶水层、重复实现；"
+    "写死底线「单调用方的通用基础工具应留基础层，不得误判为过度封装」。",
+    "(b) 测试精简：零散补丁式特化单测、冗余 fixture、可合并的等价用例。",
+    "(c) 热路径语法级确定性开销：直接从源码语法确定的热路径冗余拷贝/分配/重复扫描/锁竞争，"
+    "禁止无实证性能猜想与风格/注释洁癖定为 P1。",
+)
 BLOCKING_RULE = "blocking = (p0 > 0 or p1 > 0 or ESCALATE_TO_L2 or REJECT_DESIGN)"
 LEVELS = ("L0", "L1", "L2", "L3"); LEVEL_RANK = {name: idx for idx, name in enumerate(LEVELS)}
 ROUND_CAP = 3; ROUND_WINDOW = 24 * 3600; ROUND_RETENTION = 7 * 24 * 3600
@@ -35,6 +45,8 @@ def _default_artifact_out(repo_root, base_sha, head_sha):
     repo_name = _safe_slug_part(os.path.basename(os.path.normpath(str(repo_root))), "repo")
     slug = f"{_safe_slug_part(str(base_sha)[:12], 'base')}-{_safe_slug_part(str(head_sha)[:12], 'head')}"
     return os.path.join(os.path.expanduser("~/.orca/review-artifacts"), repo_name, slug)
+def _default_slim_final_artifact_out(repo_root, base_sha, head_sha):
+    return _default_artifact_out(repo_root, base_sha, head_sha) + "-slim-final"
 def _git(repo, *argv):
     try: p = subprocess.run(["git", "-C", repo, *argv], capture_output=True, text=True, timeout=10); return p.stdout.strip() if p.returncode == 0 else None
     except Exception: return None
@@ -57,11 +69,11 @@ def _round_key(args, rid, head_sha):
     raw = _git(args.repo, "for-each-ref", f"--points-at={head_sha}", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes") or ""
     cands = {b for ref, _, sym in (ln.partition("\t") for ln in raw.splitlines()) if not sym and (b := _ref_branch(ref)) and b != base_branch}
     return f"{rid}|branch:{next(iter(cands))}" if len(cands) == 1 else f"{rid}|detached:{head_sha}"
-def _resolve_target(args):
+def _resolve_target(args, default_out_fn=_default_artifact_out):
     repo = args.repo; common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     common_dir = os.path.realpath(common if common and os.path.isabs(common) else os.path.join(repo, common) if common else repo)
     repo_root = _git(repo, "rev-parse", "--show-toplevel") or repo; base_sha = _rev_commit(repo, args.base); head_sha = _rev_commit(repo, args.head)
-    out_dir = args.out if args.out is not None else _default_artifact_out(repo_root, base_sha, head_sha)
+    out_dir = args.out if args.out is not None else default_out_fn(repo_root, base_sha, head_sha)
     return {"repo_root": repo_root, "common_dir": common_dir, "base_sha": base_sha, "head_sha": head_sha, "out_dir": out_dir, "round_key": _round_key(args, common_dir, head_sha)}
 def _validate_args(args):
     if not args.scope: return "ERROR: 必须显式提供 --scope small|medium|large（不得以 --max-net/--no-bloat-gate 或缺省代替；无标输入请报告缺失，禁止猜分档）"
@@ -395,6 +407,217 @@ def _cmd_verify(args):
     with open(spec, "w", encoding="utf-8") as f: f.write(_verify_spec(args.pack, pack_path, args.findings, args.escalate_from, args.round, scope, m.get("a1_prep") == "ok", level, base_level))
     repo_name = os.path.basename(os.path.normpath(args.pack)); title = f"[review:{level}][scope:{scope}][action:A4][round:R{args.round}] Verify review ({repo_name})"
     return _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, args.pack, "a4", level, args.round, scope)
+def _slim_final_exempt(scope, level, multi_round, force):
+    reasons = []
+    if scope != "small": reasons.append(f"scope={scope} (only small can exempt)")
+    if level not in ("L0", "L1"): reasons.append(f"effective_level={level} (L2/L3 must run)")
+    if multi_round: reasons.append("multi-round")
+    if force: reasons.append("force")
+    return (True, SLIM_FINAL_EXEMPT_REASON) if not reasons else (False, "execute: " + "; ".join(reasons))
+def _slim_final_out_error(repo_root, out_dir, base_sha, head_sha, dry_run=False):
+    out_real = os.path.realpath(os.path.abspath(out_dir)); repo_real = os.path.realpath(os.path.abspath(repo_root))
+    if out_real == repo_real or out_real.startswith(repo_real + os.sep):
+        return f"BLOCKED: --out 必须在仓库外（只读工作区）: {out_dir}"
+    start_real = os.path.realpath(os.path.abspath(_default_artifact_out(repo_root, base_sha, head_sha)))
+    if out_real == start_real or start_real.startswith(out_real + os.sep):
+        return f"BLOCKED: --out 不得与 start 默认轮次产物目录冲突（start_default={start_real}）: {out_dir}"
+    if os.path.isfile(out_real): return f"BLOCKED: --out 指向已有文件: {out_dir}"
+    if os.path.isdir(out_real) and os.listdir(out_real):
+        meta_path = os.path.join(out_real, "slim_final_meta.json")
+        if not os.path.isfile(meta_path):
+            return f"BLOCKED: --out 目录非空且非 slim-final 产物目录（禁止覆盖既有轮次产物）: {out_dir}"
+        try:
+            with open(meta_path, encoding="utf-8") as f: old = json.load(f)
+        except Exception:
+            return f"BLOCKED: --out 中 slim_final_meta.json 不可读（拒绝覆盖）: {out_dir}"
+        if not isinstance(old, dict) or old.get("stage") != SLIM_FINAL_STAGE or old.get("base_sha") != base_sha or old.get("head_sha") != head_sha:
+            return f"BLOCKED: --out 已是其他基线/HEAD 的 slim-final 目录（禁止混写）: {out_dir}"
+        if dry_run:
+            if old.get("dry_run") is not True:
+                return f"BLOCKED: --dry-run 拒绝覆写已有真实 slim-final meta（dry_run={old.get('dry_run')!r}）: {out_dir}"
+            verdict_path = os.path.join(out_real, "verdict.json")
+            if os.path.isfile(verdict_path):
+                try:
+                    with open(verdict_path, encoding="utf-8") as f: old_verdict = json.load(f)
+                except Exception:
+                    return f"BLOCKED: --dry-run 拒绝覆写不可读的既有 verdict.json: {out_dir}"
+                if not isinstance(old_verdict, dict) or old_verdict.get("dry_run") is not True:
+                    return f"BLOCKED: --dry-run 拒绝覆写已有真实 verdict.json: {out_dir}"
+    return None
+def _slim_final_spec(pack_path, scope, level, a1_inject=False):
+    out = os.path.dirname(pack_path)
+    lines = _diff_guard(out, a1_inject) + [
+        _spec_guard(a1_inject), f"Review pack: {pack_path}",
+        f"Stage: slim-final; role: a4 (single-seat final simplification); scope: {scope}; effective_level: {level}",
+        "本次为合入前整单纯精简终审，审查范围严格限定以下三项（不得扩展为其他审查项）：",
+        *SLIM_FINAL_ITEMS,
+        f"P2/P3 分流：{_triage(scope)}。",
+    ] + _pack_inputs(out, a1_inject)
+    lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{SLIM_FINAL_VERDICT_SCHEMA}；{BLOCKING_RULE}；stage 固定为 \"slim-final\"。")
+    return "\n".join(lines) + "\n"
+def _slim_final_triage_evidence(m, dry_run, prep):
+    dry_skip = bool(dry_run and "--no-llm-triage" in prep)
+    votes = m.get("dpsk_votes") if isinstance(m.get("dpsk_votes"), list) else []
+    vote_levels = [v.get("level") for v in votes if isinstance(v, dict) and v.get("level")]
+    fallback = bool(m.get("triage_fallback"))
+    if dry_skip:
+        mode, called = "skipped_zero_llm_dry_run", False
+    elif vote_levels and not fallback:
+        mode, called = "actual_llm_triage", True
+    elif votes:
+        mode, called = "llm_triage_failed_fallback", True
+    elif fallback:
+        mode, called = "fallback_no_llm_result", False
+    else:
+        mode, called = "skipped", False
+    return {
+        "mode": mode, "llm_triage_called": called, "dry_run_zero_llm": dry_skip,
+        "routing_line": m.get("routing_line"), "scenario": m.get("scenario"),
+        "code_floor": m.get("code_floor"), "effective_level": m.get("effective_level"),
+        "dpsk_level": m.get("dpsk_level"), "dpsk_median_level": m.get("dpsk_median_level"),
+        "dpsk_votes_count": len(votes), "vote_levels": vote_levels,
+        "triage_fallback": fallback, "fallback_floor": m.get("fallback_floor"),
+        "dpsk_reason": m.get("dpsk_reason"),
+    }
+def _cmd_slim_final(args):
+    if not args.scope: print("ERROR: 必须显式提供 --scope small|medium|large（禁止猜分档）", file=sys.stderr); return 2
+    target = _resolve_target(args, default_out_fn=_default_slim_final_artifact_out)
+    args.out = out_dir = target["out_dir"]; base_sha, head_sha = target["base_sha"], target["head_sha"]
+    err = _slim_final_out_error(target["repo_root"], out_dir, base_sha, head_sha, dry_run=bool(args.dry_run))
+    if err: print(err, file=sys.stderr); return 2
+    prev_meta = {}
+    old_meta_path = os.path.join(out_dir, "slim_final_meta.json")
+    if os.path.isfile(old_meta_path):
+        try:
+            with open(old_meta_path, encoding="utf-8") as f: prev_meta = json.load(f)
+        except Exception:
+            prev_meta = {}
+    # prep's static checker refuses an existing static-card output path. Once _slim_final_out_error has
+    # confirmed same stage/BASE/HEAD ownership and dry-run protection, every rerun in this directory
+    # (dry-run -> real, worker retry, exempt -> --force, failed prep/validation) must clear the old
+    # ordinary static-card directory before prep. A symlink is never followed.
+    stale_static = os.path.join(out_dir, "static-card")
+    if (isinstance(prev_meta, dict) and prev_meta.get("stage") == SLIM_FINAL_STAGE
+            and prev_meta.get("base_sha") == base_sha and prev_meta.get("head_sha") == head_sha
+            and os.path.isdir(stale_static) and not os.path.islink(stale_static)):
+        shutil.rmtree(stale_static, ignore_errors=True)
+    # Real runs use the normal prep triage path; --dry-run keeps zero-LLM by passing --no-llm-triage
+    # and records that the resulting level is deterministic/fallback evidence rather than actual triage.
+    prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head,
+            "--out", out_dir, "--mode", "full", "--role", "a4", "--scope", args.scope]
+    prep += (["--min-level", args.min_level] if args.min_level else []) + (["--max-net", str(args.max_net)] if args.max_net is not None else []) + (["--no-bloat-gate"] if args.no_bloat_gate else [])
+    if args.cpp_fact_card is not None: prep += ["--cpp-fact-card", args.cpp_fact_card]
+    if args.dry_run: prep.append("--no-llm-triage")
+    repo_name = os.path.basename(os.path.normpath(target["repo_root"])) or "repo"
+    def persist_failure(decision, prep_rc, error, **extra):
+        reason = extra.pop("reason", decision)
+        meta = {
+            "stage": SLIM_FINAL_STAGE, "decision": decision, "exempt": False, "reason": reason,
+            "scope": args.scope, "effective_level": None, "multi_round": bool(args.multi_round), "force": bool(args.force),
+            "dry_run": bool(args.dry_run), "base_sha": base_sha, "head_sha": head_sha, "repo": target["repo_root"],
+            "out_dir": os.path.realpath(os.path.abspath(out_dir)), "prev_pack": args.prev_pack,
+            "prep": {"script": PREP_SCRIPT, "args": prep, "mode": "full", "role": "a4",
+                     "gate": extra.pop("gate", None), "effective_level": None,
+                     "routing_line": extra.pop("routing_line", None), "scenario": extra.pop("scenario", None),
+                     "manifest": os.path.join(out_dir, "manifest.json"), "cpp_fact_card": args.cpp_fact_card,
+                     "max_net": args.max_net, "no_bloat_gate": bool(args.no_bloat_gate)},
+            "seat": None, "spec": None, "launched": False, "worker_rc": None, "a1_prep": None,
+            "verdict_path": os.path.join(out_dir, "verdict.json"),
+            "prep_rc": prep_rc, "error": error, **extra,
+        }
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            _write_json(os.path.join(out_dir, "slim_final_meta.json"), meta)
+        except OSError as exc:
+            print(f"WARNING: 无法写入失败元数据 slim_final_meta.json: {exc}", file=sys.stderr)
+    p = subprocess.run(prep, text=True, capture_output=True, env=dict(os.environ, ORCA_PREP_SHADOW_DISABLE="1"))
+    if p.stdout: print(p.stdout, end="" if p.stdout.endswith("\n") else "\n")
+    if p.stderr: print(p.stderr, end="", file=sys.stderr)
+    if p.returncode != 0:
+        persist_failure("prep_failed", p.returncode, (p.stderr or p.stdout or "").strip()[-2000:],
+                        reason=f"prep_failed: rc={p.returncode}")
+        return p.returncode
+    mpath = os.path.join(out_dir, "manifest.json")
+    try:
+        with open(mpath, encoding="utf-8") as f: m = json.load(f)
+    except Exception as exc:
+        msg = f"manifest.json 不可读: {exc}"; print(f"ERROR: {msg}", file=sys.stderr)
+        persist_failure("validation_failed", 0, msg, reason=f"validation_failed: {msg}")
+        return 2
+    if not isinstance(m, dict):
+        msg = "manifest.json 非 JSON 对象"; print(f"ERROR: {msg}", file=sys.stderr)
+        persist_failure("validation_failed", 0, msg, reason=f"validation_failed: {msg}")
+        return 2
+    def fail_validation(msg):
+        print(f"ERROR: {msg}", file=sys.stderr)
+        persist_failure("validation_failed", 0, msg, reason=f"validation_failed: {msg}",
+                        gate=m.get("gate"), routing_line=m.get("routing_line"), scenario=m.get("scenario"))
+        return 2
+    if m.get("scope") != args.scope: return fail_validation(f"manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致")
+    if m.get("gate") != "PASS": return fail_validation(f"prep gate={m.get('gate')!r} 非 PASS")
+    level = m.get("effective_level")
+    if level not in LEVEL_RANK: return fail_validation(f"prep effective_level 非法或缺失: {level!r}")
+    if args.min_level and LEVEL_RANK[level] < LEVEL_RANK[args.min_level]:
+        return fail_validation(f"prep effective_level={level!r} 低于 --min-level {args.min_level}（单向升档未生效）")
+    triage = _slim_final_triage_evidence(m, bool(args.dry_run), prep)
+    exempt, reason = _slim_final_exempt(args.scope, level, args.multi_round, args.force)
+    os.makedirs(out_dir, exist_ok=True)
+    meta = {
+        "stage": SLIM_FINAL_STAGE, "decision": "exempt" if exempt else "execute", "exempt": exempt, "reason": reason,
+        "scope": args.scope, "effective_level": level, "multi_round": bool(args.multi_round), "force": bool(args.force),
+        "dry_run": bool(args.dry_run), "base_sha": base_sha, "head_sha": head_sha, "repo": target["repo_root"],
+        "out_dir": os.path.realpath(os.path.abspath(out_dir)), "prev_pack": args.prev_pack,
+        "triage": triage,
+        "decision_basis": ("dry-run: --no-llm-triage skipped zero-LLM; level uses prep deterministic/fallback evidence, no actual LLM triage called"
+                           if args.dry_run else f"real prep triage mode={triage['mode']}"),
+        "prep": {"script": PREP_SCRIPT, "args": prep, "mode": m.get("mode"), "role": m.get("role"),
+                 "gate": m.get("gate"), "effective_level": level, "routing_line": m.get("routing_line"),
+                 "scenario": m.get("scenario"), "manifest": mpath, "cpp_fact_card": args.cpp_fact_card,
+                 "max_net": args.max_net, "no_bloat_gate": bool(args.no_bloat_gate),
+                 "manifest_max_net": m.get("max_net"), "effective_max_net": m.get("effective_max_net"),
+                 "net_prod": m.get("net_prod")},
+        "seat": None, "spec": None, "launched": False, "worker_rc": None, "a1_prep": None,
+        "verdict_path": os.path.join(out_dir, "verdict.json"),
+    }
+    if args.dry_run:
+        print(f"DRY-RUN SLIM-FINAL: triage={triage['mode']} zero_llm=true (--no-llm-triage); no actual LLM triage called; "
+              f"routing_line={triage['routing_line']} scenario={triage['scenario']} code_floor={triage['code_floor']} "
+              f"effective_level={level} fallback_floor={triage['fallback_floor']} reason={triage['dpsk_reason']}")
+    else:
+        print(f"SLIM-FINAL: triage={triage['mode']} routing_line={triage['routing_line']} scenario={triage['scenario']} "
+              f"votes={triage['dpsk_votes_count']} vote_levels={triage['vote_levels']} effective_level={level} "
+              f"fallback_floor={triage['fallback_floor']} reason={triage['dpsk_reason']}")
+    if exempt:
+        verdict = {"p0": 0, "p1": 0, "blocking": False, "p2_count": 0,
+                   "summary": SLIM_FINAL_EXEMPT_REASON, "stage": SLIM_FINAL_STAGE,
+                   "exempt": True, "reason": SLIM_FINAL_EXEMPT_REASON}
+        if args.dry_run: verdict["dry_run"] = True
+        _write_json(meta["verdict_path"], verdict)
+        _write_json(os.path.join(out_dir, "slim_final_meta.json"), meta)
+        print(f"{'DRY-RUN ' if args.dry_run else ''}SLIM-FINAL: exempt reason={SLIM_FINAL_EXEMPT_REASON} scope={args.scope} effective_level={level} verdict={meta['verdict_path']}")
+        return 0
+    a1 = _a1_prep(argparse.Namespace(**{**vars(args), "round": 1}), m, args.a1_prep or "off")
+    if a1.get("status") not in ("skip", "dry-run"):
+        m["a1_prep"] = a1["status"]; _write_json(mpath, m)
+    meta["a1_prep"] = a1
+    pack_path = os.path.join(out_dir, "review-pack.md")
+    spec = os.path.join(out_dir, "spec-slim-final-0.md")
+    with open(spec, "w", encoding="utf-8") as f: f.write(_slim_final_spec(pack_path, args.scope, level, a1.get("inject", False)))
+    meta["spec"] = spec; meta["seat"] = {"role": "a4", "model": FRONTIER_MODEL, "effort": "high", "count": 1}
+    title = f"[review:{level}][scope:{args.scope}][action:A4][slim-final] Final simplification review ({repo_name})"
+    cmd = _worker_cmd(title, spec, FRONTIER_MODEL, "high", args)
+    if not args.dry_run and os.path.isfile(meta["verdict_path"]): os.unlink(meta["verdict_path"])
+    print(f"{'DRY-RUN ' if args.dry_run else ''}SLIM-FINAL: execute reason={reason} seat=gpt:high model={FRONTIER_MODEL} effort=high count=1 spec={spec}")
+    try:
+        rc = _launch(cmd, args.dry_run, out_dir, "a4", level, 1, args.scope)
+    except OSError as exc:
+        print(f"ERROR: worker-start 启动失败: {type(exc).__name__}: {exc}", file=sys.stderr)
+        meta["worker_error"] = f"{type(exc).__name__}: {exc}"
+        _write_json(os.path.join(out_dir, "slim_final_meta.json"), meta)
+        return 2
+    meta["launched"] = not args.dry_run; meta["worker_rc"] = None if args.dry_run else rc
+    _write_json(os.path.join(out_dir, "slim_final_meta.json"), meta)
+    return rc
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -417,7 +640,20 @@ def main(argv=None):
     v.add_argument("--item", type=int, default=None); v.add_argument("--escalate-from", type=_level_arg, default=None)
     v.add_argument("--min-level", type=_level_arg, default=None)
     v.add_argument("--round", type=int, default=1); v.add_argument("--dry-run", action="store_true")
+    sf = sub.add_parser("slim-final")
+    sf.add_argument("--repo", required=True); sf.add_argument("--base", required=True)
+    sf.add_argument("--head", default="HEAD"); sf.add_argument("--out", default=None)
+    sf.add_argument("--worktree", required=True); sf.add_argument("--repo-project", default=None)
+    sf.add_argument("--item", type=int, default=None); sf.add_argument("--prev-pack", default=None)
+    sf.add_argument("--scope", choices=["small", "medium", "large"], default=None)
+    sf.add_argument("--min-level", type=_level_arg, default=None)
+    sf.add_argument("--max-net", type=int, default=None); sf.add_argument("--no-bloat-gate", action="store_true")
+    sf.add_argument("--multi-round", action="store_true"); sf.add_argument("--force", action="store_true")
+    sf.add_argument("--cpp-fact-card", default=None)
+    sf.add_argument("--a1-prep", choices=["auto", "on", "shadow", "off"], default=None)
+    sf.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    return _cmd_start(args) if args.cmd == "start" else _cmd_verify(args)
+    if args.cmd == "start": return _cmd_start(args)
+    return _cmd_slim_final(args) if args.cmd == "slim-final" else _cmd_verify(args)
 if __name__ == "__main__":
     sys.exit(main())
