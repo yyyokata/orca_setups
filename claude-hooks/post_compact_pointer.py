@@ -20,8 +20,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -430,6 +432,68 @@ def _orca_root() -> str:
     )
 
 
+_RELAY_JS = (
+    "const{DatabaseSync}=require('node:sqlite'),db=new DatabaseSync(process.env.PCP_ORCH_DB,{readOnly:true});"
+    "try{db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=1000');}catch(e){}"
+    "const runs={};for(const r of db.prepare('SELECT id,coordinator_orca_session_id c FROM runs').all())if(r.id&&r.c)runs[String(r.id).trim().toLowerCase()]=String(r.c).trim().toLowerCase();"
+    "const sidOf=h=>{h=String(h||'').trim().toLowerCase();return h.startsWith('orca_session_id:')?h.slice(16).trim():(h.startsWith('run:')?runs[h.slice(4).trim()]||'':'');};"
+    "const re=/\\[rollover-relay(?::[^\\]]*)?\\]/;"
+    "const rows=db.prepare(\"SELECT m.from_handle fh,m.to_handle th,m.subject s,m.body b FROM messages m JOIN bot_requests br ON br.message_id=m.id WHERE br.from_bot_id=br.to_bot_id AND br.from_bot_id IS NOT NULL AND br.from_bot_id!='' AND br.purpose='handoff' AND (m.body LIKE '%[rollover-relay%' OR m.subject LIKE '%[rollover-relay%') ORDER BY m.created_at DESC,m.sequence DESC\").all();"
+    "const sid=String(process.env.PCP_SID||'').trim().toLowerCase();let out={};"
+    "for(const r of rows){if(!re.test(String(r.s||''))&&!re.test(String(r.b||'')))continue;const old=sidOf(r.fh),nw=sidOf(r.th);if(old===sid&&nw&&nw!==old){out={new_sid:nw,subject:String(r.s||'')};break;}}"
+    "process.stdout.write(JSON.stringify(out));"
+)
+
+
+def _relay_title_open(adb: str, cand: str) -> str | None:
+    try:
+        conn = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=0.5)
+        try:
+            q = "SELECT 1 FROM agent_session_tabs WHERE lower(session_id)=? UNION ALL SELECT 1 FROM agent_session_background WHERE lower(session_id)=? LIMIT 1"
+            if not conn.execute(q, (cand, cand)).fetchone(): return None
+            row = conn.execute("SELECT json_extract(record_json, '$.conversationName') FROM agent_session_records WHERE lower(session_id)=? LIMIT 1", (cand,)).fetchone()
+            return str(row[0]).strip() if row and row[0] else ""
+        finally: conn.close()
+    except Exception: return None
+
+
+def _relay_cache_read(sid: str, adb: str) -> tuple[str, str] | None:
+    try:
+        with open(f"/tmp/claude-out/.pcp_relay_{sid[:8]}.json", encoding="utf-8") as fh: c = json.load(fh)
+        ns = str(c.get("new_sid") or "").strip().lower()
+        title = _relay_title_open(adb, ns) if ns and ns != sid else None
+        if title is not None: return ns, title or str(c.get("subject") or "").strip() or "新子对话"
+        if ns: os.remove(f"/tmp/claude-out/.pcp_relay_{sid[:8]}.json")
+    except Exception: pass
+    return None
+
+
+def _relay_detect_open() -> tuple[str, str] | None:
+    """Cold-path only: detect an open rollover-relay target for the current session (fail-open)."""
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip().lower()
+    if not sid: return None
+    root = _orca_root()
+    adb = os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(root, "agent-session-domain.db")
+    odb = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.join(root, "orchestration.db")
+    cached = _relay_cache_read(sid, adb)
+    if cached: return cached
+    node = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/bin/node")
+    if not odb or not os.path.isfile(odb) or not node or (os.path.sep in node and not os.path.isfile(node)): return None
+    try:
+        proc = subprocess.run([node, "-e", _RELAY_JS], capture_output=True, text=True, timeout=1.5, env=dict(os.environ, PCP_ORCH_DB=odb, PCP_SID=sid))
+        found = json.loads(proc.stdout or "{}") if proc.returncode == 0 else {}
+    except Exception: return None
+    new_sid = str(found.get("new_sid") or "").strip().lower() if isinstance(found, dict) else ""
+    if not new_sid or new_sid == sid: return None
+    title = _relay_title_open(adb, new_sid)
+    if title is None: return None
+    res = (new_sid, title or str(found.get("subject") or "").strip() or "新子对话")
+    try:
+        os.makedirs("/tmp/claude-out", exist_ok=True)
+        with open(f"/tmp/claude-out/.pcp_relay_{sid[:8]}.json", "w", encoding="utf-8") as fh: json.dump({"new_sid": new_sid, "subject": str(found.get("subject") or "")}, fh)
+    except Exception: pass
+    return res
+
 _IDENTITY_CACHE: dict = {}
 
 
@@ -582,13 +646,31 @@ def _build_message(
         card_path = _ensure_subchat_card(bot_dir, transcript_path, event)
         limit_mb = limit_bytes / (1024.0 * 1024.0)
         if bot_dir:
-            heavy = calls >= 2 * SUBCHAT_CALLS_MIN or size_bytes >= 2 * limit_bytes
-            suggest = "强烈建议新开子对话衔接" if heavy else "建议新开子对话衔接"
+            relay = _relay_detect_open()
+            if relay is not None:
+                new_sid, new_title = relay
+                new_sid8 = new_sid[:8]
+                msg = (
+                    f"ℹ️ [已拉起接力新子对话 · 防重入] 本子对话已交接至「{new_title}」（chat:{new_sid8}），**严禁重复拉起第二个接力新子对话**，严禁自关旧对话。若本轮仅是接力新子对话的销账回执（Re:）且无 Owner 新提问，请直接回复 NO_REPLY 静默收口；若有 Owner 新提问，正常答复后在文末 1 行提醒 Owner 点进「{new_title}」续聊即可。"
+                )
+                if event == "SessionStart" and transcript_path:
+                    msg = f"[post_compact_pointer] Compaction #{effective_compacts} (`{transcript_path}`).\n" + msg
+                return msg, f"relay_already_open:{new_sid8}"
+            bot_name = "<你的Bot名>"
+            try:
+                with open(os.path.join(bot_dir, "bot.json"), encoding="utf-8") as fh: bdata = json.load(fh)
+                if isinstance(bdata, dict) and str(bdata.get("name") or "").strip(): bot_name = str(bdata["name"]).strip()
+            except Exception: pass
+            sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip().lower()
+            sid8 = sid[:8] if sid else "<sid8>"
             msg = (
                 f"⚠️ [子对话轻量换新指令] 当前 Bot 子对话上下文已达换新阈值（{size_mb:.2f}MB / 压缩 {effective_compacts} 次 / 实测 {calls} 轮，阈值 >={limit_mb:g}MB 或 >={WORKER_COMPACT_MIN} 次压缩或 >={SUBCHAT_CALLS_MIN} 轮）。交接卡已落盘：`{card_path}`。请严格遵守 3 条硬规则：\n"
                 f"1. 先执行 `orca bot item comment <n> --file {card_path}`，固化卡片与 Scratch 路径（如存在）。\n"
-                "2. **入站先销再交割 + 两步握手防 `open_bot_requests` 锁死**：先执行 `orca orchestration reply --id <msg>` 销账全部入站请求；若为 Bot 自主子对话向自己发 `--chat new --type handoff` 接力，须在 handoff 正文首行要求新会话先 `orca orchestration reply --id <msg>` 销账再续做，旧会话本轮不自关（待接棒回执后再静默关闭）；仅当无活跃 Worker 且无绑定该 `chat_id` 的启用中 `--once` wait/automation 时才可自关。\n"
-                f"3. **Owner 参与子对话**：严禁自关，答完后在文末附 1 行轻提示：`本子对话已达 {size_mb:.2f} MB / {effective_compacts} 次压缩，交接卡已落盘 {card_path}，{suggest}`。"
+                f"2. **入站先销再交割 + 两步握手防 `open_bot_requests` 锁死**：先执行 `orca orchestration reply --id <msg>` 销账全部入站请求；若为 Bot 自主子对话向自己发 `--chat new --type handoff` 接力，顺手建议在自交接正文首行带 `[rollover-relay:from={sid8}]`（仅换新接力场景；普通平行拆子话题不带），并要求新会话先 `orca orchestration reply --id <msg>` 销账再续做，旧会话本轮不自关（待接棒回执后再静默关闭）；仅当无活跃 Worker 且无绑定该 `chat_id` 的启用中 `--once` wait/automation 时才可自关。\n"
+                "3. **Owner 参与子对话（自动预拉接力新对话，严禁自关）**：先正常答完 Owner 本轮问题，并在**同一轮内**直接自动发起接力新子对话（零额外追问）：\n"
+                f"   `orca orchestration send --to bot:{bot_name} --chat new --type handoff --subject '<延续原题的清晰标题>' --body-file <file>`\n"
+                f"   要求 `--body-file` 首行含 `[rollover-relay:from={sid8}]` 且明确要求新会话先 `orca orchestration reply --id <msg>` 销账再承接，附交接卡 `{card_path}` 核心要点、关联 Item、Scratch/文件路径与下一步动作。\n"
+                "   严禁本轮自关旧对话；回复 Owner 文末附 1 行清晰标出新子对话标题：`已自动为您拉起接力新子对话「<新标题>」，点过去即可接着聊；本旧对话将在确认交接就绪且空闲几分钟后自动关闭。`"
             )
         else:
             msg = (

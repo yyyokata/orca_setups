@@ -133,6 +133,9 @@ HOME_AUTO_RESET_COMPACTS = 1
 HOME_AUTO_RESET_IDLE_MS = 15 * 60 * 1000
 OVERLIMIT_SUBCHAT_BYTES, OVERLIMIT_SUBCHAT_COMPACTS, OVERLIMIT_SUBCHAT_IDLE_MS = 5 * 1024 * 1024, 2, 30 * 60 * 1000
 CLOSE_BATCH_SIZE = 100
+RELAY_CLOSE_GRACE_MS = 5 * 60 * 1000
+RELAY_SCAN_WINDOW_MS = 48 * 60 * 60 * 1000
+RELAY_MARKER_RE = re.compile(r"\[rollover-relay(?::[^\]]*)?\]")
 TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
     {
         "completed",
@@ -1616,8 +1619,8 @@ def _default_session_meta_resolver(session_db_path: str | None = None) -> Callab
     return resolve
 
 
-def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session_db_path: str | None = None, profile_db_path: str | None = None) -> dict[str, Any] | None:
-    """Single read-only DB snapshot for zombie classification and Home safety checks."""
+def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session_db_path: str | None = None, profile_db_path: str | None = None, relay_scan_only: bool = False) -> dict[str, Any] | None:
+    """Single read-only DB snapshot for zombie classification, Home safety checks, and relay scan."""
     odb, adb = orch_db_path or ORCHESTRATION_DB, session_db_path or AGENT_SESSION_DB
     if not (os.path.isfile(odb) and os.path.isfile(adb)): return None
     node_bin = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.join(HOME, ".local", "lib", "node", "bin", "node")
@@ -1626,24 +1629,30 @@ def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session
         "const {DatabaseSync}=require('node:sqlite'),fs=require('fs');"
         "const adb=new DatabaseSync(process.argv[1],{readOnly:true}), odb=new DatabaseSync(process.argv[2],{readOnly:true});"
         "try{adb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');odb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');"
-        "const liveSessions={}, launchDirs={}, openTurnSessions={}, globalOpenSessions={}, runToCoord={}, detachedRuns={}, sessions={};"
+        "const liveSessions={}, launchDirs={}, openTurnSessions={}, globalOpenSessions={}, runToCoord={}, detachedRuns={}, sessions={};let ok=true,errs=[],resources={},contexts={},itemChatIds=[],itemLinks=[],textHashes=[],actorChatIds=[],relayMsgs=[],relayOnly=process.argv[4]==='1';"
+        "for(const r of adb.prepare('SELECT lower(session_id) s FROM agent_session_tabs UNION SELECT lower(session_id) s FROM agent_session_background').all()){"
+        "  if(r.s) globalOpenSessions[String(r.s)]=1;}"
+        "for(const r of odb.prepare('SELECT id, coordinator_orca_session_id c, coordinator_handle h FROM runs').all()){"
+        "  if(r.c){const id=String(r.id);runToCoord[id]=String(r.c).toLowerCase();runToCoord[id.toLowerCase()]=String(r.c).toLowerCase();}"
+        "  else if(!r.h) detachedRuns[String(r.id)]=1;}"
+        "if(!relayOnly){"
         "for(const r of adb.prepare('SELECT r.session_id, r.record_json, c.last_activity_at la FROM agent_session_records r LEFT JOIN journal_chat_state c ON c.session_id=r.session_id').all()){"
         "  const raw=String(r.session_id||''), id=raw.toLowerCase(); let rec={}; try{rec=JSON.parse(r.record_json||'{}');}catch{}"
         "  const lt=rec.lastTurn&&typeof rec.lastTurn==='object'?rec.lastTurn:{}, loc=rec.location&&typeof rec.location==='object'?rec.location:{}; liveSessions[id]=1; if(rec.launchDirectory) launchDirs[id]=String(rec.launchDirectory);"
         "  if(lt.state==='open') openTurnSessions[id]=1; sessions[raw]={at:lt.at??null, state:lt.state==null?null:String(lt.state), createdAt:rec.createdAt??null, leaseLive:Boolean(rec.lease&&(rec.lease.live===true||rec.lease.claimStatus==='live')), hasBotCtx:Boolean(rec.botContextKeys||rec.botContext), wsKind:loc.workspaceKind??null, wsPath:loc.workspacePath??loc.workspaceId??null, launchDir:rec.launchDirectory?String(rec.launchDirectory):'', conv:rec.conversationName?String(rec.conversationName):'', chatStateAt:r.la??null};}"
-        "for(const r of adb.prepare('SELECT lower(session_id) s FROM agent_session_tabs UNION SELECT lower(session_id) s FROM agent_session_background').all()){"
-        "  if(r.s) globalOpenSessions[String(r.s)]=1;}"
-        "for(const r of odb.prepare('SELECT id, coordinator_orca_session_id c, coordinator_handle h FROM runs').all()){"
-        "  if(r.c) runToCoord[String(r.id)]=String(r.c).toLowerCase();"
-        "  else if(!r.h) detachedRuns[String(r.id)]=1;}let ok=true,errs=[],resources={},contexts={},itemChatIds=[],itemLinks=[],textHashes=[],actorChatIds=[];try{for(const r of odb.prepare('SELECT owner_dispatch_id, ownership_state, release_state, retained_reason, auto_release_at, terminal_handle, updated_at FROM worker_terminal_resources').all()) resources[r.owner_dispatch_id]=r;for(const r of odb.prepare('SELECT id, status, assignee_orca_session_id, creator_orca_session_id, task_id, completed_at, progress_updated_at, last_heartbeat_at FROM dispatch_contexts').all()) contexts[r.id]=r;}catch(e){ok=false;errs.push('orchestration_ext:'+String(e&&e.message||e));}"
-        "const openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, m.read mread, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
-        "const openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c, r.coordinator_handle h FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
-        "const activeDc=odb.prepare(\"SELECT r.coordinator_orca_session_id c, count(*) n FROM dispatch_contexts d JOIN runs r ON r.id=d.run_id WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id\").all();"
-        "const unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();try{const bpath=process.argv[3];if(!bpath||!fs.existsSync(bpath))throw Error('missing bot-items');const bdb=new DatabaseSync(bpath,{readOnly:true});try{bdb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');itemChatIds=[...new Set(bdb.prepare(`SELECT DISTINCT chat_id c FROM items WHERE status NOT IN ('done','canceled') AND chat_id IS NOT NULL AND chat_id!=''`).all().map(r=>String(r.c)))];itemLinks=bdb.prepare(`SELECT l.kind k, l.ref ref FROM item_links l JOIN items i ON i.uid=l.item_uid WHERE i.status NOT IN ('done','canceled')`).all();const hs=new Set(),ac=new Set(),scan=t=>{if(!t)return;const re=new RegExp('chat-scratch/([0-9a-f]{32})','g');let m;while((m=re.exec(String(t))))hs.add(m[1]);};for(const r of bdb.prepare(`SELECT title, description FROM items WHERE status NOT IN ('done','canceled')`).all()){scan(r.title);scan(r.description);}for(const r of bdb.prepare(`SELECT e.data d, e.actor a FROM item_events e JOIN items i ON i.uid=e.item_uid WHERE i.status NOT IN ('done','canceled')`).all()){scan(r.d);try{const a=JSON.parse(r.a||'{}');if(a&&a.chatId)ac.add(String(a.chatId));}catch{}}textHashes=[...hs];actorChatIds=[...ac];}finally{try{bdb.close();}catch{}}}catch(e){ok=false;errs.push('bot_items:'+String(e&&e.message||e));}"
-        "process.stdout.write(JSON.stringify({ok,errors:errs,liveSessions,launchDirs,openTurnSessions,globalOpenSessions,runToCoord,detachedRuns,openReqs,openTasks,activeDc,unread,sessions,resources,contexts,itemChatIds,itemLinks,textHashes,actorChatIds}));}catch(e){process.stderr.write('snapshot:'+String(e&&e.message||e));process.exitCode=1;}finally{try{adb.close();}catch{}try{odb.close();}catch{}}"
+        "try{for(const r of odb.prepare('SELECT owner_dispatch_id, ownership_state, release_state, retained_reason, auto_release_at, terminal_handle, updated_at FROM worker_terminal_resources').all()) resources[r.owner_dispatch_id]=r;for(const r of odb.prepare('SELECT id, status, assignee_orca_session_id, creator_orca_session_id, task_id, completed_at, progress_updated_at, last_heartbeat_at FROM dispatch_contexts').all()) contexts[r.id]=r;}catch(e){ok=false;errs.push('orchestration_ext:'+String(e&&e.message||e));}"
+        "var openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, m.read mread, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
+        "var openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c, r.coordinator_handle h FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
+        "var activeDc=odb.prepare(\"SELECT r.coordinator_orca_session_id c, count(*) n FROM dispatch_contexts d JOIN runs r ON r.id=d.run_id WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id\").all();"
+        "var unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();try{const bpath=process.argv[3];if(!bpath||!fs.existsSync(bpath))throw Error('missing bot-items');const bdb=new DatabaseSync(bpath,{readOnly:true});try{bdb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');itemChatIds=[...new Set(bdb.prepare(`SELECT DISTINCT chat_id c FROM items WHERE status NOT IN ('done','canceled') AND chat_id IS NOT NULL AND chat_id!=''`).all().map(r=>String(r.c)))];itemLinks=bdb.prepare(`SELECT l.kind k, l.ref ref FROM item_links l JOIN items i ON i.uid=l.item_uid WHERE i.status NOT IN ('done','canceled')`).all();const hs=new Set(),ac=new Set(),scan=t=>{if(!t)return;const re=new RegExp('chat-scratch/([0-9a-f]{32})','g');let m;while((m=re.exec(String(t))))hs.add(m[1]);};for(const r of bdb.prepare(`SELECT title, description FROM items WHERE status NOT IN ('done','canceled')`).all()){scan(r.title);scan(r.description);}for(const r of bdb.prepare(`SELECT e.data d, e.actor a FROM item_events e JOIN items i ON i.uid=e.item_uid WHERE i.status NOT IN ('done','canceled')`).all()){scan(r.d);try{const a=JSON.parse(r.a||'{}');if(a&&a.chatId)ac.add(String(a.chatId));}catch{}}textHashes=[...hs];actorChatIds=[...ac];}finally{try{bdb.close();}catch{}}}catch(e){ok=false;errs.push('bot_items:'+String(e&&e.message||e));}"
+        "}"
+        "try{relayMsgs=odb.prepare(\"SELECT m.id mid,m.sequence seq,m.from_handle fh,m.to_handle th,m.subject subj,m.body body,m.created_at ct,br.to_bot_id tbi,br.record brec FROM messages m JOIN bot_requests br ON br.message_id=m.id WHERE br.from_bot_id=br.to_bot_id AND br.from_bot_id IS NOT NULL AND br.from_bot_id!='' AND br.purpose='handoff' AND (m.body LIKE '%[rollover-relay%' OR m.subject LIKE '%[rollover-relay%') ORDER BY m.created_at DESC,m.sequence DESC\").all().map(r=>{let rec={};try{rec=JSON.parse(r.brec||'{}');}catch(e){}return {mid:r.mid,seq:r.seq,fh:r.fh,th:r.th,subj:r.subj,body:r.body,ct:r.ct,tbi:r.tbi,bname:String(rec.toBotName||rec.fromBotName||'')};});}catch(e){ok=false;errs.push('relay_msgs:'+String(e&&e.message||e));}"
+        "const out={ok,errors:errs,globalOpenSessions,runToCoord,relayMsgs};"
+        "if(!relayOnly)Object.assign(out,{liveSessions,launchDirs,openTurnSessions,detachedRuns,openReqs,openTasks,activeDc,unread,sessions,resources,contexts,itemChatIds,itemLinks,textHashes,actorChatIds});"
+        "process.stdout.write(JSON.stringify(out));}catch(e){process.stderr.write('snapshot:'+String(e&&e.message||e));process.exitCode=1;}finally{try{adb.close();}catch{}try{odb.close();}catch{}}"
     )
     try:
-        proc = subprocess.run([node_bin, "-e", js, adb, odb, os.path.join(os.path.dirname(os.path.abspath(adb)), "bot-items.sqlite")], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([node_bin, "-e", js, adb, odb, os.path.join(os.path.dirname(os.path.abspath(adb)), "bot-items.sqlite"), "1" if relay_scan_only else "0"], capture_output=True, text=True, timeout=15)
         data = json.loads(proc.stdout) if proc.returncode == 0 and (proc.stdout or "").strip() else None
         if isinstance(data, dict):
             active_bots: dict[str, str] = {}
@@ -1790,7 +1799,7 @@ def validate_time_scale(
     time_scale: float,
 ) -> float:
     """Single entry hard gate for test-only time compression."""
-    if only_phase not in (None, "chats"):
+    if only_phase not in (None, "chats", "relay"):
         raise ValueError(f"unsupported only_phase: {only_phase}")
     try:
         ts = float(time_scale)
@@ -2376,8 +2385,119 @@ def plan_and_execute_home_auto_resets(
 WORKER_TERMINAL_STATES = {"succeeded", "failed", "stopped", "abandoned"}; WORKER_STRIP_ENV = ("ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CHAT_ID", "ORCA_STRUCTURED_SESSION")
 def _ts_ms(value: Any) -> int | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool): return int(value) if value > 0 else None
-    try: stamp = dt.datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00")); return int((stamp if stamp.tzinfo else stamp.replace(tzinfo=dt.timezone.utc)).timestamp() * 1000) or None
+    s = str(value or "").strip()
+    if re.fullmatch(r"\d{10,}", s): return int(s) if int(s) > 0 else None
+    try: stamp = dt.datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00")); return int((stamp if stamp.tzinfo else stamp.replace(tzinfo=dt.timezone.utc)).timestamp() * 1000) or None
     except Exception: return None
+def _relay_candidates(snapshot: dict[str, Any] | None, now_ms: int, allowed_chat_ids: set[str] | None = None, bots: list[str] | None = None) -> list[dict[str, Any]]:
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    r2c = {str(k).strip().lower(): str(v).strip().lower() for k, v in (snap.get("runToCoord") or {}).items()}
+    names = snap.get("activeBotIds") if isinstance(snap.get("activeBotIds"), dict) else {}
+    g_open = {str(k).strip().lower() for k in (snap.get("globalOpenSessions") or {})}
+    allowed = {str(x).strip().lower() for x in (allowed_chat_ids or []) if str(x).strip()} if allowed_chat_ids is not None else None
+    bfilter = {str(x).strip() for x in (bots or []) if str(x).strip()}
+    out: list[dict[str, Any]] = []
+    for row in snap.get("relayMsgs") or []:
+        if not isinstance(row, dict): continue
+        subj, body = str(row.get("subj") or ""), str(row.get("body") or "")
+        old, new = _handle_to_sid(str(row.get("fh") or ""), r2c), _handle_to_sid(str(row.get("th") or ""), r2c)
+        bot = str(names.get(str(row.get("tbi") or "").strip()) or row.get("bname") or "").strip()
+        created = _ts_ms(row.get("ct"))
+        if not old or not new or old == new or old not in g_open: continue
+        if created is None or int(now_ms) - created > RELAY_SCAN_WINDOW_MS: continue
+        if not RELAY_MARKER_RE.search(subj) and not RELAY_MARKER_RE.search(body): continue
+        if (allowed is not None and old not in allowed) or (bfilter and bot not in bfilter): continue
+        out.append({"bot": bot, "message_id": str(row.get("mid") or ""), "old_sid": old, "new_sid": new,
+                    "subject": subj, "created_at": row.get("ct"), "sequence": int(row.get("seq") or 0),
+                    "relay_created_ms": created, "gate_passed": False, "status": "held", "reason": ""})
+    seen, dedup = set(), []
+    for c in sorted(out, key=lambda c: (c["relay_created_ms"], c["sequence"]), reverse=True):
+        if c["old_sid"] not in seen: seen.add(c["old_sid"]); dedup.append(c)
+    return dedup
+def _relay_journal_human_max(adb: str, sid: str, required: bool) -> tuple[bool, int]:
+    try:
+        rows = _sqlite_rows(adb, "SELECT payload_json FROM journal_items WHERE hidden=0 AND kind='message' AND message_role='user' AND session_id IN (?, ?) ORDER BY sequence, sequence_index, ordinal", (sid, sid.upper()))
+    except Exception: return False, 0
+    hi = 0
+    for (pj,) in rows:
+        try: obj = json.loads(pj)
+        except Exception: return False, 0
+        if not isinstance(obj, dict): return False, 0
+        if _journal_message_kind(obj.get("body")) != "human": continue
+        ts = obj.get("observedAt")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or int(ts) <= 0:
+            if required: return False, 0
+            continue
+        hi = max(hi, int(ts))
+    return True, hi
+def _relay_eval(candidates, *, chats_by_bot, snapshot, working_ids, needs_human_ids, targeted_auto_chat_ids,
+                now_ms, time_scale=1.0, session_db_path=None, self_session_id=""):
+    chats_by_bot = chats_by_bot or {}
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    snap_ok = isinstance(snapshot, dict) and snapshot.get("ok") is not False and not any(str(e).startswith("relay_msgs:") for e in (snapshot.get("errors") or [])) and all(k in snapshot for k in ("globalOpenSessions", "openReqs", "openTasks", "activeDc", "runToCoord"))
+    g_open = {str(k).strip().lower() for k in (snap.get("globalOpenSessions") or {})}
+    open_mids = {str(q.get("mid") or "").strip() for q in (snap.get("openReqs") or []) if isinstance(q, dict)}
+    open_tasks = {str(t.get("c") or "").strip().lower() for t in (snap.get("openTasks") or []) if isinstance(t, dict)}
+    _, _, ot, unread, active_dc = _snapshot_gate_maps(snap)
+    open_turns = {str(k).strip().lower() for k in ot}
+    working, needs, targeted = ({str(x).strip().lower() for x in (s or set())} for s in (working_ids, needs_human_ids, targeted_auto_chat_ids))
+    self_lower, adb = str(self_session_id or "").strip().lower(), session_db_path or AGENT_SESSION_DB
+    grace_ms = int(RELAY_CLOSE_GRACE_MS * time_scale)
+    entries = [c for c in (candidates or []) if isinstance(c, dict)]
+    for e in entries:
+        bot, old, new, mid = str(e.get("bot") or e.get("bot_name") or "").strip(), str(e.get("old_sid") or "").strip().lower(), str(e.get("new_sid") or "").strip().lower(), str(e.get("message_id") or "").strip()
+        chats = chats_by_bot.get(bot) or []
+        oldc = next((x for x in chats if isinstance(x, dict) and str(x.get("id") or "").strip().lower() == old), None)
+        newc = next((x for x in chats if isinstance(x, dict) and str(x.get("id") or "").strip().lower() == new), None)
+        oi = oldc or {}; last_act = oi.get("lastActivityAt")
+        last_ok = isinstance(last_act, (int, float)) and not isinstance(last_act, bool) and last_act > 0
+        created_ms = _ts_ms(e.get("created_at"))
+        cat = str(classify_zombie_blocker(old, snap).get("category") or "unknown") if snap_ok and oldc is not None else "unknown"
+        reason = next((r for bad, r in (
+            (not old or not new or old == new, "invalid_relay_relation"), (not mid, "invalid_relay_message"),
+            (bot not in chats_by_bot, "bot_chats_unavailable"), (not snap_ok, "snapshot_unavailable"),
+            (oldc is None, "old_chat_not_found"), (oi.get("closed") is True, "old_chat_closed"),
+            (new not in g_open, "new_sid_not_open"), (newc is None, "new_chat_not_found"),
+            ((newc or {}).get("closed") is True, "new_chat_closed"), (mid in open_mids, "open_bot_request_unsettled"),
+            (cat != "clear", "old_blocker_" + cat), (old in open_turns, "old_open_turn"),
+            (int(unread.get(old) or 0) != 0, "old_unread"), (created_ms is None, "invalid_relay_ts"),
+            (not last_ok, "invalid_old_activity_ts"),
+            (created_ms is not None and last_ok and int(now_ms) - max(created_ms, int(last_act)) < grace_ms, "grace_under_5m"),
+        ) if bad), "")
+        if reason: e.update(status="held", reason=reason); continue
+        ok_old, t_old = _relay_journal_human_max(adb, old, True)
+        ok_new, t_new = _relay_journal_human_max(adb, new, False)
+        if not ok_old or not ok_new: e.update(status="held", reason="journal_ts_unavailable"); continue
+        if t_old > created_ms and not (t_new > t_old): e.update(status="held", reason="owner_spoke_after_relay"); continue
+        reason = next((r for bad, r in (
+            (oi.get("home") is True or str(oi.get("title") or "").strip().lower() == "home", "old_is_home"),
+            (oi.get("self") is True or (self_lower and old == self_lower), "old_is_self"),
+            (old in working, "old_working"), (int(active_dc.get(old) or 0) != 0, "old_active_dc"),
+            (old in open_tasks, "old_open_tasks"), (old in needs, "old_needs_human"), (old in targeted, "old_targeted_automation"),
+        ) if bad), "")
+        if reason: e.update(status="held", reason=reason); continue
+        e.update(gate_passed=True, status="close_pending", reason="")
+    return entries
+def _relay_finish(entries, close_by_bot, live, summary, cand_count):
+    closed_raw, refused_rows = parse_close_results({str(b): {"closeResults": rs or []} for b, rs in (close_by_bot or {}).items()})
+    closed_ids = {str(x).strip().lower() for x in closed_raw}
+    refused = {str(k).strip().lower(): str(v.get("reason") or "unknown") for k, v in refused_rows.items()}
+    failed_bots = {str(b) for b, rs in (close_by_bot or {}).items() for r in (rs or []) if isinstance(r, dict) and not r.get("ok")}
+    for e in entries or []:
+        if not isinstance(e, dict): continue
+        if e.get("gate_passed"):
+            cid, bot = str(e.get("old_sid") or "").lower(), str(e.get("bot") or "")
+            if not live: e.update(status="would_close", reason="")
+            elif cid in closed_ids: e.update(status="closed", reason="")
+            elif cid in refused: e.update(status="held", reason="close_refused:" + refused[cid])
+            elif bot in failed_bots: e.update(status="held", reason="close_failed")
+            else: e.update(status="held", reason="close_result_missing")
+        _tel("relay_auto_close", bot=str(e.get("bot") or ""), oldSid=str(e.get("old_sid") or ""), newSid=str(e.get("new_sid") or ""), messageId=str(e.get("message_id") or ""), status=str(e.get("status") or ""), reason=str(e.get("reason") or ""))
+    close_results = [r for rs in (close_by_bot or {}).values() for r in (rs or []) if isinstance(r, dict)]
+    summary["relayAutoClose"] = {"candidates": cand_count, "evaluated": entries or [], "closeResults": close_results}
+    return summary
+def _relay_hold_all(cands, summary, reason):
+    return _relay_finish([{**c, "status": "held", "reason": reason} for c in cands if isinstance(c, dict)], {}, False, summary, len(cands))
 def _probe_workspace(workspace: Any, worktree_paths: dict[str, str], env: dict[str, str]) -> str:
     ws = str(workspace or ""); path = worktree_paths.get(ws) or (ws.split("::", 1)[1] if "::" in ws else "")
     if not ws or (not ws.startswith("folder:") and (not path or not os.path.exists(path))): return "missing_path"
@@ -2733,7 +2853,24 @@ def execute_cleanup(
         "zombieWakesFailed": 0,
         "homeAutoResets": [],
         "overlimitSubchats": [],
+        "relayAutoClose": {"candidates": 0, "evaluated": [], "closeResults": []},
     }
+    relay_only = only_phase == "relay"
+    relay_cands: list[dict[str, Any]] = []
+    if relay_only:
+        blocker_snapshot = load_orchestration_blocker_snapshot(
+            orch_db_path=orch_db_path, session_db_path=session_db_path, profile_db_path=profile_db_path,
+            relay_scan_only=True,
+        )
+        if not isinstance(blocker_snapshot, dict) or blocker_snapshot.get("ok") is False or any(str(e).startswith("relay_msgs:") for e in (blocker_snapshot.get("errors") or [])):
+            summary.update(ok=False, errors=summary["errors"] + ["relay_scan: snapshot unavailable"],
+                           relayAutoClose={"candidates": 0, "evaluated": [], "closeResults": [], "error": "snapshot_unavailable"})
+            return summary
+        relay_cands = _relay_candidates(blocker_snapshot, now_ts_ms, allowed_chat_ids, bots)
+        if not relay_cands:
+            summary["relayFastExit"] = True; return summary
+        bots = sorted({str(c.get("bot") or "").strip() for c in relay_cands if str(c.get("bot") or "").strip()})
+        summary["totalCandidates"] = len(relay_cands)
 
     # 1. Fetch worktree ps --since 24h --json (fail-safe: abort cleanup if failed)
     rc, out, err = cmd_runner(
@@ -2748,7 +2885,7 @@ def execute_cleanup(
     except Exception as exc:
         summary["ok"] = False
         summary["errors"].append(f"worktree_ps: {exc}")
-        return summary
+        return _relay_hold_all(relay_cands, summary, "worktree_ps_failed") if relay_only else summary
 
     # 2b. Fetch enabled automations targeting specific chats & recurring automation bases (extra safety net)
     targeted_auto_chat_ids: set[str] = set()
@@ -2769,7 +2906,7 @@ def execute_cleanup(
         # Fail-safe: abort cleanup if automations list fails so we never close a chat with an active automation
         summary["ok"] = False
         summary["errors"].append(f"automations_list: {exc}")
-        return summary
+        return _relay_hold_all(relay_cands, summary, "automations_list_failed") if relay_only else summary
 
     # 3. Collect chats & items for all bots first (fail-safe per bot & global open item numbers)
     bot_chats_map: dict[str, list[dict[str, Any]]] = {}
@@ -2811,8 +2948,8 @@ def execute_cleanup(
 
     # If planner or utility item list failed, fail-safe: don't close cross-referenced chats on other bots either
     if failed_bots & OWNER_BOTS:
-        summary["errors"].append("fail_safe_abort: owner-bot item list unavailable")
-        return summary
+        if relay_only: return _relay_hold_all(relay_cands, summary, "bot_chats_failed")
+        summary["errors"].append("fail_safe_abort: owner-bot item list unavailable"); return summary
 
     self_sid = str(run_env.get("ORCA_AGENT_SESSION_ID") or "")
 
@@ -2856,33 +2993,50 @@ def execute_cleanup(
     blocker_snapshot = load_orchestration_blocker_snapshot(
         orch_db_path=orch_db_path, session_db_path=session_db_path, profile_db_path=profile_db_path
     )
+    relay_ok = isinstance(blocker_snapshot, dict) and blocker_snapshot.get("ok") is not False and not any(str(e).startswith("relay_msgs:") for e in (blocker_snapshot.get("errors") or []))
+    if relay_only and not relay_ok:
+        summary["ok"] = False; summary["errors"].append("relay: snapshot unavailable")
+    if only_phase is None and relay_ok:
+        relay_cands = _relay_candidates(blocker_snapshot, now_ts_ms, allowed_chat_ids, bots)
+    elif only_phase is None:
+        summary["relayAutoClose"].update(error="snapshot_unavailable")
+    relay_entries = _relay_eval(
+        relay_cands, chats_by_bot=all_bot_chats_map, snapshot=blocker_snapshot,
+        working_ids=working_ids, needs_human_ids=needs_human_ids, targeted_auto_chat_ids=targeted_auto_chat_ids,
+        now_ms=now_ts_ms, time_scale=ts, session_db_path=session_db_path, self_session_id=self_sid) if relay_cands and (relay_ok or relay_only) else []
+    relay_old = {e["old_sid"] for e in relay_entries if e.get("gate_passed")}
     zombie_diagnostics: list[dict[str, Any]] = []
     pending_mail: list[dict[str, Any]] = []
     seen_diag_ids: set[str] = set()
     for b in bots:
         if b in failed_bots:
             continue
-        bot_person_ids = _merge_open_owner_person_ids(
-            b, bot_chats_map[b], person_ids, prev_owner_entries
-        )
-        plan = classify_bot_chats(
-            b,
-            bot_chats_map[b],
-            bot_items_map[b],
-            now_ms=now_ts_ms,
-            working_session_ids=working_ids,
-            person_session_ids=bot_person_ids,
-            automation_session_ids=automation_ids,
-            targeted_auto_chat_ids=targeted_auto_chat_ids,
-            all_open_item_numbers=all_open_item_numbers,
-            enabled_recurring_auto_bases=enabled_recurring_auto_bases,
-            self_session_id=self_sid,
-            broadcast_state_chat_id=b_state_chat_id, broadcast_state_created_ms=b_state_created_ms, broadcast_meta=broadcast_meta, broadcast_guard_fail_closed=broadcast_fail_closed,
-            bot_initiated_chat_ids=bot_initiated_chat_ids,
-            human_participated_chat_ids=human_participated_chat_ids,
-            time_scale=ts,
-        )
-        close_ids: list[str] = []
+        if relay_only:
+            plan = {"bot": b, "totalOpen": len(bot_chats_map[b]), "protected": [], "kept": [], "candidates": []}
+        else:
+            bot_person_ids = _merge_open_owner_person_ids(
+                b, bot_chats_map[b], person_ids, prev_owner_entries
+            )
+            plan = classify_bot_chats(
+                b,
+                bot_chats_map[b],
+                bot_items_map[b],
+                now_ms=now_ts_ms,
+                working_session_ids=working_ids,
+                person_session_ids=bot_person_ids,
+                automation_session_ids=automation_ids,
+                targeted_auto_chat_ids=targeted_auto_chat_ids,
+                all_open_item_numbers=all_open_item_numbers,
+                enabled_recurring_auto_bases=enabled_recurring_auto_bases,
+                self_session_id=self_sid,
+                broadcast_state_chat_id=b_state_chat_id, broadcast_state_created_ms=b_state_created_ms, broadcast_meta=broadcast_meta, broadcast_guard_fail_closed=broadcast_fail_closed,
+                bot_initiated_chat_ids=bot_initiated_chat_ids,
+                human_participated_chat_ids=human_participated_chat_ids,
+                time_scale=ts,
+            )
+        for key in ("candidates", "protected"):
+            plan[key] = [x for x in plan[key] if str(x.get("id") or "").lower() not in relay_old]
+        close_ids: list[str] = [e["old_sid"] for e in relay_entries if e["gate_passed"] and e["bot"] == b]
         for cand in plan["candidates"]:
             cid = str(cand.get("id") or "").strip()
             age_h = float(cand.get("ageHours") or 0.0)
@@ -2995,6 +3149,12 @@ def execute_cleanup(
         plan["closeResults"] = close_results
         summary["bots"][b] = plan
 
+    if relay_only or relay_entries:
+        close_by_bot = {b: (info.get("closeResults") or []) for b, info in summary["bots"].items() if isinstance(info, dict) and "error" not in info}
+        _relay_finish(relay_entries, close_by_bot, live, summary, len(relay_cands))
+        if relay_only:
+            return summary
+        summary["totalCandidates"] += sum(1 for e in relay_entries if e.get("gate_passed"))
     # 4a2. Unified single-shot mail self-clean wake (inbound unreplied / outbound waiting open)
     if pending_mail:
         sender_home, serr = str(wake_sender_cache.get("chatId") or ""), str(wake_sender_cache.get("error") or "")
@@ -3331,6 +3491,10 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                 parts.append(
                     f"      KEEP(PROT:{p['reason']}) {p['id'][:8]} ({p.get('ageHours', '?')}h) {p['title']}"
                 )
+    for r in (summary.get("relayAutoClose") or {}).get("evaluated") or []:
+        meta = f"{r.get('bot')}:{str(r.get('old_sid') or '')[:8]} new={str(r.get('new_sid') or '')[:8]} msg={r.get('message_id', '')}"
+        tag = {"closed": "RELAY_CLOSE", "would_close": "RELAY_CLOSE(would_close)"}.get(r.get("status"), f"RELAY_HOLD({r.get('reason') or 'unknown'})")
+        parts.append(f"      {tag} {meta}")
     zombies = summary.get("refusedZombies") or []
     if "refusedZombieCount" in summary or "refusedZombies" in summary:
         if zombies:
@@ -3471,7 +3635,7 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="Include protected chat/automation breakdown")
     parser.add_argument("--scratch-days", type=float, default=7.0, help="Days threshold for chat-scratch cleanup (default 7.0)")
     parser.add_argument("--only-chats", nargs="+", default=None, help="Isolation: restrict scanned/acted chats to these chat IDs")
-    parser.add_argument("--only-phase", choices=["chats"], default=None, help="Isolation: run only the chat cleanup phase")
+    parser.add_argument("--only-phase", choices=["chats", "relay"], default=None, help="Isolation: run only the chats or relay cleanup phase")
     parser.add_argument("--time-scale", type=float, default=1.0, help="Test-only time threshold scale (requires --bots 测试员 and explicit non-empty --only-chats)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()
@@ -3524,6 +3688,10 @@ def main() -> int:
                 write_log_if_needed(msg, args.log_file)
             _tel("error", 1)
             return 1
+        if summary.get("relayFastExit"):
+            if args.json:
+                sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+            return 0
         log_text = format_log_entry(summary, verbose=args.verbose or (not live))
         if args.json:
             sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
