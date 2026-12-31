@@ -855,19 +855,27 @@ class BroadcastV2Test(unittest.TestCase):
 
     def test_improvement_sync_standalone_orphan_and_item_newer(self):
         now_ms = self._now_ms()
+        now_cst = dt.datetime.fromtimestamp(now_ms / 1000.0, self.CST)
+        check_dt = now_cst + dt.timedelta(hours=2)
+        check_win = check_dt.strftime("%m-%d %H:%M")
+        check_iso = check_dt.strftime("%Y-%m-%dT%H:%M+08:00")
+        check_next = check_win + "验收"
+        drift_dt = now_cst + dt.timedelta(hours=3)
+        drift_win = drift_dt.strftime("%m-%d %H:%M")
+        drift_iso = drift_dt.strftime("%Y-%m-%dT%H:%M+08:00")
         old_iso = "2026-12-30T11:04:07+08:00"
         newer_ms = now_ms
         ledger_items = [
-            {"id": 8, "title": "standalone 文档项", "item_id": "", "standalone": True, "stage": "ab", "apply_note": "文档已更新", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": "12-31 09:30验收", "updated_at": "2026-12-30T10:56:42+08:00"},
-            {"id": 9, "title": "doc_only 周期项", "item_id": "999", "tracking": "doc_only", "stage": "plan", "plan_note": "周期巡检", "next_check": "12-31 09:30验收", "updated_at": "2026-12-30T10:56:42+08:00"},
-            {"id": 10, "title": "真实悬空项", "item_id": "", "stage": "plan", "plan_note": "待补", "next_check": "12-31 09:30验收", "updated_at": old_iso},
-            {"id": 16, "title": "每日复盘独立对话", "item_id": "381", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": "12-31 09:50验收", "updated_at": old_iso},
-            {"id": 17, "title": "每日复盘细粒度采集", "item_id": "381", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": "12-31 09:50验收", "updated_at": old_iso},
-            {"id": 20, "title": "状态漂移项", "item_id": "400", "stage": "plan", "plan_note": "规划", "next_check": "12-31 09:30验收", "updated_at": old_iso},
-            {"id": 32, "title": "自动取消同步项", "item_id": "402", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": "12-31 09:30验收", "updated_at": old_iso},
+            {"id": 8, "title": "standalone 文档项", "item_id": "", "standalone": True, "stage": "ab", "apply_note": "文档已更新", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": check_next, "updated_at": "2026-12-30T10:56:42+08:00"},
+            {"id": 9, "title": "doc_only 周期项", "item_id": "999", "tracking": "doc_only", "stage": "plan", "plan_note": "周期巡检", "next_check": check_next, "updated_at": "2026-12-30T10:56:42+08:00"},
+            {"id": 10, "title": "真实悬空项", "item_id": "", "stage": "plan", "plan_note": "待补", "next_check": check_next, "updated_at": old_iso},
+            {"id": 16, "title": "每日复盘独立对话", "item_id": "381", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": check_next, "updated_at": old_iso},
+            {"id": 17, "title": "每日复盘细粒度采集", "item_id": "381", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": check_next, "updated_at": old_iso},
+            {"id": 20, "title": "状态漂移项", "item_id": "400", "stage": "plan", "plan_note": "规划", "next_check": check_next, "updated_at": old_iso},
+            {"id": 32, "title": "自动取消同步项", "item_id": "402", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": check_next, "updated_at": old_iso},
         ]
         db_items = [
-            {"number": 381, "status": "waiting", "updated_at": newer_ms, "wait_note": "[wait:ab-retro|check=2026-12-31T09:50+08:00] 等待 12-31 09:50 验收", "wait_ts": newer_ms - 60_000},
+            {"number": 381, "status": "waiting", "updated_at": newer_ms, "wait_note": f"[wait:ab-retro|check={check_iso}] 等待 {check_win} 验收", "wait_ts": newer_ms - 60_000},
             {"number": 400, "status": "done", "updated_at": newer_ms, "closed_at": newer_ms},
             {"number": 402, "status": "canceled", "updated_at": newer_ms, "closed_at": newer_ms},
         ]
@@ -894,21 +902,21 @@ class BroadcastV2Test(unittest.TestCase):
         entry = self.improve.parse_ts(old_iso)
         upd = self.improve.ms_ts(newer_ms)
         it16 = ledger_items[3]
-        row381 = {"status": "waiting", "updated_at": newer_ms, "wait_note": "[wait:ab-retro|check=2026-12-31T09:50+08:00] 等待验收", "wait_until": ""}
+        row381 = {"status": "waiting", "updated_at": newer_ms, "wait_note": f"[wait:ab-retro|check={check_iso}] 等待验收", "wait_until": ""}
         self.assertFalse(self.improve._substantive_newer(it16, row381, entry, upd))
-        row_drift = {"status": "waiting", "updated_at": newer_ms, "wait_note": "等待 2026-12-31 10:30 验收", "wait_until": ""}
+        row_drift = {"status": "waiting", "updated_at": newer_ms, "wait_note": f"等待 {drift_win} 验收", "wait_until": ""}
         self.assertTrue(self.improve._substantive_newer(it16, row_drift, entry, upd))
-        it_code = {"id": 30, "stage": "code", "next_check": "12-31 09:50验收"}
+        it_code = {"id": 30, "stage": "code", "next_check": check_next}
         self.assertTrue(self.improve._substantive_newer(it_code, {"status": "planned", "updated_at": newer_ms}, entry, upd))
         # drift is auto-synced when waiting window differs and DB is newer
         drift_ledger = [{"id": 31, "title": "窗口漂移自动同步", "item_id": "401", "stage": "ab", "apply_note": "已Apply", "ab_metrics": "A(改前):1 → B(改后):2", "next_check": "12-30 03:00验收", "updated_at": old_iso}]
-        drift_db = [{"number": 401, "status": "waiting", "updated_at": newer_ms, "wait_note": "等待 2026-12-31 09:50 验收", "wait_ts": newer_ms - 60_000}]
+        drift_db = [{"number": 401, "status": "waiting", "updated_at": newer_ms, "wait_note": f"等待 {drift_iso} 验收", "wait_ts": newer_ms - 60_000}]
         args2, jp2, _ = self._improve_sync_fixture("imp_drift", drift_ledger, drift_db)
         res2 = self.improve.cmd_sync(args2)
         self.assertTrue(res2["changed"])
         self.assertIn(31, res2["synced_active"])
         saved = json.loads(jp2.read_text(encoding="utf-8"))
-        self.assertEqual(saved["items"][0]["next_check"], "12-31 09:50验收")
+        self.assertEqual(saved["items"][0]["next_check"], drift_win + "验收")
         self.assertEqual(res2["stale"], [])
 
     # ---------- Module 5: prompt doc ----------
@@ -1130,6 +1138,7 @@ class BroadcastV2Test(unittest.TestCase):
         ms_prev, ms_next = self._ms(prev), self._ms(nxt)
         base = self.tmpdir / "cutoff_fetch"
         items = [
+            {"num": 900, "status": "done", "title": "昨日21:50前结案", "closed_at": self._ms(self._cst(2026, 12, 29, 21, 49, 59)), "updated_at": self._ms(self._cst(2026, 12, 29, 21, 49, 59))},
             {"num": 901, "status": "done", "title": "前日结案", "closed_at": self._ms(self._cst(2026, 12, 29, 23, 59, 59)), "updated_at": self._ms(self._cst(2026, 12, 29, 23, 59, 59))},
             {"num": 902, "status": "done", "title": "当日边界结案", "closed_at": ms_prev, "updated_at": ms_prev},
             {"num": 903, "status": "done", "title": "次日边界结案", "closed_at": ms_next, "updated_at": ms_next},
@@ -1139,12 +1148,13 @@ class BroadcastV2Test(unittest.TestCase):
         _, done_prev = self.build._fetch_items(str(idb), ms_prev, {"bot": "Lead"}, anomalies)
         self.assertEqual(anomalies, [])
         nums_prev = {d["num"] for d in done_prev}
-        self.assertIn(902, nums_prev)
-        self.assertNotIn(901, nums_prev)
+        # Item 486 carryover window: yesterday 21:50 CST onward, no upper bound
+        self.assertEqual(nums_prev, {901, 902, 903})
+        self.assertNotIn(900, nums_prev)
         _, done_next = self.build._fetch_items(str(idb), ms_next, {"bot": "Lead"}, anomalies)
         nums_next = {d["num"] for d in done_next}
-        self.assertIn(903, nums_next)
-        self.assertNotIn(902, nums_next)
+        self.assertEqual(nums_next, {902, 903})
+        self.assertNotIn(900, nums_next)
         self.assertNotIn(901, nums_next)
 
         # _fetch_from_ledger: merged_at wins over updated_at; fallback updated_at; never last_synced_at; old schema compatible
@@ -1178,15 +1188,7 @@ class BroadcastV2Test(unittest.TestCase):
                 self.assertIsNone(d["err"], d)
                 got = {int(r["iid"]) for r in d["merged_rows"]}
                 self.assertNotIn(13, got)
-                if now_dt == prev:
-                    if with_merged_at:
-                        self.assertIn(10, got)
-                        self.assertIn(12, got)
-                    else:
-                        self.assertNotIn(10, got)
-                        self.assertIn(12, got)
-                else:
-                    self.assertEqual(got, {11} if with_merged_at else set())
+                self.assertEqual(got, {10, 11, 12} if with_merged_at else {12})
 
         # _fetch_live merged filter switches from rolling 24h to CST today
         live_rows = [
@@ -1209,12 +1211,13 @@ class BroadcastV2Test(unittest.TestCase):
         today_start = self.build._cst_day_start_ms(now_ms)
         base = self.tmpdir / "done_section"
         items = [{"num": 1, "status": "working", "title": "活跃事项甲"}]
+        before_2150_ms = today_start - 4 * 3_600_000
         ldb_e, idb_e = self._make_dbs(base / "empty", items,
                                       open_mrs=[{"iid": 101, "title": "开放MR", "updated_ms": now_ms - 600_000}],
-                                      merged_mrs=[{"iid": 201, "title": "昨日合入", "state": "merged", "updated_ms": today_start - 60_000}])
+                                      merged_mrs=[{"iid": 201, "title": "昨日合入", "state": "merged", "updated_ms": before_2150_ms}])
         con = sqlite3.connect(str(idb_e))
         con.execute("INSERT INTO items(uid,number,owner_bot_id,status,title,wait_event,question_event,last_activity_at,updated_at,closed_at,close_note) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    ("uid-98", 98, "bot", "done", "昨日结案", None, None, today_start - 60_000, today_start - 60_000, today_start - 60_000, ""))
+                    ("uid-98", 98, "bot", "done", "昨日结案", None, None, before_2150_ms, before_2150_ms, before_2150_ms, ""))
         con.commit(); con.close()
         self.ledger.sync_items_only(str(ldb_e), items_db=str(idb_e))
         con = sqlite3.connect(str(ldb_e)); con.execute("UPDATE mrs SET track='project-a', track_source='rule:test'"); con.execute("UPDATE item_meta SET track='project-a', track_source='rule:test'"); con.commit(); con.close()
