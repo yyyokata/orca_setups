@@ -39,6 +39,13 @@ def _tel(action, saved=0, code=0, **extra):
         with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
 
+def _payload_session_id(payload) -> str:
+    try:
+        sid = payload.get("session_id") if isinstance(payload, dict) else ""
+        return str(sid or os.environ.get("ORCA_AGENT_SESSION_ID") or "")
+    except Exception:
+        return ""
+
 SMALL_OUTPUT_BYTES = 16320  # 16KB budget minus 64B headroom for `Exit code N\n`
 PREVIEW_LINES = 80
 PREVIEW_BYTES = 12 * 1024
@@ -508,7 +515,14 @@ def _iter_bash_commands(segs: list[list[str]]):
             continue
         flags = []; j = i + 1
         while j < len(ex) and ex[j].startswith("-") and ex[j] != "-":
-            flags.append(ex[j]); j += 1
+            tok = ex[j]
+            flags.append(tok)
+            j += 1
+            if not tok.startswith("--") and "o" in tok[1:]:
+                o_idx = tok[1:].index("o")
+                if (o_idx == len(tok[1:]) - 1 and j < len(ex)
+                        and not ex[j].startswith(("-", "<<", "<", ">"))):
+                    j += 1
         if any(("n" in f[1:] and not f.startswith("--")) for f in flags if f.startswith("-") and not f.startswith("--")):
             continue
         cflag = any(("c" in f[1:]) for f in flags if f.startswith("-") and not f.startswith("--"))
@@ -583,18 +597,18 @@ def _nested_readiness_poll(segs: list[list[str]]) -> bool:
             return True
     return False
 
-def _sleep_probe_hit(segs: list[list[str]], local_long: bool, loop_sleep: bool) -> bool:
+def _sleep_probe_hit(segs: list[list[str]], local_long: bool, loop_sleep: bool, scoped: bool = False) -> bool:
     return (_has_gpu(segs) or _has_artifact(segs)
             or (loop_sleep and _has_js(segs))
-            or (local_long and (_has_readiness_cmd(segs) or _has_poll_js(segs))))
+            or (local_long and (loop_sleep or scoped) and (_has_readiness_cmd(segs) or _has_poll_js(segs))))
 
-def _nested_has_probe(text: str, depth: int = 0, local_long: bool = False, loop_sleep: bool = False) -> bool:
+def _nested_has_probe(text: str, depth: int = 0, local_long: bool = False, loop_sleep: bool = False, scoped: bool = False) -> bool:
     if depth > 2:
         return False
     segs = _lex_segments(_strip_heredocs(text))
     if segs is None:
         return False
-    if _sleep_probe_hit(segs, local_long, loop_sleep):
+    if _sleep_probe_hit(segs, local_long, loop_sleep, scoped):
         return True
     return _has_local_sleep(segs) and any(True for _ in _nested_commands(segs))
 
@@ -613,6 +627,7 @@ def _manual_poll(cmd: str, depth: int = 0, remote: bool = False) -> bool:
         return False
     ci_only = _ci_poll_only(text, segs, pipes)
     scoped = _has_js(segs) or bool(_PERF_JUMP_RE.search(skel)) or _has_artifact(segs)
+    probe_scoped = scoped or bool(_CI_EVIDENCE_RE.search(text)) or remote
     for frag in _poll_loops(skel):
         fsegs = _lex_segments(frag)
         if fsegs is None or not _has_local_sleep(fsegs):
@@ -623,10 +638,10 @@ def _manual_poll(cmd: str, depth: int = 0, remote: bool = False) -> bool:
     limit = _REMOTE_SLEEP_LIMIT if remote else _LOCAL_SLEEP_LIMIT
     local_long = _sleep_state(segs, limit) == "long"
     if _has_local_sleep(segs) and (local_long or loop_sleep):
-        if _sleep_probe_hit(segs, local_long, loop_sleep) and not (ci_only and local_long and _has_readiness_cmd(segs)):
+        if _sleep_probe_hit(segs, local_long, loop_sleep, probe_scoped) and not (ci_only and local_long and _has_readiness_cmd(segs)):
             return True
         for nested in _nested_commands(segs):
-            if _nested_has_probe(nested, depth + 1, local_long, loop_sleep):
+            if _nested_has_probe(nested, depth + 1, local_long, loop_sleep, probe_scoped):
                 return True
     for nested in _iter_jump_commands(segs):
         if _manual_poll(nested, depth + 1, True):
@@ -647,12 +662,124 @@ def _poll_loops(cmd: str) -> list[str]:
             start = active.pop()
             if not active: out.append(clean[start:m.end()]); pending.clear()
     return out
+def _unread_heredocs(cmd: str):
+    lines = cmd.splitlines(keepends=True)
+    out, docs, i, q = [], [], 0, ""
+    while i < len(lines):
+        line = lines[i]; tags, j, n = [], 0, len(line)
+        while j < n:
+            c = line[j]
+            if q:
+                if c == "\\" and q == '"' and j + 1 < n: j += 2; continue
+                if c == q: q = ""
+                j += 1; continue
+            if c in "'\"": q = c; j += 1; continue
+            if c == "\\" and j + 1 < n: j += 2; continue
+            if c == "#" and (j == 0 or line[j - 1] in " \t\r\n;&|()"): break
+            if c == "<" and line.startswith("<<", j) and not line.startswith("<<<", j):
+                m = _HEREDOC_RE.match(line, j)
+                if m:
+                    tags.append(next(g for g in m.groups() if g)); j = m.end(); continue
+            j += 1
+        out.append(line)
+        if tags and not q:
+            for tag in tags:
+                body = []; i += 1
+                while i < len(lines) and lines[i].strip() != tag:
+                    body.append(lines[i]); i += 1
+                docs.append((tag, line, "".join(body)))
+        i += 1
+    return "".join(out), docs
+
+def _unread_jump_args(seg: list[str], jump_vars: set[str]):
+    ex = _exec_tokens(seg)
+    idx = _jump_head_index(ex, jump_vars)
+    if idx is None or _jump_operation(ex, jump_vars, idx) != "exec":
+        return None
+    args = ex[idx + 1:]
+    return (next(iter(_flags(args, "--script")), None), next(iter(_flags(args, "--command")), None))
+
+def _unread_producer_paths(seg: list[str]) -> list[str]:
+    ex = _exec_tokens(seg)
+    if not ex or os.path.basename(ex[0]) not in ("cat", "tee"):
+        return []
+    out = []
+    for i, t in enumerate(ex[1:], 1):
+        if t in (">", ">>") and i + 1 < len(ex): out.append(ex[i + 1])
+        elif t.startswith(">>") and len(t) > 2: out.append(t[2:])
+        elif t.startswith(">") and len(t) > 1: out.append(t[1:])
+        elif os.path.basename(ex[0]) == "tee" and not t.startswith("-") and t != "-": out.append(t)
+    return out
+
+def _unread_bash_stdin(seg: list[str]) -> bool:
+    ex = _exec_tokens(seg)
+    if not ex or os.path.basename(ex[0]).lower() not in ("bash", "sh", "zsh"):
+        return False
+    cflag = sflag = nflag = False
+    i = 1
+    while i < len(ex):
+        tok = ex[i]
+        if tok.startswith("<<") or tok.startswith("&>") or re.match(r"^\d*[<>]", tok):
+            i += 2 if re.fullmatch(r"(?:&>>?|(?:\d+)?(?:<<-?|<>|>>?|>&|<&|<))", tok) else 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            if not tok.startswith("--"):
+                flags = tok[1:]
+                cflag |= "c" in flags; sflag |= "s" in flags; nflag |= "n" in flags
+                if "o" in flags and flags.index("o") == len(flags) - 1 and i + 1 < len(ex) and not ex[i + 1].startswith(("-", "<<", "<", ">")):
+                    i += 1
+            i += 1; continue
+        if not sflag:
+            return False
+        i += 1
+    return not (cflag or nflag)
+
+def _unread_perf_jump(cmd: str, depth: int = 0, inherited_vars: set[str] | None = None) -> bool:
+    if depth > 2:
+        return False
+    inherited = set(inherited_vars or ())
+    if "jump_session.py" not in cmd and not inherited:
+        return False
+    stripped, docs = _unread_heredocs(cmd)
+    segs = _lex_segments(stripped)
+    if segs is None:
+        return False
+    jump_vars = _jump_vars(segs) | inherited
+    producers = {}
+    for tag, header, body in docs:
+        for hseg in _lex_segments(header) or []:
+            for path in _unread_producer_paths(hseg):
+                producers.setdefault(path, []).append(body)
+    for seg in segs:
+        args = _unread_jump_args(seg, jump_vars)
+        if args is None:
+            continue
+        script, command = args
+        if (command and _PERF_JUMP_RE.search(command)) or (script and _PERF_JUMP_RE.search(script)):
+            return True
+        if script == "/dev/stdin":
+            for tag, header, body in docs:
+                for hseg in _lex_segments(header) or []:
+                    hargs = _unread_jump_args(hseg, jump_vars)
+                    if hargs is not None and hargs[0] == "/dev/stdin" and _PERF_JUMP_RE.search(body):
+                        return True
+        elif script and any(_PERF_JUMP_RE.search(body) for body in producers.get(script, ())):
+            return True
+    for nested in _iter_bash_commands(segs):
+        if _unread_perf_jump(nested, depth + 1, jump_vars):
+            return True
+    for tag, header, body in docs:
+        for hseg in _lex_segments(header) or []:
+            if _unread_bash_stdin(hseg) and _unread_perf_jump(body, depth + 1, jump_vars):
+                return True
+    return False
+
 def _perf_bash_pattern(cmd: str) -> str | None:
     if _MLUrelay_host_RE.search(cmd):
         return None
     if _manual_poll(cmd):
         return "manual_poll"
-    if "jump_session.py" in cmd and _PERF_JUMP_RE.search(cmd) and (_JS_CALL_RE.search(cmd) or _JS_VAR_RE.search(cmd)):
+    if _unread_perf_jump(cmd):
         return "unread_perf_jump"
     return None
 
@@ -1685,14 +1812,17 @@ def main() -> int:
                 return _deny(reason, tel=False)
         pat = _perf_bash_pattern(cmd) if isinstance(cmd, str) else None
         mode = _perf_bash_mode(cmd) if pat else "OFF"
+        sid = ""
         if pat and mode != "OFF":
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import post_compact_pointer as pcp
             if pat == "unread_perf_jump" and pcp._read_skills(str(payload.get("transcript_path") or ""), _PERF_SKILLS, any_one=True): pat = None
+            if pat:
+                sid = _payload_session_id(payload)
         if pat and mode == "ENFORCE":
             tel_done = True
-            return _deny((_POLL_HINT if pat == "manual_poll" else _PERF_HINT).format(root=pcp.SKILL_ROOT), {"rule": "perf_skill_bash_gate", "pattern": pat, "mode": "enforce"})
+            return _deny((_POLL_HINT if pat == "manual_poll" else _PERF_HINT).format(root=pcp.SKILL_ROOT), {"rule": "perf_skill_bash_gate", "pattern": pat, "mode": "enforce", "session_id": sid})
         hint = (_POLL_HINT if pat == "manual_poll" else _PERF_HINT).format(root=pcp.SKILL_ROOT) if pat and mode != "OFF" else None
-        if hint: _tel("skill_route_bash_shadow", pattern=pat, mode="shadow")
+        if hint: _tel("skill_route_bash_shadow", pattern=pat, mode="shadow", session_id=sid)
         if tool_input.get("run_in_background") or not isinstance(cmd, str) or not should_wrap(cmd):
             if hint: print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hint}}, ensure_ascii=False)); tel_done = True
             else: print("{}")
