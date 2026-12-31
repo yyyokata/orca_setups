@@ -40,6 +40,12 @@ export function isBenchSkillName(name) {
   return Boolean(n) && BENCH_SKILL_RE.test(n);
 }
 
+export function isProjectWorkspace(ws) {
+  const raw = String(ws || '').trim();
+  const p = raw.replace(/^[^:]*::/, '');
+  return p.startsWith('/') && !/(?:^|\/)\.orca\/bots(?:\/|$)/.test(raw);
+}
+
 const POST_APPROVAL_WORD_RE = /强审(?:清零|通过)|独立审查清零|过审|复核通过|已审过|已授权|授权推送/;
 const POST_APPROVAL_ACT_RE = /推|push|mr|ci|部署|上线|交付|合入|merge/i;
 const POST_APPROVAL_EXACT_RE = /精确\s*(?:lease\s*)?推|推原\s*draft|推送\s*draft|cas\s*原子(?:上线|同装|部署)|原子上线|脱敏同步并推/i;
@@ -60,6 +66,7 @@ function hasUnnegatedAction(title, re) {
 export function classifyRole(s, dmOverride = null, ctx = {}) {
   const {
     homes = new Set(), parents = new Map(), dispatchMeta = new Map(),
+    automation = new Set(),
     autoNameById = new Map(), autoNameBySid = new Map(),
     lookupRevEntry = () => null, revRoleFromEntry = () => '',
     dispatchTimeline = new Map(),
@@ -72,6 +79,21 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
     const isDigest = /(?:日报|周报|早报|晚报|播报|复盘|daily|digest|summary|brief|(?:daily|weekly)\s+review)/.test(txt) && !/巡检|监控|守望|清理|同步|巡查|canary|patrol|watch|cleanup|sync|audit/.test(txt);
     if (s.bucket === 'automation_ops') return isDigest ? '协调:定时播报' : '协调:周期巡检';
     if (!BCAST_DEV_EXCL_RE.test(txt) && /全队事务播报|定时播报|日报播报|每日全天.*复盘/.test(txt)) return '协调:定时播报';
+    const label = String(s.label || '');
+    const isAutomation = automation.has(s.sid) || autoNameBySid.has(s.sid);
+    if (!isAutomation) {
+      const action = label.match(/(?:^|[\[|\s])action:a([1-4])(?=$|[\]|\s])/i)?.[1];
+      if (action && s.hasWorkerDispatch === true && Number(s.humanMsgs) === 0) {
+        const round = Number(label.match(/(?:^|[\[|\s])round:r?(\d+)\+?(?=$|[\]|\s])/i)?.[1] || 0);
+        if (action === '1') return 'Worker:A1调研';
+        if (action === '2') return 'Worker:A2编码首轮';
+        return round >= 2 ? 'Worker:R2+复审' : (action === '4' ? 'Worker:A4终审' : 'Worker:A3初审');
+      }
+      const hasExplicitTag = /(?:^|[\[|\s])(?:action|review|round):/i.test(label);
+      if (!hasExplicitTag && s.bot === 'other' && isProjectWorkspace(s.workspace)
+        && /(?:fast-model|deepseek)/i.test(String(s.primaryModel || ''))
+        && Number(s.humanMsgs) === 0 && s.hasWorkerDispatch === true && s.multiTurn === true) return 'Worker:A2编码首轮';
+    }
     return '协调:独立专项';
   }
   const dm = dmOverride || dispatchMeta.get(s.sid);
@@ -160,6 +182,93 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
   if (/\ba1\b|调研|调查|排查|诊断|勘察|探查|只读|研究|分析|取证|静态卡|事实包/.test(clean) && !/\ba2\b|编码|实现|修复|开发|整改/.test(clean)) return 'Worker:A1调研';
   if (isRework || (hasR2 && !isPostApprovalFollowUp)) return 'Worker:A2返工';
   return 'Worker:A2编码首轮';
+}
+
+export const JOURNAL_WAKE_RE = /From:|\[Agent mail|ORCA:|Look around|Orca restarted\.|Orca started|You are working inside Orca|Orca: you were just created|(?:^|\n)Tidy-up:/i;
+export function isWorkerDispatchPrompt(text) {
+  return /You are working inside Orca|You are a dispatched worker/i.test(String(text || ''));
+}
+export function classifyJournalUserMessage(body, text = '') {
+  const b = body || {};
+  if (b.typedBy) return 'human';
+  if (b.from || b.automationRun || b.origin === 'automation-run' || JOURNAL_WAKE_RE.test(String(text || ''))) return 'mailWake';
+  return 'other';
+}
+
+export function computeOver50Cost(callSeq) {
+  const arr = Array.isArray(callSeq) ? callSeq.slice() : [];
+  arr.sort((a, b) => (Number(a?.t) || 0) - (Number(b?.t) || 0) || (Number(a?.seq) || 0) - (Number(b?.seq) || 0));
+  return arr.slice(50).reduce((sum, c) => sum + (Number(c?.cost) || 0), 0);
+}
+
+const emptyCoordDim = () => ({ cost: 0, sessions: 0, mailWakes: 0, humanMsgs: 0, over50Cost: 0, over50Sessions: 0 });
+const addCoordDim = (dim, s) => {
+  dim.cost += s.cost; dim.sessions += 1; dim.mailWakes += s.mailWakes; dim.humanMsgs += s.humanMsgs;
+  dim.over50Cost += s.over50Cost; if (s.over50) dim.over50Sessions += 1;
+};
+const makeCoordDim = (key, label) => ({ key, label, ...emptyCoordDim() });
+
+export function coordLayerKey(session) {
+  if (session.role === '协调:定时播报') return 'broadcastBody';
+  if (session.role === '协调:周期巡检') return 'automationPatrol';
+  return Number(session.humanMsgs) > 0 ? 'ownerDirect' : 'pureBot';
+}
+
+export function buildCoordBreakdown(sessionsInput, coordRoleSum = null) {
+  const layers = {
+    ownerDirect: makeCoordDim('ownerDirect', 'Owner直接参与'),
+    pureBot: makeCoordDim('pureBot', '纯Bot无人协调'),
+    automationPatrol: makeCoordDim('automationPatrol', 'Automation定时巡检'),
+    broadcastBody: makeCoordDim('broadcastBody', '定时播报本体'),
+  };
+  layers.ownerDirect.mailGe10 = { sessions: 0, cost: 0 };
+  layers.automationPatrol.lookAround = makeCoordDim('lookAround', 'Look around');
+  layers.automationPatrol.otherPatrol = makeCoordDim('otherPatrol', '其他巡检/验收');
+  layers.broadcastBody.dpskMaxRun = makeCoordDim('dpskMaxRun', 'fast-model:max run');
+  layers.broadcastBody.humanFollowUp = makeCoordDim('humanFollowUp', '真人追问会话');
+  layers.broadcastBody.other = makeCoordDim('other', '其他（无真人非 fast-model:max）');
+  const byBotModel = new Map();
+  const total = emptyCoordDim();
+  for (const raw of sessionsInput || []) {
+    const s = {
+      cost: Number(raw.cost) || 0,
+      role: String(raw.role || ''),
+      bot: String(raw.bot || 'other'),
+      label: String(raw.label || ''),
+      primaryModel: String(raw.primaryModel || 'unknown'),
+      primaryModelIsDpskMax: raw.primaryModelIsDpskMax === true,
+      humanMsgs: Number(raw.humanMsgs) || 0,
+      mailWakes: Number(raw.mailWakes) || 0,
+      over50Cost: Number(raw.over50Cost) || 0,
+      over50: raw.over50 === true,
+    };
+    const key = coordLayerKey(s);
+    const layer = layers[key];
+    addCoordDim(layer, s);
+    addCoordDim(total, s);
+    if (key === 'ownerDirect') {
+      if (s.mailWakes >= 10) { layer.mailGe10.sessions += 1; layer.mailGe10.cost += s.cost; }
+    } else if (key === 'pureBot') {
+      const gk = `${s.bot}|${s.primaryModel}`;
+      let g = byBotModel.get(gk);
+      if (!g) { g = { bot: s.bot, primaryModel: s.primaryModel, ...emptyCoordDim() }; byBotModel.set(gk, g); }
+      addCoordDim(g, s);
+    } else if (key === 'automationPatrol') {
+      addCoordDim(/^\s*look\s*around\b/i.test(s.label) ? layers.automationPatrol.lookAround : layers.automationPatrol.otherPatrol, s);
+    } else if (key === 'broadcastBody') {
+      const sub = s.humanMsgs > 0 ? layers.broadcastBody.humanFollowUp : (s.primaryModelIsDpskMax ? layers.broadcastBody.dpskMaxRun : layers.broadcastBody.other);
+      addCoordDim(sub, s);
+    }
+  }
+  layers.pureBot.byBotModel = [...byBotModel.values()].sort((a, b) => b.cost - a.cost || a.bot.localeCompare(b.bot) || a.primaryModel.localeCompare(b.primaryModel));
+  const layerSum = [layers.ownerDirect, layers.pureBot, layers.automationPatrol, layers.broadcastBody].reduce((n, x) => n + x.cost, 0);
+  const target = coordRoleSum == null ? layerSum : Number(coordRoleSum);
+  const delta = Math.abs(layerSum - target);
+  return {
+    total,
+    layers,
+    conservation: { layerSum, coordRoleSum: target, delta, displayDelta: `$${delta.toFixed(6)}` },
+  };
 }
 
 const READ_CAT_KEYS = ['firstRead', 'pagination', 'postEditRecheck', 'preReadGuardReslice', 'preReadGuardBlocked', 'preReadGuardDupBlocked', 'exactSame', 'postCompactDup', 'fullCoveredSubrange', 'overlapOther', 'otherRead', 'errorOrNoResult'];

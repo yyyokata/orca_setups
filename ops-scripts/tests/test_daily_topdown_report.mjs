@@ -3,10 +3,15 @@ import assert from 'node:assert/strict';
 import {
   BENCH_ROLE,
   benchSkillNameFromReadPath,
+  buildCoordBreakdown,
+  classifyJournalUserMessage,
   classifyReadStats,
   classifyRole,
+  computeOver50Cost,
+  coordLayerKey,
   isBenchSkillName,
   isFormalBroadcast,
+  isProjectWorkspace,
   summarizeBenchDecay,
 } from '../daily_topdown_report_lib.mjs';
 
@@ -300,7 +305,7 @@ test('classifyRole strips post-approval delivery pseudo-rework from A2', () => {
     [
       'stage1-strong-review-cleared-exact-lease-push',
       '[scope:medium] Stage1 强审清零：精确 lease 推 17e07 并闭环原生 CI，Stage2 仍待审',
-      'Stage1 d652f5588ab4981c82fbaf291b207fe7738cf18e..17e07ff0ed452471c0fe8658cf7ad9a58d47eed2 独立审查 verdict 位于 ~/.orca/chat-scratch/dcb26a084fb1e278d06bd345a9fc98c7/review-stage1-17e07-r1/verdict.json，p0=0、p1=0、blocking=false。现明确放行仅 Stage1 既有分支：确认可恢复备份后精确 lease 推送并闭环原生 CI。',
+      'Stage1 d652f5588ab4981c82fbaf291b207fe7738cf18e..17e07ff0ed452471c0fe8658cf7ad9a58d47eed2 独立审查 verdict 位于 /opt/agent/.orca/chat-scratch/dcb26a084fb1e278d06bd345a9fc98c7/review-stage1-17e07-r1/verdict.json，p0=0、p1=0、blocking=false。现明确放行仅 Stage1 既有分支：确认可恢复备份后精确 lease 推送并闭环原生 CI。',
       { isFollowUp: true },
     ],
     [
@@ -646,4 +651,160 @@ test('classifyRole preserves real A2 rework, follow-ups and retries', () => {
     const c = makeDispatchCtx(`s-${name}`, title, spec, extra);
     assert.equal(classifyRole(c.s, null, c.ctx), 'Worker:A2返工', `${name}: ${title}`);
   }
+});
+
+function makeUnboundCtx(extra = {}) {
+  return {
+    homes: new Set(), parents: new Map(), dispatchMeta: new Map(), automation: new Set(),
+    autoNameById: new Map(), autoNameBySid: new Map(), lookupRevEntry: () => null, revRoleFromEntry: () => '',
+    dispatchTimeline: new Map(), ...extra,
+  };
+}
+
+test('Item454 unbound action/round fallback preserves Home/Automation/FK priority', () => {
+  const worker = { hasWorkerDispatch: true, humanMsgs: 0 };
+  const cases = [
+    ['a1', { label: '[action:A1] 调研', ...worker }, {}, 'Worker:A1调研'],
+    ['a2', { label: '[scope:small][action:A2] 编码', ...worker }, {}, 'Worker:A2编码首轮'],
+    ['a2-pipe', { label: '[scope:small][tier:T2|action:A2|m:fast-model-max] 编码', bot: 'Lead', workspace: '/opt/agent/.orca/bots/bot-3', primaryModel: 'frontier-model', ...worker }, {}, 'Worker:A2编码首轮'],
+    ['a2-round', { label: '[action:A2][round:R2] 编码', ...worker }, {}, 'Worker:A2编码首轮'],
+    ['a3-r1', { label: '[review:L2][action:A3][round:R1] 初审', ...worker }, {}, 'Worker:A3初审'],
+    ['a3-no-round', { label: '[review:L2][action:A3] 初审', ...worker }, {}, 'Worker:A3初审'],
+    ['a4-r1', { label: '[review:L2][action:A4][round:R1] 终审', ...worker }, {}, 'Worker:A4终审'],
+    ['a4-no-round', { label: '[review:L3][action:A4] 终审', ...worker }, {}, 'Worker:A4终审'],
+    ['a3-r2', { label: '[review:L2][action:A3][round:R2] 复审', ...worker }, {}, 'Worker:R2+复审'],
+    ['a4-r3', { label: '[review:L2][action:A4][round:R3] 复审', ...worker }, {}, 'Worker:R2+复审'],
+    ['a4-r2plus', { label: '[review:L2][action:A4][round:R2+] 复审', ...worker }, {}, 'Worker:R2+复审'],
+    ['a5-not-a1-a4', { label: '[tier:T0|action:A5|m:fast-model-max] 验收', ...worker }, {}, '协调:独立专项'],
+    ['scope-only', { label: '[scope:small] 每日复盘', ...worker }, {}, '协调:独立专项'],
+    ['coord-handoff-action-no-dispatch', { label: 'Planner: [scope:medium][action:A2] 项目讨论', bot: 'Lead', workspace: '/opt/agent/.orca/bots/bot-3', primaryModel: 'frontier-model', hasWorkerDispatch: false, humanMsgs: 0 }, {}, '协调:独立专项'],
+    ['human-action-with-dispatch', { label: '[action:A2] 项目讨论', bot: 'Lead', ...worker, humanMsgs: 1 }, {}, '协调:独立专项'],
+    ['human-action-no-dispatch', { label: '[action:A2] 项目讨论', hasWorkerDispatch: false, humanMsgs: 1 }, {}, '协调:独立专项'],
+    ['window-prompt-not-identity', { label: '[action:A2] 编码', hasWorkerDispatch: false, workerPromptMsgs: 3, humanMsgs: 0 }, {}, '协调:独立专项'],
+    ['cross-day-action-identity', { label: '[scope:medium][action:A2] 编码', bot: 'Utility', workspace: '/opt/agent/.orca/bots/bot-4', primaryModel: 'reasoning-model', hasWorkerDispatch: true, workerPromptMsgs: 0, humanMsgs: 0 }, {}, 'Worker:A2编码首轮'],
+    ['home-priority', { sid: 'home1', label: '[action:A2] 编码', ...worker }, { homes: new Set(['home1']) }, '协调:Home'],
+    ['auto-bucket-priority', { sid: 'auto1', label: '[action:A2] 巡检任务', bucket: 'automation_ops', ...worker }, {}, '协调:周期巡检'],
+    ['auto-set-excluded', { sid: 'auto2', label: '[action:A2] 编码', ...worker }, { automation: new Set(['auto2']) }, '协调:独立专项'],
+  ];
+  for (const [name, s0, ctxExtra, expected] of cases) {
+    const sid = s0.sid || name;
+    assert.equal(classifyRole({ sid, bucket: 'adhoc_or_unknown', ...s0 }, null, makeUnboundCtx(ctxExtra)), expected, name);
+  }
+  const bound = makeDispatchCtx(
+    'bound-bench',
+    '[action:A2] GPU0 实机压测',
+    '在 GPU0 调用 bench_runner 做 ABBA 实机压测并采集性能数据。',
+  );
+  assert.equal(classifyRole(bound.s, null, bound.ctx), BENCH_ROLE);
+});
+
+test('Item454 unbound no-tag fast-model Worker boundary protects human chats and bot dirs', () => {
+  const base = {
+    label: '修复构建脚本', bucket: 'adhoc_or_unknown', bot: 'other',
+    workspace: '/work/project/foo', primaryModel: 'fast-model',
+    humanMsgs: 0, hasWorkerDispatch: true, workerPromptMsgs: 0, multiTurn: true,
+  };
+  const cases = [
+    ['valid-deepseek', {}, 'Worker:A2编码首轮'],
+    ['valid-fast-model-max', { primaryModel: 'provider-secondary/fast-model:max', workspace: 'uuid::/work/project/bar' }, 'Worker:A2编码首轮'],
+    ['human-other', { humanMsgs: 1 }, '协调:独立专项'],
+    ['human-other-with-prompts', { humanMsgs: 2, workerPromptMsgs: 3 }, '协调:独立专项'],
+    ['no-worker-dispatch-identity', { hasWorkerDispatch: false }, '协调:独立专项'],
+    ['window-prompt-not-identity', { hasWorkerDispatch: false, workerPromptMsgs: 3 }, '协调:独立专项'],
+    ['non-other-bot', { bot: 'Planner' }, '协调:独立专项'],
+    ['bot-workspace', { workspace: '/opt/agent/.orca/bots/bot-4' }, '协调:独立专项'],
+    ['bot-workspace-id', { workspace: 'uuid::/opt/agent/.orca/bots/bot-4/work' }, '协调:独立专项'],
+    ['empty-workspace', { workspace: '' }, '协调:独立专项'],
+    ['non-fast-model-model', { primaryModel: 'frontier-model' }, '协调:独立专项'],
+    ['single-call', { multiTurn: false }, '协调:独立专项'],
+    ['scope-only-allowed', { label: '[scope:small] 修复构建脚本' }, 'Worker:A2编码首轮'],
+    ['explicit-review-tag-blocks-no-tag', { label: '[review:L2] 修复构建脚本' }, '协调:独立专项'],
+    ['explicit-tag-wins', { label: '[review:L2][action:A4][round:R1] 终审' }, 'Worker:A4终审'],
+  ];
+  for (const [name, over, expected] of cases) {
+    assert.equal(classifyRole({ sid: name, ...base, ...over }, null, makeUnboundCtx()), expected, name);
+  }
+  assert.equal(isProjectWorkspace('/work/proj'), true);
+  assert.equal(isProjectWorkspace('uuid::/work/proj'), true);
+  assert.equal(isProjectWorkspace('/opt/agent/.orca/bots/bot-4'), false);
+  assert.equal(isProjectWorkspace(''), false);
+});
+
+test('Item454 journal wake classification and 50/51-round tail boundary', () => {
+  const cases = [
+    ['human-typedby', { typedBy: { kind: 'human' } }, 'From: ORCA: Look around', 'human'],
+    ['agent-mail', { from: { kind: 'agent' } }, 'From: ORCA_SESSION_ID:x', 'mailWake'],
+    ['agent-mail-tag', {}, '[Agent mail] status', 'mailWake'],
+    ['orca-prefix', {}, 'ORCA: run status', 'mailWake'],
+    ['look-around', {}, 'Look around', 'mailWake'],
+    ['restarted', {}, 'Orca restarted. resume', 'mailWake'],
+    ['automation-run', { automationRun: true }, 'scheduled task', 'mailWake'],
+    ['origin-auto', { origin: 'automation-run' }, 'scheduled task', 'mailWake'],
+    ['worker-prompt', {}, 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.', 'mailWake'],
+    ['unknown', {}, 'plain note', 'other'],
+  ];
+  for (const [name, body, text, expected] of cases) {
+    assert.equal(classifyJournalUserMessage(body, text), expected, name);
+  }
+  const calls = (n) => Array.from({ length: n }, (_, i) => ({ t: 1000 + i, seq: i, cost: i === 50 ? 7 : 1 }));
+  assert.equal(computeOver50Cost(calls(50)), 0);
+  assert.equal(computeOver50Cost(calls(51)), 7);
+  assert.equal(computeOver50Cost(calls(52).reverse()), 8);
+  assert.equal(computeOver50Cost([]), 0);
+});
+
+test('Item454 coordBreakdown four layers are exclusive, exhaustive and conserved', () => {
+  const sessions = [
+    { role: '协调:独立专项', cost: 10, bot: 'Planner', label: 'owner a', primaryModel: 'reasoning-model:high', humanMsgs: 3, mailWakes: 12, over50Cost: 4, over50: true },
+    { role: '协调:独立专项', cost: 5, bot: 'Planner', label: 'owner b', primaryModel: 'reasoning-model:high', humanMsgs: 1, mailWakes: 9, over50Cost: 0, over50: false },
+    { role: '协调:Home', cost: 2, bot: 'Lead', label: 'Home', primaryModel: 'frontier-model:high', humanMsgs: 0, mailWakes: 5, over50Cost: 0, over50: false },
+    { role: '协调:独立专项', cost: 3, bot: 'Lead', label: 'bot same group', primaryModel: 'frontier-model:high', humanMsgs: 0, mailWakes: 4, over50Cost: 0.5, over50: true },
+    { role: '协调:独立专项', cost: 1, bot: 'Lead', label: 'bot same group 2', primaryModel: 'frontier-model:high', humanMsgs: 0, mailWakes: 2, over50Cost: 0, over50: false },
+    { role: '协调:周期巡检', cost: 0, bot: 'Utility', label: 'Look around', primaryModel: 'fast-model:max', humanMsgs: 0, mailWakes: 1, over50Cost: 0, over50: false },
+    { role: '协调:周期巡检', cost: 4, bot: 'Utility', label: 'Item 1 验收', primaryModel: 'fast-model:max', humanMsgs: 2, mailWakes: 3, over50Cost: 0.2, over50: true },
+    { role: '协调:定时播报', cost: 0.5, bot: 'Planner', label: '定时播报 run', primaryModel: 'fast-model:max', primaryModelIsDpskMax: true, humanMsgs: 0, mailWakes: 2, over50Cost: 0, over50: false },
+    { role: '协调:定时播报', cost: 6, bot: 'Planner', label: '定时播报 追问', primaryModel: 'reasoning-model:high', primaryModelIsDpskMax: true, humanMsgs: 4, mailWakes: 5, over50Cost: 1, over50: false },
+    { role: '协调:定时播报', cost: 2, bot: 'Planner', label: '定时播报 其他', primaryModel: 'reasoning-model:high', primaryModelIsDpskMax: false, humanMsgs: 0, mailWakes: 1, over50Cost: 0, over50: false },
+  ];
+  const sum = sessions.reduce((s, x) => s + x.cost, 0);
+  const out = buildCoordBreakdown(sessions, sum);
+  const layers = out.layers;
+  const keys = Object.keys(layers);
+  assert.deepEqual(keys, ['ownerDirect', 'pureBot', 'automationPatrol', 'broadcastBody']);
+  for (const s of sessions) assert.ok(keys.includes(coordLayerKey(s)));
+  for (const f of ['sessions', 'cost', 'mailWakes', 'humanMsgs', 'over50Cost', 'over50Sessions']) {
+    assert.equal(layers.ownerDirect[f] + layers.pureBot[f] + layers.automationPatrol[f] + layers.broadcastBody[f], out.total[f], f);
+  }
+  assert.equal(out.total.sessions, sessions.length);
+  assert.equal(out.total.cost, sum);
+  assert.equal(out.conservation.layerSum, sum);
+  assert.equal(out.conservation.coordRoleSum, sum);
+  assert.equal(out.conservation.delta, 0);
+  assert.equal(out.conservation.displayDelta, '$0.000000');
+  assert.equal(layers.ownerDirect.sessions, 2);
+  assert.equal(layers.ownerDirect.humanMsgs, 4);
+  assert.equal(layers.ownerDirect.mailWakes, 21);
+  assert.equal(layers.ownerDirect.over50Cost, 4);
+  assert.deepEqual(layers.ownerDirect.mailGe10, { sessions: 1, cost: 10 });
+  assert.equal(layers.pureBot.sessions, 3);
+  assert.equal(layers.pureBot.humanMsgs, 0);
+  assert.equal(layers.pureBot.mailWakes, 11);
+  const groups = Object.fromEntries(layers.pureBot.byBotModel.map((g) => [`${g.bot}|${g.primaryModel}`, g]));
+  assert.equal(groups['Lead|frontier-model:high'].sessions, 3);
+  assert.equal(groups['Lead|frontier-model:high'].cost, 6);
+  assert.equal(groups['Lead|frontier-model:high'].over50Cost, 0.5);
+  assert.equal(layers.automationPatrol.lookAround.sessions, 1);
+  assert.equal(layers.automationPatrol.lookAround.cost, 0);
+  assert.equal(layers.automationPatrol.otherPatrol.sessions, 1);
+  assert.equal(layers.automationPatrol.otherPatrol.humanMsgs, 2);
+  assert.equal(layers.broadcastBody.humanFollowUp.sessions, 1);
+  assert.equal(layers.broadcastBody.humanFollowUp.cost, 6);
+  assert.equal(layers.broadcastBody.humanFollowUp.humanMsgs, 4);
+  assert.equal(layers.broadcastBody.dpskMaxRun.sessions, 1);
+  assert.equal(layers.broadcastBody.dpskMaxRun.cost, 0.5);
+  assert.equal(layers.broadcastBody.other.sessions, 1);
+  assert.equal(layers.broadcastBody.other.cost, 2);
+  assert.equal(layers.broadcastBody.humanFollowUp.cost + layers.broadcastBody.dpskMaxRun.cost + layers.broadcastBody.other.cost, layers.broadcastBody.cost);
+  const bad = buildCoordBreakdown(sessions, sum + 0.5);
+  assert.equal(bad.conservation.delta, 0.5);
 });

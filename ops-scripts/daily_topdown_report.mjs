@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import readline from 'node:readline';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-import { BCAST_DEV_EXCL_RE, BENCH_ROLE, benchSkillNameFromReadPath, classifyReadStats, classifyRole, isBenchSkillName, isFormalBroadcast, summarizeBenchDecay } from './daily_topdown_report_lib.mjs';
+import { BCAST_DEV_EXCL_RE, BENCH_ROLE, benchSkillNameFromReadPath, buildCoordBreakdown, classifyJournalUserMessage, classifyReadStats, classifyRole, computeOver50Cost, isBenchSkillName, isFormalBroadcast, isWorkerDispatchPrompt, summarizeBenchDecay } from './daily_topdown_report_lib.mjs';
 
 const ORCA = process.env.ORCA_ROOT || path.join(os.homedir(), '.orca');
 const dbErrors = [];
@@ -367,7 +367,7 @@ function dispatchAt(sid, tMs) {
   }
   return picked;
 }
-const roleCtx = { homes, parents, dispatchMeta, autoNameById, autoNameBySid, lookupRevEntry, revRoleFromEntry, dispatchTimeline };
+const roleCtx = { homes, parents, dispatchMeta, automation, autoNameById, autoNameBySid, lookupRevEntry, revRoleFromEntry, dispatchTimeline };
 const roleAgg = new Map(), roleBySid = new Map();
 const WORKER_ROLES = ['Worker:A1调研', 'Worker:A2编码首轮', 'Worker:A2返工', 'Worker:实机压测/环境/盲测', 'Worker:A3初审', 'Worker:A4终审', 'Worker:R2+复审'];
 const workerMatrix = new Map();
@@ -418,6 +418,8 @@ function consumeRecord(f) {
   const mk = `${r.model}|${r.effort || '-'}`;
   if (!sa.models) sa.models = new Map();
   sa.models.set(mk, (sa.models.get(mk) || 0) + r.cost);
+  if (!sa.callSeq) sa.callSeq = [];
+  sa.callSeq.push({ t: r.t, seq: rowCount, cost: r.cost });
   const activeDm = mapped ? dispatchAt(mapped, r.t) : null;
   const rowRole = classifyRole({ sid: mapped, label: sa.label, bucket: info.bucket }, activeDm, roleCtx);
   let ra = roleAgg.get(rowRole);
@@ -460,6 +462,85 @@ freezeConflicts = true;
 
 const bucketSum = BUCKETS.reduce((s, b) => s + bucketAgg[b].cost, 0), delta = Math.abs(bucketSum - totals.cost);
 if (delta > 1e-6) { console.error(`守恒校验失败: Top=${totals.cost} buckets=${bucketSum} delta=${delta}`); process.exit(1); }
+
+function primaryModelParts(modelsMap) {
+  const entries = [...(modelsMap || new Map()).entries()].filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1]) || String(a[0]).localeCompare(String(b[0])));
+  const key = String(entries[0]?.[0] || '');
+  const ix = key.lastIndexOf('|');
+  const rawModel = ix >= 0 ? key.slice(0, ix) : key;
+  const effort = ix >= 0 ? key.slice(ix + 1) : '-';
+  const isDpsk = /(?:fast-model|deepseek)/i.test(rawModel);
+  return { rawModel, effort, isDpsk, isDpskMax: isDpsk && (effort === 'max' || /:max$/i.test(rawModel)) };
+}
+
+// Reuse read-only DB helper for a lightweight journal read over coord sessions.
+const coordJournal = new Map();
+withDb('agent-session-domain.db', path.join(ORCA, 'agent-session-domain.db'), (db) => {
+  const sids = [...new Set([...sessAgg.values()]
+    .filter((a) => a.sid && [...(a.roleCost || new Map()).keys()].some((r) => r.startsWith('协调:')))
+    .map((a) => a.sid))].sort();
+  if (!sids.length) return;
+  const ph = sids.map(() => '?').join(',');
+  const rows = db.prepare(`SELECT session_id, payload_json FROM journal_items WHERE session_id IN (${ph}) AND kind = 'message' AND json_extract(payload_json, '$.body.role') = 'user'`).all(...sids);
+  for (const row of rows) {
+    let o; try { o = JSON.parse(row.payload_json); } catch (e) { noteErr('journal_items json', e); continue; }
+    const body = o.body || {};
+    const text = (body.blocks || []).filter((x) => x && x.type === 'text' && x.text).map((x) => x.text).join('\n');
+    let j = coordJournal.get(row.session_id);
+    if (!j) { j = { humanMsgs: 0, mailSystemWakes: 0, hasWorkerDispatch: false }; coordJournal.set(row.session_id, j); }
+    if (body.from?.orchestration?.message === 'task' || isWorkerDispatchPrompt(text)) j.hasWorkerDispatch = true;
+    const at = num(o.observedAt);
+    if (!(at >= TEL_WIN[0] && at < TEL_WIN[1])) continue;
+    const kind = classifyJournalUserMessage(body, text);
+    if (kind === 'human') j.humanMsgs++;
+    else if (kind === 'mailWake') j.mailSystemWakes++;
+  }
+});
+
+function moveSessionRoleCost(key, sa, fromRole, toRole, bot) {
+  const raFrom = roleAgg.get(fromRole);
+  if (!raFrom || !sa.roleCost) return;
+  let raTo = roleAgg.get(toRole);
+  if (!raTo) { raTo = { cost: 0, calls: 0, badCalls: 0, badCost: 0, input: 0, cr: 0, cw: 0, sessSet: new Set(), models: new Map() }; roleAgg.set(toRole, raTo); }
+  for (const f of ['cost', 'calls', 'badCalls', 'badCost', 'input', 'cr', 'cw']) {
+    raFrom[f] -= sa[f] || 0;
+    raTo[f] += sa[f] || 0;
+  }
+  for (const [mk, c] of sa.models || new Map()) {
+    const nv = (raFrom.models.get(mk) || 0) - c;
+    if (nv <= 1e-12) raFrom.models.delete(mk); else raFrom.models.set(mk, nv);
+    raTo.models.set(mk, (raTo.models.get(mk) || 0) + c);
+  }
+  raFrom.sessSet.delete(key);
+  raTo.sessSet.add(key);
+  const amt = sa.roleCost.get(fromRole) || 0;
+  sa.roleCost.delete(fromRole);
+  sa.roleCost.set(toRole, amt);
+  let wm = workerMatrix.get(bot);
+  if (!wm) { wm = { total: 0, sessSet: new Set(), byRole: Object.fromEntries(WORKER_ROLES.map((x) => [x, 0])) }; workerMatrix.set(bot, wm); }
+  wm.total += amt;
+  wm.sessSet.add(key);
+  wm.byRole[toRole] = (wm.byRole[toRole] || 0) + amt;
+}
+
+// Missing-FK fallback for action-tagged and no-tag fast-model Workers: both paths require
+// lifecycle Worker-dispatch evidence and zero in-window human messages in journal.
+for (const [key, sa] of sessAgg.entries()) {
+  if (!sa.sid || !sa.roleCost || sa.roleCost.size !== 1) continue;
+  const [[fromRole, amt]] = [...sa.roleCost.entries()];
+  if (!fromRole.startsWith('协调:') || Math.abs(amt - sa.cost) > 1e-6) continue;
+  if (parents.has(sa.sid) || dispatchMeta.has(sa.sid) || homes.has(sa.sid) || automation.has(sa.sid) || autoNameBySid.has(sa.sid)) continue;
+  const j = coordJournal.get(sa.sid) || {};
+  if (!j.hasWorkerDispatch || Number(j.humanMsgs) !== 0) continue;
+  const bot = resolveBot(sa.sid);
+  const pm = primaryModelParts(sa.models);
+  const workspace = sessWs.get(sa.sid) || sessDir.get(sa.sid) || '';
+  const newRole = classifyRole({
+    sid: sa.sid, label: sa.label, bucket: sa.bucket, bot, workspace, primaryModel: pm.rawModel,
+    humanMsgs: j.humanMsgs || 0, hasWorkerDispatch: j.hasWorkerDispatch === true, multiTurn: (sa.calls || 0) > 1,
+  }, null, roleCtx);
+  if (WORKER_ROLES.includes(newRole)) moveSessionRoleCost(key, sa, fromRole, newRole, bot);
+}
 
 const turnsBySid = new Map();
 for (const t of rawTurns) { let arr = turnsBySid.get(t.sid); if (!arr) { arr = []; turnsBySid.set(t.sid, arr); } arr.push(t); }
@@ -607,6 +688,21 @@ const shortModel = (m) => { const s = m.replace(/^.*\//, ''); return MODEL_ALIAS
 const topModelsText = (mMap, totalC, n = 2) => [...(mMap || new Map()).entries()].sort((a, b) => b[1] - a[1]).slice(0, n)
   .map(([k, c]) => { const [m, e] = k.split('|'); return `${shortModel(m)}${e && e !== '-' ? ':' + e : ''}(${totalC ? ((c / totalC) * 100).toFixed(0) : 0}%)`; }).join(', ') || '-';
 const highCostSess = [...sessRows].sort((a, b) => b.cost - a.cost).slice(0, 6);
+const coordSessions = sessRows.filter((s) => [...(s.roleCost || new Map()).keys()].some((r) => r.startsWith('协调:'))).map((s) => {
+  const entries = [...s.roleCost.entries()].filter(([r]) => r.startsWith('协调:')).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const j = s.sid ? (coordJournal.get(s.sid) || {}) : {};
+  const pm = primaryModelParts(s.models);
+  const seq = s.callSeq || [];
+  const primaryModel = pm.rawModel ? `${shortModel(pm.rawModel)}${pm.effort && pm.effort !== '-' ? ':' + pm.effort : ''}` : 'unknown';
+  return { cost: entries.reduce((n, [, c]) => n + c, 0), role: entries[0][0], bot: s.bot, label: s.label || '', primaryModel,
+    primaryModelIsDpskMax: pm.isDpskMax, humanMsgs: j.humanMsgs || 0, mailWakes: j.mailSystemWakes || 0,
+    over50Cost: computeOver50Cost(seq), over50: seq.length > 50 };
+});
+const coordBreakdown = buildCoordBreakdown(coordSessions, roleRows.filter(([r]) => r.startsWith('协调:')).reduce((n, [, a]) => n + a.cost, 0));
+if (coordBreakdown.conservation.delta > 1e-6) {
+  console.error(`协调四层守恒失败: layers=${coordBreakdown.conservation.layerSum} coordRoles=${coordBreakdown.conservation.coordRoleSum} delta=${coordBreakdown.conservation.delta}`);
+  process.exit(1);
+}
 
 // Tool & Bash subcommand wall-clock + Action anatomy + Anti-decay closed-loop scanner (streaming)
 function classifyBash(raw) {
@@ -1255,6 +1351,25 @@ if (workerMatRows.length) {
   }
   L.push(`| **Worker合计** | **${usd(workerTotalCost)}** | ${pct(workerTotalCost, totals.cost)} | ${totalWSess} | ${WORKER_ROLES.map((r) => `$${colSums[r].toFixed(2)}`).join(' | ')} |`);
 }
+L.push('', '### 1.2b 协调账单四层穿透（Owner 真人 vs 纯 Bot 无人 vs 巡检）', '',
+  '| 层 | 会话 | 费用 | 占协调 | 邮件唤醒 | 真人消息 | >50轮尾成本 |',
+  '|---|---:|---:|---:|---:|---:|---:|');
+const cbLayers = coordBreakdown.layers;
+for (const k of ['ownerDirect', 'pureBot', 'automationPatrol', 'broadcastBody']) {
+  const x = cbLayers[k];
+  L.push(`| ${x.label} | ${x.sessions} | ${usd(x.cost)} | ${pct(x.cost, coordBreakdown.total.cost)} | ${x.mailWakes} | ${x.humanMsgs} | ${usd(x.over50Cost)} |`);
+}
+L.push(`| **合计（Δ=${coordBreakdown.conservation.displayDelta}）** | **${coordBreakdown.total.sessions}** | **${usd(coordBreakdown.total.cost)}** | 100.0% | ${coordBreakdown.total.mailWakes} | ${coordBreakdown.total.humanMsgs} | ${usd(coordBreakdown.total.over50Cost)} |`);
+L.push(`- Owner直接参与补充：≥10 mail 会话 ${cbLayers.ownerDirect.mailGe10.sessions} 场 / ${usd(cbLayers.ownerDirect.mailGe10.cost)}；>50轮尾成本 ${usd(cbLayers.ownerDirect.over50Cost)}（${cbLayers.ownerDirect.over50Sessions} 场）`);
+const pureGroups = cbLayers.pureBot.byBotModel || [];
+const pureTop = pureGroups.slice(0, 6).map((g) => `${g.bot}×${g.primaryModel} ${usd(g.cost)}/${g.sessions}场`);
+const pureRest = pureGroups.slice(6).reduce((s, g) => s + g.cost, 0);
+L.push(`- 纯Bot无人协调按 Bot×主模型（Top ${Math.min(6, pureGroups.length)}${pureGroups.length > 6 ? `，其余 ${pureGroups.length - 6} 组 ${usd(pureRest)}` : ''}；完整分组见 JSON）：${pureTop.join('；') || '无'}`);
+const look = cbLayers.automationPatrol.lookAround, patrolOther = cbLayers.automationPatrol.otherPatrol;
+L.push(`- Automation定时巡检拆分：Look around ${look.sessions} 场 ${usd(look.cost)}；其他巡检/验收 ${patrolOther.sessions} 场 ${usd(patrolOther.cost)}（真人消息 ${patrolOther.humanMsgs}）`);
+const bcastLayer = cbLayers.broadcastBody;
+L.push(`- 定时播报本体拆分：fast-model:max run ${bcastLayer.fast-modelMaxRun.sessions} 场 ${usd(bcastLayer.fast-modelMaxRun.cost)}；真人追问会话 ${bcastLayer.humanFollowUp.sessions} 场 ${usd(bcastLayer.humanFollowUp.cost)}（真人消息 ${bcastLayer.humanFollowUp.humanMsgs}）；其他无真人 ${bcastLayer.other.sessions} 场 ${usd(bcastLayer.other.cost)}`);
+L.push(`- 四层守恒：层次合计 ${usd(coordBreakdown.conservation.layerSum)} = 协调角色合计 ${usd(coordBreakdown.conservation.coordRoleSum)}，Δ=${coordBreakdown.conservation.displayDelta}`);
 L.push('', '### 1.3 各子阶段 / Action 内部逐操作解剖表', '',
   '| Action/角色 | 会话数 | 总USD | 均USD/场 | 均API轮 | bad reread率(postCompactDup+exactSame) | pre_read_guard | 内部 Top 6 操作占比 |',
   '|---|---:|---:|---:|---:|---:|---:|---|');
@@ -1491,10 +1606,11 @@ const antiDecayJson = {
   broadcastRepeatPins: { broadcastsScanned: antiExtra.broadcastsScanned, repeatPinCount: antiExtra.repeatPins.length, repeatPins: antiExtra.repeatPins, redLight: redRepeatPin },
 };
 const data = { range: RANGE, ...(DATE_ARG ? { date: DATE_ARG } : {}), generatedAt: now.toISOString(), source: TEL, top: { ...totals, emptySession, mappedRows, cacheHitRate: hit(totals), tokens: totals.input + totals.output + totals.cw + totals.cr },
-  conservation: { top: totals.cost, bucketsSum: bucketSum, delta, roleSum, roleDelta, workerTotalCost, workerMatSum, turnDeltaMs: turnDelta, itemDeltaMs: itemDelta },
+  conservation: { top: totals.cost, bucketsSum: bucketSum, delta, roleSum, roleDelta, workerTotalCost, workerMatSum, coordLayerSum: coordBreakdown.conservation.layerSum, coordRoleSum: coordBreakdown.conservation.coordRoleSum, coordDelta: coordBreakdown.conservation.delta, turnDeltaMs: turnDelta, itemDeltaMs: itemDelta },
   buckets: Object.fromEntries(BUCKETS.map((b) => [b, { cost: bucketAgg[b].cost, calls: bucketAgg[b].calls, badCalls: bucketAgg[b].badCalls, badCost: bucketAgg[b].badCost, sessions: bucketAgg[b].sessions.size }])),
   roles: Object.fromEntries(roleRows.map(([role, a]) => [role, { cost: a.cost, calls: a.calls, sessions: a.sessions, cacheHitRate: hit(a), topModels: topModelsText(a.models, a.cost, 2) }])),
   workerMatrix: Object.fromEntries(workerMatRows.map(([bot, row]) => [bot, row])),
+  coordBreakdown,
   actionAnatomy,
   highCostSessions: highCostSess.map((s) => ({ session: sessLabel(s), role: s.role, bot: s.bot, cost: s.cost, calls: s.calls, cacheHitRate: hit(s), topModel: topModelsText(s.models, s.cost, 1) })),
   providers: Object.fromEntries(providers), models: Object.fromEntries(models.slice(0, 15)), topItems: topItemsOut.map((it) => ({ ...it, failRate: it.calls ? it.badCalls / it.calls : 0 })),
