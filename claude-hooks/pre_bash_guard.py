@@ -955,6 +955,123 @@ def _policy_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     except Exception:
         return None
 
+# Item487 Req3: planner_dispatch_item_gate (Planner源头派活必须绑定父事项)
+_PLANNER_BOT_ID = "62c4bdeb-5865-4488-8df0-c4ad20b23b0c"
+_PLANNER_BOT_DIR = "~/.orca/bots/bot"
+_PLANNER_DISPATCH_TARGETS = frozenset({"bot:lead", "bot:utility", "bot:093ec676-9876-4902-ae79-c054781c72db", "bot:79868548-f7ac-4562-bb6f-f890c5ed8c1d"})
+_PLANNER_ITEM_DENY = "Planner派活必须绑定已有父事项：请先执行 `orca bot item add --title ...` 创建父单（或确认当前会话已有活跃 Item），再在 worker-start / handoff 命令显式传入 `--item <n>`（planner_dispatch_item_gate；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1）"
+
+def _planner_identity(payload: dict) -> bool:
+    try:
+        if str(os.environ.get("ORCA_BOT_ID") or "").strip() == _PLANNER_BOT_ID:
+            return True
+        cwd = str((payload.get("cwd") if isinstance(payload, dict) else None) or os.getcwd() or "").strip()
+        if not cwd:
+            return False
+        bot_dir = os.path.realpath(os.path.expanduser(_PLANNER_BOT_DIR))
+        cwd_rp = os.path.realpath(os.path.expanduser(cwd))
+        return cwd_rp == bot_dir or cwd_rp.startswith(bot_dir + os.sep)
+    except Exception:
+        return False
+
+def _planner_active_item(sid: str, db: str) -> int | None:
+    import sqlite3
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.1)
+    try:
+        try:
+            row = conn.execute("SELECT number FROM open_chat_items WHERE lower(chat_id)=lower(?) LIMIT 1", (sid,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            row = conn.execute("SELECT number FROM items WHERE lower(chat_id)=lower(?) AND status IN ('planned','working','waiting','needs_you') LIMIT 1", (sid,)).fetchone()
+        return row[0] if row is not None else None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def _planner_dispatch_item_gate(cmd: str, payload: dict) -> tuple[str, dict] | None:
+    try:
+        if not _planner_identity(payload) or _owner_override(cmd):
+            return None
+        monitored = []
+        for group, sub, args in _orca_invocations(cmd):
+            if group != "orchestration":
+                continue
+            if sub == "worker-start":
+                monitored.append(("worker-start", args, ""))
+            elif sub == "send" and any(v.strip().lower() == "handoff" for v in _flags(args, "--type")):
+                matched = [v.strip() for v in _flags(args, "--to") if v.strip() and not v.startswith("-") and v.strip().lower() in _PLANNER_DISPATCH_TARGETS]
+                if matched:
+                    monitored.append(("handoff", args, ",".join(matched)))
+        if not monitored:
+            return None
+        mode = str(os.environ.get("ORCA_PLANNER_ITEM_GATE_MODE") or "").strip().upper()
+        if mode not in ("SHADOW", "ENFORCE"):
+            try:
+                mode = str(_gate_mode("planner_dispatch_item_gate", "SHADOW") or "").strip().upper()
+            except Exception:
+                mode = "SHADOW"
+            if mode not in ("SHADOW", "ENFORCE"):
+                mode = "SHADOW"
+        sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "").strip()
+        db = os.path.expanduser(os.environ.get("ORCA_BOT_ITEMS_DB") or "~/.orca/bot-items.sqlite")
+        log_path = os.path.expanduser(os.environ.get("ORCA_PLANNER_ITEM_SHADOW_LOG") or "~/.orca/state/planner_dispatch_item_shadow.jsonl")
+        def log(rec):
+            try:
+                os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except Exception as exc:
+                print(f"[planner_dispatch_item_gate] shadow log write failed: {exc}", file=sys.stderr)
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); ts = ts[:-2] + ":" + ts[-2:]
+        hits = []
+        for kind, args, target in monitored:
+            if _has_flag(args, "--help") or _has_flag(args, "-h") or any(v.strip() and not v.startswith("-") for v in _flags(args, "--item")) or str(os.environ.get("ORCA_AUTOMATION_ID") or "").strip() or str(os.environ.get("ORCA_CRON_MODE") or "").strip() == "1" or any((v.strip().lower().startswith("cron-") or v.strip().lower() == "orca:background-tasks") for v in _flags(args, "--from")):
+                continue
+            if kind == "worker-start" and not target:
+                agents = [v.strip() for v in _flags(args, "--agent") if v.strip() and not v.startswith("-")]
+                target = agents[0] if agents else "worker"
+            detail = f"{kind} target={target} sid={sid or '<missing>'} db={db}"
+            err = ""; active = None
+            if not sid:
+                err = "missing_session_id: ORCA_AGENT_SESSION_ID and payload.session_id are empty"
+            else:
+                try:
+                    active = _planner_active_item(sid, db)
+                except Exception as exc:
+                    err = f"{type(exc).__name__}: {exc}"
+            if err:
+                log({"ts": ts, "session_id": sid, "bot": "Planner", "cmd_kind": kind, "target": target, "mode": mode, "would_block": False, "detail": detail, "shadow_error": err})
+                _tel("shadow_error", 0, 0, rule="planner_dispatch_item_gate", mode=mode, decision="allow", would_block=False, session_id=sid, shadow_error=err[:200], detail=detail[:160])
+                print(f"[planner_dispatch_item_gate] shadow_error ({mode}): {err}", file=sys.stderr)
+                continue
+            if active is not None:
+                continue
+            hit_detail = detail + " active_item=none"
+            log({"ts": ts, "session_id": sid, "bot": "Planner", "cmd_kind": kind, "target": target, "mode": mode, "would_block": True, "detail": hit_detail, "shadow_error": ""})
+            hits.append((hit_detail, kind, target))
+        if not hits:
+            return None
+        if mode == "ENFORCE":
+            return _PLANNER_ITEM_DENY, {"rule": "planner_dispatch_item_gate", "mode": "ENFORCE", "decision": "deny", "session_id": sid, "detail": hits[0][0][:160]}
+        for hit_detail, kind, target in hits:
+            _tel("shadow_hit", 0, 0, rule="planner_dispatch_item_gate", mode="SHADOW", decision="allow", would_block=True, session_id=sid, cmd_kind=kind, target=target, detail=hit_detail[:160])
+        return None
+    except Exception as exc:
+        try:
+            sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or (payload.get("session_id") if isinstance(payload, dict) else "") or "").strip()
+            log_path = os.path.expanduser(os.environ.get("ORCA_PLANNER_ITEM_SHADOW_LOG") or "~/.orca/state/planner_dispatch_item_shadow.jsonl")
+            ts = time.strftime("%Y-%m-%dT%H:%M:%S%z"); ts = ts[:-2] + ":" + ts[-2:]
+            os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": ts, "session_id": sid, "bot": "Planner", "cmd_kind": "unknown", "target": "", "mode": "SHADOW", "would_block": False, "detail": "planner_dispatch_item_gate unexpected exception", "shadow_error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False) + "\n")
+            print(f"[planner_dispatch_item_gate] shadow_error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        except Exception:
+            pass
+        return None
+
 def _preclean_cmd(cmd: str) -> str | None:
     if "<<" in cmd or "$(" in cmd or "`" in cmd or "\x00" in cmd: return None
     out, i, n, q = [], 0, len(cmd), ""
@@ -1551,6 +1668,9 @@ def main() -> int:
         cmd = tool_input.get("command")
         if isinstance(cmd, str):
             if hit := _policy_gates(cmd, payload):
+                tel_done = True
+                return _deny(hit[0], hit[1])
+            if hit := _planner_dispatch_item_gate(cmd, payload):
                 tel_done = True
                 return _deny(hit[0], hit[1])
             if reason := _hard_gate(cmd):

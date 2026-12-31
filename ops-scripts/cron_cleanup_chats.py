@@ -2110,6 +2110,154 @@ def _chat_meta_stats(bot: str, chat: dict[str, Any], resolver: Callable[[str, st
         except OSError: pass
     return path, int(size), compacts, min(idles) if idles else 0
 
+# Item487 Req4: Home 换新前未读异步结论检测 + 兜底事项 (fail-closed)
+_HOME_SYSTEM_PREFIXES = ("[Orca:", "[Orca rules update]", "[Your memory", "[Your MEMORY.md", "[Your SOUL.md", "[The skills from", "[Since your last message:", "[自动换新", "This session is being continued", "Base directory for this skill:")
+_HOME_NO_REPLY_RE = re.compile(r"^[`*_]*NO_REPLY[`*_.!。\s]*$", re.IGNORECASE)
+
+def _detect_unread_async_home_conclusions(jsonl_path: str, bot: str, chat_id: str, items_db_path: str) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "error": "", "bot": bot, "chatId": chat_id, "jsonlPath": jsonl_path, "conclusions": [], "unlinked": [], "activeHomeItems": [], "activeDispatchRefs": [], "hit": False}
+    mod = _load_handoff_card_module()
+    if mod is None:
+        out["error"] = "jsonl_unreadable: extract_handoff_card module unavailable"; return out
+    turns: list[dict[str, Any]] = []
+    try:
+        with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
+            for lineno, raw in enumerate(fh, 1):
+                line = raw.strip()
+                if not line: continue
+                try: obj = json.loads(line)
+                except Exception: continue
+                if not isinstance(obj, dict) or obj.get("isSidechain") or obj.get("type") not in ("user", "assistant"): continue
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                content = msg.get("content")
+                text = "\n".join(str(t) for t in mod._text_blocks(content) if t).strip()
+                if obj.get("type") == "user":
+                    if obj.get("toolUseResult") or not text: continue
+                    if obj.get("isMeta"): kind, trig, src = "system", "", ""
+                    else:
+                        body = mod._strip_system_reminders(text)
+                        body = mod._strip_orca_preambles(body) if body else ""
+                        if not body: kind, trig, src = "system", "", ""
+                        else:
+                            first = body.splitlines()[0].strip(); m = re.match(r"^(?:────|----)\s*From:\s*(.+)$", first)
+                            if m:
+                                header = m.group(1).strip(); low = header.lower()
+                                if "chat-bridge" in low:
+                                    st = re.search(r"^\s*sender_type:\s*(\S+)", body, re.M | re.IGNORECASE); sr = re.search(r"^\s*sender_role:\s*(\S+)", body, re.M | re.IGNORECASE)
+                                    stype = st.group(1).strip().lower() if st else ""; srole = sr.group(1).strip().lower() if sr else ""
+                                    if stype in ("bot", "external_bot") or srole in ("bot", "external_bot"): kind, trig, src = "async", "cross_bot", "chat-bridge:" + stype
+                                    elif stype == "user" and srole in ("", "owner"): kind, trig, src = "owner", "", "chat-bridge"
+                                    else: kind, trig, src = "other", "", "chat-bridge"
+                                elif re.search(r"\borca:(?:items|background-tasks|side-chat)\b", low): kind, trig, src = "system", "", header[:160]
+                                elif low.startswith("orca:") and "orca_session_id" not in low: kind, trig, src = "system", "", header[:160]
+                                elif "structworker_" in low: kind, trig, src = "async", ("worker_done" if "worker_done" in body.lower() else "worker_completion"), header[:160]
+                                elif low.startswith("dispatch:") or "dispatch:ctx_" in low: kind, trig, src = "async", "worker_dispatch", header[:160]
+                                else: kind, trig, src = "async", "cross_bot", header[:160]
+                            elif first.startswith(_HOME_SYSTEM_PREFIXES): kind, trig, src = "system", "", ""
+                            elif ("[Agent mail" in body) or ("[Payload:" in body) or re.search(r"\borchestration\b[^\n]*\breply\b", body, re.IGNORECASE): kind, trig, src = "async", "cross_bot", ""
+                            else: kind, trig, src = "owner", "", ""
+                    turns.append({"line": lineno, "kind": kind, "trigger": trig, "source": src, "text": text, "assistant_texts": []})
+                else:
+                    if not turns or not text: continue
+                    has_tool_use = isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+                    stop = str(msg.get("stop_reason") or "")
+                    if stop == "end_turn" or (not stop and not has_tool_use): turns[-1]["assistant_texts"].append({"line": lineno, "text": text})
+    except Exception as exc:
+        out["error"] = f"jsonl_unreadable: {type(exc).__name__}: {exc}"; return out
+    last_owner = max((i for i, t in enumerate(turns) if t["kind"] == "owner"), default=-1)
+    conclusions: list[dict[str, Any]] = []
+    for turn in turns[last_owner + 1:]:
+        if turn["kind"] != "async" or not turn["assistant_texts"]: continue
+        reply_text = "\n".join(str(r.get("text") or "") for r in turn["assistant_texts"]).strip()
+        if not reply_text or _HOME_NO_REPLY_RE.match(reply_text): continue
+        filtered = [ln.strip() for ln in reply_text.splitlines() if ln.strip() and not ln.strip().startswith(("[自动换新]", "[自动换新交接卡]"))]
+        joined = "\n".join(filtered).strip()
+        if not joined or (joined.startswith("## 上一轮 Home 最后 3 句") and ("<!-- home-tail-carryover -->" in joined or len(filtered) <= 10)): continue
+        summ = re.sub(r"^[#>*\-\s]+", "", re.sub(r"\s+", " ", joined)).strip()
+        m = re.search(r"[。！？!?]|\.(?:\s|$)", summ)
+        if m: summ = summ[:m.end()].strip()
+        summ = summ[:160].strip()
+        if not summ: continue
+        ids: set[str] = set()
+        for t in (turn["text"], reply_text):
+            for mm in re.finditer(r"dispatch:\s*([A-Za-z0-9_.:-]+)", t, re.IGNORECASE):
+                val = mm.group(1).strip().rstrip(".,;:)]}>\"'").lower()
+                if val: ids.add(val)
+            ids.update(mm.group(1).lower() for mm in re.finditer(r"\b(ctx_[0-9a-f]{6,})\b", t, re.IGNORECASE))
+        conclusions.append({"trigger": turn["trigger"], "source": turn["source"], "summary": summ, "line": turn["line"], "dispatchIds": sorted(ids), "linked": False})
+    try:
+        if not items_db_path or not os.path.isfile(items_db_path): raise FileNotFoundError(f"bot-items.sqlite not found: {items_db_path}")
+        con = _open_orca_sqlite_ro(items_db_path)
+        try:
+            active_items = [int(r[0]) for r in con.execute("SELECT number FROM items WHERE lower(chat_id)=lower(?) AND status IN ('planned','working','waiting','needs_you') ORDER BY number", (str(chat_id or ""),)).fetchall() if r and r[0] is not None]
+            refs: set[str] = set()
+            for row in con.execute("SELECT l.ref FROM item_links l JOIN items i ON i.uid=l.item_uid WHERE i.status IN ('planned','working','waiting','needs_you') AND l.kind='dispatch'").fetchall():
+                ref = str(row[0] or "").strip().lower()
+                if ref.startswith("dispatch:"): ref = ref.split(":", 1)[1].strip()
+                if ref: refs.add(ref)
+        finally: con.close()
+    except Exception as exc:
+        out["error"] = f"items_db_unreadable: {type(exc).__name__}: {exc}"; out["conclusions"] = conclusions; return out
+    out.update(ok=True, activeHomeItems=active_items, activeDispatchRefs=sorted(refs), conclusions=conclusions)
+    for c in conclusions:
+        ids = {str(x).strip().lower() for x in (c.get("dispatchIds") or []) if str(x).strip()}
+        c["linked"] = bool(ids & refs)
+    unlinked = [] if active_items else [c for c in conclusions if not c.get("linked")]
+    out["unlinked"] = unlinked; out["hit"] = bool(unlinked)
+    return out
+
+def _create_home_unread_fallback_item(orca_bin: str, bot: str, chat_id: str, jsonl_path: str, conclusions: list[dict[str, Any]], *, items_db_path: str, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default) -> tuple[bool, int | None, str]:
+    topic = ""
+    for c in conclusions or []:
+        if not isinstance(c, dict): continue
+        summary = re.sub(r"\s+", " ", str(c.get("summary") or "")).strip()
+        if summary: topic = summary[:40].strip() or "未读异步结论"; break
+        src = str(c.get("source") or "").strip()
+        if src: topic = src[:40]; break
+    topic = topic or "未读异步结论"
+    prefix = "[Home未读结论兜底] "; title = (prefix + topic)[:120].strip()
+    lines = ["Home 换新前检测到未读异步结论，且无关联活跃事项；自动创建兜底事项供 Owner 复核。", ""]
+    for idx, c in enumerate(conclusions or [], 1):
+        if not isinstance(c, dict): continue
+        ids = ", ".join(str(x) for x in (c.get("dispatchIds") or []) if str(x).strip())
+        lines.append(f"{idx}. 触发来源: {str(c.get('trigger') or '') or 'async'} | {str(c.get('source') or '') or 'unknown'}")
+        lines.append(f"   结论摘要: {str(c.get('summary') or '')}")
+        if ids: lines.append(f"   Dispatch: {ids}")
+    lines.extend(["", f"旧 Home JSONL: {jsonl_path}", f"Home chat_id: {chat_id}"])
+    description = "\n".join(lines).strip()[:8000]
+    try:
+        if not items_db_path or not os.path.isfile(items_db_path): raise FileNotFoundError(f"bot-items.sqlite not found: {items_db_path}")
+        con = _open_orca_sqlite_ro(items_db_path)
+        try:
+            rows = con.execute("SELECT number, title FROM items WHERE lower(chat_id)=lower(?) AND status IN ('planned','working','waiting','needs_you') AND title LIKE '[Home未读结论兜底]%' ORDER BY number", (str(chat_id or ""),)).fetchall()
+        finally: con.close()
+    except Exception as exc:
+        return False, None, f"idempotency_db_error: {type(exc).__name__}: {exc}"
+    key = re.sub(r"\s+", " ", topic).strip().lower()[:32]
+    for row in rows:
+        if not row: continue
+        num, existing_title = row[0], str(row[1] or "")
+        existing_key = re.sub(r"\s+", " ", existing_title[len(prefix):] if existing_title.startswith(prefix) else existing_title).strip().lower()[:32]
+        if existing_title == title or (existing_key and existing_key == key):
+            try: num_int = int(num)
+            except Exception: num_int = None
+            if num_int is not None: return True, num_int, "reused"
+    item_env = dict(env or {}); item_env["ORCA_AGENT_SESSION_ID"] = chat_id
+    item_env.pop("ORCA_TERMINAL_HANDLE", None); item_env.pop("ORCA_STRUCTURED_SESSION", None)
+    rc, out, err = cmd_runner([orca_bin, "bot", "item", "add", "--title", title, "--done-means", "Owner 已阅或处置该 Home 异步结论", "--description", description, "--json"], timeout=30, env=item_env)
+    if rc != 0: return False, None, f"item_add_rc={rc}: {(err or out).strip()[:240]}"
+    try: res = parse_orca_json_output(rc, out, err, f"bot item add({bot})")
+    except Exception as exc: return False, None, f"item_add_parse: {exc}"
+    item = res.get("item") if isinstance(res.get("item"), dict) else {}
+    num = item.get("number") if item else res.get("number")
+    if num is None: num = res.get("itemNumber")
+    try: num_int = int(num)
+    except Exception: num_int = None
+    if num_int is None or num_int <= 0: return False, None, f"item_add_missing_number: {json.dumps(res, ensure_ascii=False)[:240]}"
+    chat_obj = item.get("chat") if isinstance(item.get("chat"), dict) else {}
+    returned_chat = str(chat_obj.get("id") or "").strip()
+    if returned_chat and returned_chat.lower() != str(chat_id or "").strip().lower(): return False, None, f"item_add_chat_mismatch: expected={chat_id} got={returned_chat}"
+    return True, num_int, "created"
 
 def plan_and_execute_home_auto_resets(
     bots: list[str], bot_chats_map: dict[str, list[dict[str, Any]]], *,
@@ -2119,6 +2267,7 @@ def plan_and_execute_home_auto_resets(
     session_meta_resolver: Callable[[str, str], dict[str, Any] | None] | None = None,
     session_db_path: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+    items_db_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Auto-rollover idle over-limit Bot Home chats (>=4MB or >=1 compact, idle >=15m)."""
     resolver, results, errors = session_meta_resolver or _default_session_meta_resolver(session_db_path), [], []
@@ -2145,8 +2294,29 @@ def plan_and_execute_home_auto_resets(
         elif unread_by_sid.get(cid_l, 0) > 0: entry["status"] = "skipped:unread_mail"
         elif _home_has_unanswered_user_turn(path): entry["status"] = "skipped:unanswered_user_turn"
         elif size_bytes < HOME_AUTO_RESET_BYTES and _is_home_carryover_only(HANDOFF_CARD_SCRIPT, path): entry["status"] = "skipped:carryover_only"; _tel("home_auto_reset_skip_carryover_only")
-        elif not live: entry["status"] = "would_reset"
+        elif not live:
+            resolved_items_db = items_db_path or os.environ.get("ORCA_BOT_ITEMS_DB") or os.path.expanduser("~/.orca/bot-items.sqlite")
+            unread = _detect_unread_async_home_conclusions(path, bot, cid, resolved_items_db)
+            if not unread.get("ok"):
+                entry["status"] = "blocked:unread_conclusion_fallback_failed"; entry["unreadDetectionError"] = str(unread.get("error") or ""); errors.append(f"home_auto_reset({bot}): unread_conclusion_detection_failed: {unread.get('error')}")
+            elif unread.get("hit"):
+                entry["unreadConclusions"] = [{k: c.get(k) for k in ("trigger", "source", "summary", "line", "dispatchIds")} for c in (unread.get("unlinked") or []) if isinstance(c, dict)]
+                entry["status"] = "would_create_fallback_item_then_reset"; results.append(entry); continue
+            else: entry["status"] = "would_reset"
         else:
+            resolved_items_db = items_db_path or os.environ.get("ORCA_BOT_ITEMS_DB") or os.path.expanduser("~/.orca/bot-items.sqlite")
+            unread = _detect_unread_async_home_conclusions(path, bot, cid, resolved_items_db)
+            if not unread.get("ok"):
+                entry["status"] = "blocked:unread_conclusion_fallback_failed"; entry["unreadDetectionError"] = str(unread.get("error") or ""); errors.append(f"home_auto_reset({bot}): unread_conclusion_detection_failed: {unread.get('error')}"); results.append(entry); continue
+            if unread.get("hit"):
+                unlinked = unread.get("unlinked") or []
+                entry["unreadConclusions"] = [{k: c.get(k) for k in ("trigger", "source", "summary", "line", "dispatchIds")} for c in unlinked if isinstance(c, dict)]
+                ok_fb, fb_num, fb_detail = _create_home_unread_fallback_item(orca_bin, bot, cid, path, unlinked, items_db_path=resolved_items_db, env=send_env, cmd_runner=cmd_runner)
+                if not ok_fb or fb_num is None:
+                    entry["status"] = "blocked:unread_conclusion_fallback_failed"; entry["fallbackError"] = fb_detail; errors.append(f"home_auto_reset({bot}): fallback_item_failed: {fb_detail}"); results.append(entry); continue
+                entry["fallbackItemNumber"] = fb_num
+                if fb_detail == "reused": entry["fallbackItemReused"] = True
+                _tel("home_unread_conclusion_fallback_item", bot=bot, chatId=cid, item=fb_num, reused=(fb_detail == "reused"))
             bot_dir = str(launch_dirs.get(cid_l) or "")
             if not bot_dir or not os.path.isfile(HANDOFF_CARD_SCRIPT):
                 entry["status"] = "failed:missing_bot_dir_or_extractor"; errors.append(f"home_auto_reset({bot}): missing bot_dir/extractor"); results.append(entry); continue
