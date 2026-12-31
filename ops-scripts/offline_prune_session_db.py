@@ -69,7 +69,7 @@ def load_chats_file(path):
 def collect_chats(args, state_dir, is_default):
     if args.bot_chats_json: return load_chats_file(args.bot_chats_json)
     if not is_default: return load_chats_file(state_dir / "bot-chats.json")
-    if args.execute: raise Fail("bot_chats_snapshot_required", "orcad is stopped; export snapshot before stopping per runbook (`orca bot chats --all --json > /tmp/orca-bot-chats.json`) and pass --bot-chats-json", 2)
+    if args.execute: raise Fail("bot_chats_snapshot_required", "orcad is stopped; export snapshot before stopping per runbook (`orca bot chats --all --json > ~/.orca/state/bot-chats-snapshot.json`) and pass --bot-chats-json", 2)
     names = []
     for p in sorted((state_dir / "bots").glob("*/bot.json")):
         try: n = json.loads(p.read_text()).get("name")

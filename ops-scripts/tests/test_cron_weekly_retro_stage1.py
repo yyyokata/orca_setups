@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lightweight isolated unittest for cron_weekly_retro_stage1.py (fixture only, read-only)."""
-import contextlib, copy, hashlib, io, json, os, sqlite3, subprocess, sys, tempfile, unittest
+import contextlib, copy, hashlib, importlib.util, io, json, os, sqlite3, subprocess, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -533,6 +533,30 @@ class WeeklyRetroTest(unittest.TestCase):
         finally:
             os.environ.pop('WEEKLY_RETRO_PREV_SNAPSHOT', None)
             os.environ['WEEKLY_RETRO_LIVE_DIR'] = old_live
+
+
+    def test_12_default_out_dir_uses_workspace_tmp_env(self):
+        saved = dict(os.environ)
+        try:
+            for env_tmp, expected in (
+                (str(self.root / 'managed-tmp'), os.path.join(str(self.root / 'managed-tmp'), 'artifacts', 'weekly-retro-dryrun')),
+                (None, '~/Workspace/.tmp/artifacts/weekly-retro-dryrun'),
+            ):
+                env = dict(saved)
+                if env_tmp is None:
+                    env.pop('ORCA_WORKSPACE_TMP_ROOT', None)
+                else:
+                    env['ORCA_WORKSPACE_TMP_ROOT'] = env_tmp
+                spec = importlib.util.spec_from_file_location('weekly_retro_defaults_probe', SCRIPTS / 'cron_weekly_retro_stage1.py')
+                m = importlib.util.module_from_spec(spec)
+                os.environ.clear()
+                os.environ.update(env)
+                spec.loader.exec_module(m)
+                self.assertEqual(m.DEFAULT_OUT_DIR, expected)
+                self.assertEqual(m.DEFAULT_LIVE_DIR, '~/.orca/bots/bot/patrol/packs')
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
 
 
 if __name__ == '__main__':

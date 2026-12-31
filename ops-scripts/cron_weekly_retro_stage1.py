@@ -3,7 +3,8 @@
 import argparse, contextlib, datetime as dt, glob, hashlib, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 CST = dt.timezone(dt.timedelta(hours=8))
 DEFAULT_CONFIG_PATH = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'weekly_retro_config.json'))
-DEFAULT_LIVE_DIR, DEFAULT_OUT_DIR = os.path.expanduser('~/.orca/bots/bot/patrol/packs'), '/tmp/weekly-retro-dryrun'
+DEFAULT_LIVE_DIR = os.path.expanduser('~/.orca/bots/bot/patrol/packs')
+DEFAULT_OUT_DIR = os.path.join(os.environ.get("ORCA_WORKSPACE_TMP_ROOT") or "~/Workspace/.tmp", "artifacts", "weekly-retro-dryrun")
 SECTIONS = ('review', 'rework', 'profile', 'assets')
 TITLES = {'review': '## 一、Review 质量与 P 级定级校准（review）', 'rework': '## 二、高频返工根因聚类（rework）', 'profile': '## 三、线上实际情况画像保鲜（profile）', 'assets': '## 四、四处资产周级回头精简（assets）'}
 REVIEW_SKIP_LINE, SECTION_SKIP_LINE = '已按配置/Week-0 口径跳过（原因：本周已完成 Review 回溯）', '已按配置跳过（--skip-sections）'
