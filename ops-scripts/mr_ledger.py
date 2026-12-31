@@ -913,12 +913,28 @@ def _rule_positive_hit(rule: dict, hay: str) -> bool:
     return False
 
 
-def _rule_matches(rule: dict, entity_kind: str, repo: str, author: str, hay: str, repo_context: set[str]) -> bool:
+def _rule_matches(rule: dict, entity_kind: str, repo: str, author: str, hay: str, repo_context: set[str], bot: str = "") -> bool:
     if not isinstance(rule, dict):
         return False
     scope = str(rule.get("scope") or "both").strip().lower()
     if scope not in ("both", entity_kind):
         return False
+    bots = rule.get("bots")
+    if bots:
+        # bots is an item-only selector (matches item_meta.bot case-insensitively).
+        if entity_kind != "item":
+            return False
+        if isinstance(bots, str):
+            bots = [bots]
+        wanted_bots = {str(x).strip().lower() for x in bots if str(x).strip()}
+        if not wanted_bots or str(bot or "").strip().lower() not in wanted_bots:
+            return False
+    if rule.get("no_repos"):
+        # no_repos is an item-only selector: item has no business repo context.
+        if entity_kind != "item":
+            return False
+        if repo_context:
+            return False
     repos = rule.get("repos")
     if repos:
         if isinstance(repos, str):
@@ -942,7 +958,7 @@ def _rule_matches(rule: dict, entity_kind: str, repo: str, author: str, hay: str
     return _rule_positive_hit(rule, hay)
 
 
-def _classify_item(title: str, wait_note: str, override: str, repo_context: set[str]) -> tuple[str, str]:
+def _classify_item(title: str, wait_note: str, override: str, repo_context: set[str], bot: str = "") -> tuple[str, str]:
     valid = _valid_track_slugs()
     ov = str(override or "").strip()
     if ov and ov in valid:
@@ -958,7 +974,7 @@ def _classify_item(title: str, wait_note: str, override: str, repo_context: set[
         track = str(rule.get("track") or "").strip()
         if not track or track not in valid:
             continue
-        if _rule_matches(rule, "item", "", "", hay, repo_context):
+        if _rule_matches(rule, "item", "", "", hay, repo_context, bot=bot):
             rid = str(rule.get("id") or ("rule" + str(idx))).strip()
             return track, "rule:" + rid
     return "unclassified", "unclassified"
@@ -1053,7 +1069,7 @@ def _settle_tracks(con: sqlite3.Connection) -> dict:
             for key in linked:
                 if isinstance(key, str) and key in mr_repo_by_key:
                     repo_ctx.add(mr_repo_by_key[key])
-        tr, src = _classify_item(title, wait_note, str(it.get("track_override") or ""), repo_ctx)
+        tr, src = _classify_item(title, wait_note, str(it.get("track_override") or ""), repo_ctx, bot=str(it.get("bot") or ""))
         item_out[iid] = (tr, src)
     with con:
         for iid, (tr, src) in item_out.items():
