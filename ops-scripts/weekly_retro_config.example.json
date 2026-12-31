@@ -1,0 +1,16 @@
+{
+  "window_days": 7,
+  "max_pack_bytes": 14000,
+  "skip_sections": [],
+  "skip_project_a": true,
+  "skip_project_a_reason": "大重构（#28–#31）完成前暂跳过精简",
+  "keep_archive_weeks": 12,
+  "paths": {
+    "project_a_repo": "~/workspace/project-a",
+    "skills_repo": "~/workspace/shared-skills",
+    "skills_workspace_root": "~/workspace/shared-skills",
+    "orca_setups_repo": "~/workspace/orca_setups",
+    "performance_root": "~/workspace/performance",
+    "profile_doc": "~/.orca/bots/shared-rules/production-reality-profile.md"
+  }
+}

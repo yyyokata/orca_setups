@@ -20,5 +20,8 @@ ORCA_CLI_COMMAND=/opt/orca/cli/bin/orca
 20 9 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_daily_stage1.py --live >> /tmp/orca-cron-stage1.log 2>&1
 25 23 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_sync_setups.py --live >> /tmp/orca-cron-sync-setups.log 2>&1
 
+# Weekly large-sample retro Stage 1 (Monday 08:50 CST; writes pack/archive under the patrol packs dir)
+50 8 * * 1 /usr/bin/python3 /opt/orca/ops-scripts/cron_weekly_retro_stage1.py --live >> /tmp/orca-cron-weekly-retro.log 2>&1
+
 # Idle Orca worktree cleanup
 15 */2 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_cleanup_worktrees.py --live >> /tmp/orca-cron-cleanup-worktrees.log 2>&1
