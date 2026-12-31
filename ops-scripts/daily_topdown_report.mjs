@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import readline from 'node:readline';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-import { BCAST_DEV_EXCL_RE, BENCH_ROLE, benchSkillNameFromReadPath, classifyReadStats, classifyRole, isBenchSkillName, summarizeBenchDecay } from './daily_topdown_report_lib.mjs';
+import { BCAST_DEV_EXCL_RE, BENCH_ROLE, benchSkillNameFromReadPath, classifyReadStats, classifyRole, isBenchSkillName, isFormalBroadcast, summarizeBenchDecay } from './daily_topdown_report_lib.mjs';
 
 const ORCA = process.env.ORCA_ROOT || path.join(os.homedir(), '.orca');
 const dbErrors = [];
@@ -1145,7 +1145,7 @@ function computeAntiDecayExtra() {
   const oversizedPacks = packSizes.filter((x) => x.bytes > 65536);
 
   // Broadcast consecutive repeat-pin detector (formal scheduled broadcasts only, owner-action block only)
-  const formalBroadcasts = broadcastMsgs.filter((bm) => !parents.has(bm.sid) && !dispatchMeta.has(bm.sid) && (/^\d{1,2}:\d{2}\s*全队事务播报/.test(bm.name) || automation.has(bm.sid)));
+  const formalBroadcasts = broadcastMsgs.filter((bm) => isFormalBroadcast(bm, { parents, dispatchMeta, automation }));
   const NON_PIN_SEC_RE = /(?:\d{1,2}:\d{2}\s*)?(?:全队事务|全队)?总览|健康度诊断|健康巡检|项目健康度|各\s*Bot|今日进展|已合入|在途事项/;
   const NON_PIN_HEAD_RE = new RegExp(`^(?:[-*>\\s]*\\*{0,2})(?:${NON_PIN_SEC_RE.source})`);
   const extractPins = (text) => {
