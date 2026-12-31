@@ -472,5 +472,165 @@ class RoutingAndGateTests(unittest.TestCase):
                 self.assertIn('WARNING: prep_review_pack v2 unavailable', stderr)
 
 
+class ByteCapTests(unittest.TestCase):
+    """Public contract regressions for review-pack UTF-8 byte cap and evidence entry."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.protocol = self.root / 'protocol.md'
+        self.protocol.write_text(PROTOCOL, encoding='utf-8')
+        env = {key: '' for key in SENSITIVE_ENV}
+        env.update({
+            'HOME': str(self.home),
+            'ORCA_LOCAL_PROFILE': str(self.root / 'missing-local-profile.json'),
+            'ORCA_REVIEW_PROTOCOL': str(self.protocol),
+            'ORCA_REALITY_PROFILE': str(self.root / 'missing-reality-profile.md'),
+            'ORCA_REPOMAP': str(self.root / 'missing-repomap.py'),
+            'STATIC_REVIEW_PYTHON': str(self.root / 'missing-static-python'),
+            'STATIC_REVIEW_ROOT': str(self.root / 'missing-static-root'),
+            'ORCA_PREP_SHADOW_DISABLE': '1',
+            'ORCA_PREP_V2_SCENARIOS': 'none',
+        })
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, env, clear=False).start()
+        patch.dict(pack._CFG, {}, clear=True).start()
+        patch.object(pack, 'PROFILE_SECTIONS', {}).start()
+        patch.object(pack, 'PROFILE_MATCHERS', []).start()
+        patch.object(pack, 'L3_PATH_PATTERNS', ()).start()
+        patch.object(pack, 'PROTOCOL_FILE', self.protocol).start()
+        patch.object(pack, 'REALITY_PROFILE_FILE', self.root / 'missing-reality-profile.md').start()
+        patch.object(pack, 'REPOMAP', self.root / 'missing-repomap.py').start()
+        patch.object(pack, 'STATIC_PYTHON', self.root / 'missing-static-python').start()
+        patch.object(pack, 'STATIC_ROOT', self.root / 'missing-static-root').start()
+        pack._V2_MODULE_CACHE.clear()
+        self.addCleanup(pack._V2_MODULE_CACHE.clear)
+
+    def git(self, repo, *args):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True,
+                              text=True, timeout=20).stdout
+
+    def make_repo(self, name, files):
+        repo = self.root / name
+        repo.mkdir(parents=True)
+        self.git(repo, 'init', '-q')
+        self.git(repo, 'config', 'user.email', 'test@example.invalid')
+        self.git(repo, 'config', 'user.name', 'Review Pack Test')
+        for path, content in files.items():
+            target = repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'base')
+        base = self.git(repo, 'rev-parse', 'HEAD').strip()
+        return repo, base
+
+    def manifest(self, rows, role='none'):
+        return {
+            'repo': str(self.root / 'repo'),
+            'mode': 'full',
+            'base_sha': 'a' * 40, 'head_sha': 'b' * 40, 'merge_base': 'a' * 40,
+            'scope': 'small', 'gate': 'PASS',
+            'gate_reason': 'snapshot accepted; semantic review still required',
+            'effective_level': 'L1', 'level_hint': {'level': 'L1'},
+            'role': role, 'profile': 'none', 'prod_files_count': len(rows),
+            'prod_added': 1, 'prod_deleted': 0, 'test_files_count': 0,
+            'doc_files_count': 0, 'test_only': False, 'doc_only': False,
+            'pure_delete': False, 'level_escalation': {},
+            'static_review': {'status': 'skipped', 'reason': '--skip-static'},
+            'changed_files': rows, 'bundle_parts': [], 'bundle_bytes': 0,
+            'protocol': {}, 'reality_profile': {}, 'stats': {}, 'commits': '',
+        }
+
+    def test_large_multibyte_patch_capped_with_mandatory_metadata_and_all_paths(self):
+        base_repo, base = self.make_repo('plain_repo', {'README.md': 'base\n'})
+        files = {}
+        for index in range(40):
+            files[f'docs/模块_{index:02d}_说明.md'] = '多字节内容测试abc\n' * 1000
+        for path, content in files.items():
+            target = base_repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding='utf-8')
+        self.git(base_repo, 'add', '-A')
+        self.git(base_repo, 'commit', '-qm', 'head with large multibyte patch')
+        head = self.git(base_repo, 'rev-parse', 'HEAD').strip()
+
+        huge_protocol = ''.join(
+            f'<!-- review:{name}:start -->\n{name}\n'
+            + (('协议锚点内容' * 20000) if name == 'a4' else '')
+            + f'<!-- review:{name}:end -->\n'
+            for name in ANCHORS
+        )
+        huge_path = self.root / 'huge-protocol.md'
+        huge_path.write_text(huge_protocol, encoding='utf-8')
+        out = self.root / 'out' / 'large'
+        argv = ['--repo', str(base_repo), '--base', base, '--head', head, '--out', str(out),
+                '--role', 'a4', '--scope', 'medium', '--no-llm-triage', '--profile', 'none',
+                '--protocol-file', str(huge_path), '--skip-static', '--json']
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', ['prep_review_pack.py', *argv]):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = pack.main(argv)
+        self.assertEqual(rc, 0, stderr.getvalue())
+        manifest = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+        patch_bytes = (out / 'diff.patch').read_bytes()
+        self.assertGreater(len(patch_bytes), 900000)
+        raw = (out / 'review-pack.md').read_bytes()
+        self.assertLessEqual(len(raw), pack.REVIEW_PACK_MAX_BYTES)
+        text = raw.decode('utf-8')
+        self.assertIn(f"- BASE: {manifest['base_sha']}", text)
+        self.assertIn(f"- HEAD: {manifest['head_sha']}", text)
+        self.assertIn(f"- Gate: **{manifest['gate']}**", text)
+        self.assertIn(f"- Level: {manifest['effective_level']}", text)
+        self.assertIn('scope=medium', text)
+        self.assertIn('完整证据入口（同目录）', text)
+        self.assertIn('review_bundle*.md', text)
+        self.assertIn('diff.patch', text)
+        self.assertIn('[字节上限]', text)
+        self.assertIn('摘要截断；完整协议原文', text)
+        self.assertEqual(len(manifest['changed_files']), 40)
+        for row in manifest['changed_files']:
+            self.assertIn(row['path'], text)
+
+    def test_long_file_index_compacts_without_dropping_paths(self):
+        out = self.root / 'out' / 'files'
+        rows = [{'status': 'M', 'path': ('目' * 18) + f'/{index:04d}.py'} for index in range(950)]
+        manifest = self.manifest(rows)
+        self.assertGreater(pack._utf8_len(pack._core_header(manifest, out) + pack._files_block(manifest, out)), pack.REVIEW_PACK_MAX_BYTES)
+        text = pack.render_pack(manifest, out)
+        self.assertLessEqual(pack._utf8_len(text), pack.REVIEW_PACK_MAX_BYTES)
+        self.assertIn('## Changed files（完整路径索引；950 项', text)
+        self.assertIn('[字节上限]', text)
+        self.assertNotIn('- M ', text)
+        for row in rows:
+            self.assertIn(row['path'], text)
+
+    def test_mandatory_index_over_limit_reports_contract_conflict(self):
+        out = self.root / 'out' / 'conflict'
+        rows = [{'status': 'M', 'path': ('目' * 18) + f'/{index:04d}.py'} for index in range(1100)]
+        manifest = self.manifest(rows)
+        with self.assertRaises(ValueError) as ctx:
+            pack.render_pack(manifest, out)
+        self.assertIn('契约冲突', str(ctx.exception))
+        self.assertIn('完整文件路径索引', str(ctx.exception))
+
+    def test_small_pack_keeps_full_protocol_and_status_index(self):
+        out = self.root / 'out' / 'small'
+        rows = [{'status': 'M', 'path': 'src/a.py'}, {'status': 'A', 'path': 'src/b.py'}]
+        manifest = self.manifest(rows, role='a4')
+        protocol = {'path': str(self.protocol), 'sha256': 'abc123', 'degraded': False,
+                    'sections': {name: f'协议内容-{name}\n' for name in pack.ANCHOR_ORDER['a4']}}
+        text = pack.render_pack(manifest, out, protocol=protocol, profile={})
+        self.assertLessEqual(pack._utf8_len(text), pack.REVIEW_PACK_MAX_BYTES)
+        self.assertNotIn('[字节上限]', text)
+        self.assertIn('锚点原文 100% 内联', text)
+        self.assertIn('- M src/a.py', text)
+        self.assertIn('- A src/b.py', text)
+        self.assertIn('完整证据入口（同目录）', text)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -23,6 +23,9 @@ def _level_arg(value):
     return level
 SPEC_GUARD = ("纯只读审查；严禁调用内置 `Skill`（`code-review`/`enhance`/`simplify` 等）或 `Agent` 隐式扇出子代理；请先用 `Read` 读取下方 Review pack 再直接核查源码，严禁修改源码或执行外部写操作。"
               "已提供 `review_bundle.md`（含完整 diff、改动函数体与 1 跳调用方），请先 Read；严禁无故全量重跑 `git diff`、`git show <rev>:<path>` 或用 `sed/head/cat` 绕过 Read 读大文件；严禁读取 `evidence.json`/`fact-card.json`/`name_events.jsonl` 等原始静态大 JSON；仅在 bundle 标明省略处按需做局部 `Read(offset, limit)` 或单文件 pathspec 核验。")
+DIFF_RERUN_GUARD = ("硬约束（已打包 BASE..HEAD）：禁止重跑整包 `git diff` / `git show`；"
+                    "完整 diff 已在同目录 `review_bundle*.md`、`diff.patch` 及 `a1-brief.md`（A1 已生成时）就绪；"
+                    "未覆盖上下文仅允许 `Read` 带 offset/limit 定点查证。")
 def _spec_guard(a1_inject=False):
     return SPEC_GUARD + ("另已提供 `a1-brief.md`（A1 预整理 brief），请一并 Read。" if a1_inject else "")
 def _safe_slug_part(value, fallback="x"):
@@ -127,6 +130,12 @@ def _pack_inputs(out, a1_inject):
     ps = _bundle_parts(out); res = ([f"Review bundle: {ps[0]}"] + [f"Review bundle shard: {p}" for p in ps[1:]]) if ps else []
     if a1_inject and os.path.isfile(os.path.join(out, "a1-brief.md")): res.append(f"A1 brief: {os.path.join(out, 'a1-brief.md')}")
     return res
+def _diff_guard(out, a1_inject=False):
+    parts = _bundle_parts(out)
+    bundle_actual = "、".join(f"`{p}`" for p in parts) if parts else f"`{os.path.join(out, 'review_bundle*.md')}`"
+    a1_path = os.path.join(out, "a1-brief.md")
+    a1_actual = f"`{a1_path}`" if a1_inject and os.path.isfile(a1_path) else "（本轮未生成/未注入）"
+    return [DIFF_RERUN_GUARD, f"实际证据路径：review_bundle={bundle_actual}；a1-brief={a1_actual}；diff=`{os.path.join(out, 'diff.patch')}`。"]
 def _cut_utf8(s, n):
     return s.encode("utf-8")[:max(0, n)].decode("utf-8", "ignore")
 def _a1_facts(facts, cap):
@@ -199,14 +208,14 @@ def _render_a4(pack):
     return os.path.join(pack, "review-pack-a4.md")
 def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
     out = os.path.dirname(pack_path)
-    lines = [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: {role}; scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(out, a1_inject)
+    lines = _diff_guard(out, a1_inject) + [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: {role}; scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(out, a1_inject)
     if role == "a4":
         lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     else:
         lines.append(f"结束必须写发现报告到 {os.path.join(out, f'findings-{idx}.md')}。")
     return "\n".join(lines) + "\n"
 def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inject=False, level=None, base_level=None):
-    lines = [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: a4 (verify); scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(pack, a1_inject)
+    lines = _diff_guard(pack, a1_inject) + [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: a4 (verify); scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(pack, a1_inject)
     lines += [f"Findings: {p}" for p in findings]
     if level:
         src = (f"；单向升档自 pack effective_level={base_level}" if base_level and base_level != level

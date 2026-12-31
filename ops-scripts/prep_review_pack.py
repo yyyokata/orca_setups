@@ -133,6 +133,7 @@ REALITY_PROFILE_FILE = Path(
            or _rule_file('production-reality-profile.md'))
 ).expanduser()
 PACK_LIMIT = 32 * 1024
+REVIEW_PACK_MAX_BYTES = 64000
 ARCH_RENDER_LIMIT = 4200
 GATE_REASON_LIMIT = 1000
 STATIC_RENDER_LIMIT = 1800
@@ -843,6 +844,13 @@ def _scope_triage_line(manifest, out):
             'blocking = (p0 > 0 or p1 > 0 or ESCALATE_TO_L2 or REJECT_DESIGN)。')
 
 
+def _evidence_entry_line(manifest, out):
+    parts = [str(p) for p in (manifest.get('bundle_parts') or [])]
+    actual = '、'.join(parts) if parts else '未生成分片（见 manifest.json）'
+    return (f"- 完整证据入口（同目录）：{out / 'review_bundle*.md'}（实际：{actual}）；"
+            f"{out / 'diff.patch'}")
+
+
 def _core_header(manifest, out):
     manifest_path = out / 'manifest.json'
     gate_reason = _cap_text_with_pointer(
@@ -870,6 +878,7 @@ def _core_header(manifest, out):
         f"- Gate: **{manifest['gate']}** — {gate_reason}",
         f"- Level: {manifest['effective_level']}（level_hint: {level_hint['level']}；advisory only{escalation_note}）",
         f"- Role: {manifest['role']}",
+        _evidence_entry_line(manifest, out),
     ]
     if manifest.get('bundle_parts'):
         lines.append(f"- Review bundle: {out / 'review_bundle.md'}（{len(manifest['bundle_parts'])} 片，{manifest.get('bundle_bytes', 0):,} B；优先整读，禁无故重跑 git diff）")
@@ -951,8 +960,13 @@ def _profile_block(manifest, profile):
             f"section_sha256={section_sha}）\n{section}\n")
 
 
-def _files_block(manifest, out):
-    files = '\n'.join(f"- {r['status']} {r['path']}" for r in manifest['changed_files'])
+def _files_block(manifest, out, compact=False):
+    rows = manifest['changed_files']
+    if compact:
+        files = '\n'.join(f"- {r['path']}" for r in rows)
+        return (f"\n## Changed files（完整路径索引；{len(rows)} 项；状态/统计见 {out / 'manifest.json'}）\n"
+                f"{files}\n")
+    files = '\n'.join(f"- {r['status']} {r['path']}" for r in rows)
     return f"\n## Changed files\n{files}\n完整清单：{out / 'manifest.json'}\n"
 
 
@@ -979,6 +993,30 @@ def _cap_section(title, content, artifact, limit):
     return header + body + pointer, _utf8_len(body)
 
 
+def _protocol_summary(manifest, protocol):
+    if manifest['role'] == 'none':
+        return ''
+    info = protocol or {}
+    path = info.get('path') or ''
+    sha = info.get('sha256') or 'unavailable'
+    return (f"\n## Protocol Sections（role={manifest['role']}；已摘要折叠；sha256={sha}）\n"
+            f"[摘要截断；完整协议原文：{path}]\n")
+
+
+def _profile_summary(manifest, profile):
+    if manifest['role'] not in ('a4', 'single'):
+        return ''
+    info = profile or {}
+    profile_name = info.get('profile') or 'none'
+    if profile_name == 'none':
+        return ''
+    path = info.get('path') or ''
+    sha = info.get('sha256') or 'unavailable'
+    section_sha = info.get('section_sha256') or 'unavailable'
+    return (f"\n## Single-repo Reality Profile（{profile_name}；已摘要折叠；sha256={sha}；"
+            f"section_sha256={section_sha}）\n[摘要截断；完整原文：{path}]\n")
+
+
 def render_pack(manifest, out, arch='', topo='', neighbors='', protocol=None, profile=None):
     core = _core_header(manifest, out)
     protocol_block = _protocol_block(manifest, protocol)
@@ -996,46 +1034,80 @@ def render_pack(manifest, out, arch='', topo='', neighbors='', protocol=None, pr
         sections.append(('邻域拓扑', topo, 'topology.md', TOPO_RENDER_LIMIT, True))
     if neighbors:
         sections.append(('新增/改名邻域 3 问目录证据', neighbors, 'neighborhood.md', NEIGHBORS_RENDER_LIMIT, False))
-    if not sections:
-        return guaranteed
-    options_per_section = []
+    opt_specs = []
     for title, content, artifact, limit, is_topo in sections:
         full_text, retained = _cap_section(title, content, out / artifact, limit)
         folded_text = _elastic_folded(title, out, artifact)
         if _utf8_len(folded_text) >= _utf8_len(full_text):
-            opts = [('full', full_text, retained, True)]
+            opts = [{'mode': 'full', 'text': full_text, 'retained': retained,
+                     'topo_full': bool(is_topo), 'fold': None}]
         else:
-            opts = [('full', full_text, retained, True), ('fold', folded_text, 0, False)]
-        options_per_section.append((is_topo, opts))
+            opts = [{'mode': 'full', 'text': full_text, 'retained': retained,
+                     'topo_full': bool(is_topo), 'fold': folded_text},
+                    {'mode': 'fold', 'text': folded_text, 'retained': 0,
+                     'topo_full': False, 'fold': None}]
+        opt_specs.append((title, opts))
     combos = []
-    if len(options_per_section) == 1:
-        is_topo, options = options_per_section[0]
-        for _, text, retained, full_flag in options:
-            combos.append({
-                'text': text,
-                'bytes': _utf8_len(text),
-                'retained': retained,
-                'topo_full': bool(is_topo and full_flag),
-            })
+    if opt_specs:
+        if len(opt_specs) == 1:
+            for opt in opt_specs[0][1]:
+                combos.append({'text': opt['text'], 'bytes': _utf8_len(opt['text']),
+                               'retained': opt['retained'], 'topo_full': opt['topo_full'],
+                               'opts': [opt]})
+        else:
+            for topo_opt in opt_specs[0][1]:
+                for neighbors_opt in opt_specs[1][1]:
+                    text = topo_opt['text'] + neighbors_opt['text']
+                    combos.append({'text': text, 'bytes': _utf8_len(text),
+                                   'retained': topo_opt['retained'] + neighbors_opt['retained'],
+                                   'topo_full': bool(topo_opt['topo_full']),
+                                   'opts': [topo_opt, neighbors_opt]})
+        feasible = [combo for combo in combos if combo['bytes'] <= remaining]
+        if feasible:
+            chosen = max(feasible, key=lambda combo: (combo['retained'], 1 if combo['topo_full'] else 0))
+        else:
+            chosen = min(combos, key=lambda combo: (
+                combo['bytes'], -combo['retained'], 0 if combo['topo_full'] else 1))
+        optional_text, chosen_opts = chosen['text'], chosen['opts']
     else:
-        topo_is, topo_options = options_per_section[0]
-        _, neighbors_options = options_per_section[1]
-        for topo_opt in topo_options:
-            for neighbors_opt in neighbors_options:
-                text = topo_opt[1] + neighbors_opt[1]
-                combos.append({
-                    'text': text,
-                    'bytes': _utf8_len(text),
-                    'retained': topo_opt[2] + neighbors_opt[2],
-                    'topo_full': bool(topo_is and topo_opt[3]),
-                })
-    feasible = [combo for combo in combos if combo['bytes'] <= remaining]
-    if feasible:
-        chosen = max(feasible, key=lambda combo: (combo['retained'], 1 if combo['topo_full'] else 0))
-    else:
-        chosen = min(combos, key=lambda combo: (
-            combo['bytes'], -combo['retained'], 0 if combo['topo_full'] else 1))
-    return guaranteed + chosen['text']
+        optional_text, chosen_opts = '', []
+    text = guaranteed + optional_text
+    if _utf8_len(text) <= REVIEW_PACK_MAX_BYTES:
+        return text
+    hard_warning = ('\n> [字节上限] 已按 UTF-8 实际字节强制执行 review-pack.md <=64,000 B；'
+                    '较长可压缩内联明细已按序摘要截断，必保头部与完整文件路径索引保留；'
+                    '完整证据见同目录 review_bundle*.md 与 diff.patch。\n')
+    parts = [
+        ('core', core, None),
+        ('protocol', protocol_block, _protocol_summary(manifest, protocol)),
+        ('profile', profile_block, _profile_summary(manifest, profile)),
+        ('arch', arch_block, _elastic_folded('[always:arch]', out, 'architecture.md') if arch else None),
+        ('files', files_block, _files_block(manifest, out, compact=True)),
+        ('warning', hard_warning, ''),
+    ]
+    for (title, _opts), opt in zip(opt_specs, chosen_opts):
+        parts.append((title, opt['text'], opt.get('fold')))
+    order = {name: index for index, (name, _, _) in enumerate(parts)}
+    pending = [index for index, (_, current, alt) in enumerate(parts)
+               if alt is not None and _utf8_len(alt) < _utf8_len(current)]
+    pending.sort(key=lambda index: (-_utf8_len(parts[index][1]), order[parts[index][0]]))
+    for index in pending:
+        parts[index] = (parts[index][0], parts[index][2], None)
+        if _utf8_len(''.join(part[1] for part in parts)) <= REVIEW_PACK_MAX_BYTES:
+            return ''.join(part[1] for part in parts)
+    result = ''.join(part[1] for part in parts)
+    if _utf8_len(result) <= REVIEW_PACK_MAX_BYTES:
+        return result
+    mandatory = core + _files_block(manifest, out, compact=True)
+    if _utf8_len(mandatory) <= REVIEW_PACK_MAX_BYTES:
+        # 必保内容本身未超限：极端窄预算下丢弃非必保摘要节，仅保留必保头、路径索引与可容纳的字节上限提示。
+        result = mandatory
+        if _utf8_len(result + hard_warning) <= REVIEW_PACK_MAX_BYTES:
+            result += hard_warning
+        return result
+    raise ValueError(
+        f"review-pack 契约冲突：必保内容（BASE/HEAD/scope/level/门禁结论+完整文件路径索引）"
+        f"UTF-8 字节数 {_utf8_len(mandatory)} 超过 {REVIEW_PACK_MAX_BYTES} B 上限，拒绝截断必保元信息")
 
 
 def render_role_copy(out, role):
@@ -1366,9 +1438,9 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         'seat_plan': v2.SEAT_PLAN.get(final_level, '') if final_level else '',
         'level_reasons': level_reasons,
     }
+    pack_text = render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full)
     (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    (out / 'review-pack.md').write_text(
-        render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full), encoding='utf-8')
+    (out / 'review-pack.md').write_text(pack_text, encoding='utf-8')
     print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
     _record_v2_observation(repo, base, head, args, v2, d, gate, final_level, triage, d['patch'], argv)
     return 0 if gate == 'PASS' else 2
@@ -1538,10 +1610,9 @@ def main(argv=None):
             'routing_line': 'v1',
             'scenario': scenario,
         }
+        pack_text = render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full)
         (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        (out / 'review-pack.md').write_text(
-            render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full),
-            encoding='utf-8')
+        (out / 'review-pack.md').write_text(pack_text, encoding='utf-8')
         print(json.dumps(manifest, ensure_ascii=False) if args.json else f'{gate}: {out / "review-pack.md"}')
         try:
             if not _shadow_log_isolated(repo):
