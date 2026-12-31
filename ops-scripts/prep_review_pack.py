@@ -774,9 +774,21 @@ def _unsupported_in_diff(unsupported, rows):
     return hits
 
 
-def static_review(repo, source, out, base, head, rows, skip, unsupported):
+CPP_STATIC_EXTS = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.hh', '.hxx', '.cu', '.cuh'}
+CPP_STATIC_ENGINE = 'cpp-static-review'
+CPP_STATIC_BUNDLE_LIMIT = 12240
+_STATIC_STATUS_RANK = {'skipped': 0, 'missing': 1, 'complete': 2, 'partial': 3, 'rejected': 4}
+
+def _has_python_rows(rows):
+    return any((r.get(key) or '').endswith('.py') for r in rows for key in ('path', 'old_path'))
+
+def _has_cpp_prod_rows(rows):
+    return any(Path(str(r.get(key))).suffix.lower() in CPP_STATIC_EXTS and not is_test(r.get(key))
+               for r in rows for key in ('path', 'old_path') if r.get(key))
+
+def _python_static_review(repo, source, out, base, head, rows, skip, unsupported):
     card = STATIC_ROOT / 'scripts/diff/mr_fact_card.py'
-    if skip or not any((r['path'].endswith('.py') or (r['old_path'] or '').endswith('.py')) for r in rows):
+    if skip or not _has_python_rows(rows):
         return {'status': 'skipped', 'reason': '--skip-static or no Python changes'}
     if not STATIC_PYTHON.is_file() or not card.is_file():
         return {'status': 'skipped', 'reason': 'analysis Python / complete skill entry missing'}
@@ -806,6 +818,128 @@ def static_review(repo, source, out, base, head, rows, skip, unsupported):
             'exit_code': rc, 'stages': stages, 'output_paths': [str(facts)] if facts.exists() else [],
             'summary': ('限定静态流程完整；不证明无缺陷' if rc == 0 else
                         '仅部分静态证据，禁下负面结论' if rc == 1 else '身份/契约失配，拒收')}
+
+def _cpp_result(status, exit_code, output_paths=(), incomplete_reasons=(), coverage=None, summary=''):
+    return {'engine': CPP_STATIC_ENGINE, 'status': status, 'exit_code': exit_code, 'output_paths': list(output_paths),
+            'incomplete_reasons': list(incomplete_reasons), 'coverage': coverage if isinstance(coverage, dict) else {}, 'summary': str(summary or '')}
+
+def _reasons(value):
+    if isinstance(value, (list, tuple)): return [str(x) for x in value if x is not None and str(x)]
+    return [str(value)] if value is not None and str(value).strip() else []
+
+def _exit_code(value):
+    if isinstance(value, bool): return None
+    if isinstance(value, int): return value
+    return int(value.strip()) if isinstance(value, str) and re.fullmatch(r'-?\d+', value.strip()) else None
+
+def _md_sha(content, label):
+    match = re.search(r'(?im)^\s*(?:[-*]\s*)?(?:\*\*)?' + re.escape(label) + r'(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+?)\s*$', content)
+    value = match.group(1).strip().strip('`').strip('*').strip() if match else ''; token = re.search(r'[0-9a-fA-F]{7,64}', value)
+    return (token.group(0) if token else value).lower() or None
+
+def _card_facts(content):
+    status = re.search(r'(?im)^\s*-\s*Status\s*:\s*`?([A-Za-z_]+)`?', content); section = re.search(r'(?mis)^##\s*6\.\s*LSP Session\b(.*?)(?=^##\s|\Z)', content)
+    lsp = re.search(r'(?im)^\s*-\s*Status\s*:\s*`?([^`\s]+)`?', section.group(1)) if section else None
+    inc = [m.group(1) for line in content.splitlines() for m in [re.match(r'\s*-\s*incomplete\s*:\s*(.+?)\s*$', line, re.I)] if m]
+    return (status.group(1).lower() if status else ''), (lsp.group(1).strip().lower() if lsp else None), inc
+
+def _cpp_review(status_path, card_path, base, head, patch_bytes):
+    paths = [str(x) for x in (status_path, card_path) if x is not None]
+    result = lambda status, ec, inc=(), cov=None, summary='': _cpp_result(status, ec, paths, inc, cov, summary)
+    if status_path is None:
+        try: content = card_path.read_text(encoding='utf-8', errors='replace')
+        except OSError as exc: return result('rejected', 2, summary=f'显式 cpp fact card 不可读：{exc}')
+        if not content.strip(): return result('rejected', 2, summary='显式 cpp fact card 为空/不可解析')
+        for label, expected, key in (('Base SHA', base, 'base'), ('Head SHA', head, 'head')):
+            actual = _md_sha(content, label)
+            if actual is not None and actual != str(expected).lower():
+                return result('rejected', 2, summary=f'仅 MD 无 status：{label} 失配（card={actual}, {key}={expected}）')
+        md_status, lsp, reasons = _card_facts(content)
+        if md_status == 'rejected': return result('rejected', 2, reasons, summary='C++ fact card 状态 rejected（MD status）')
+        partial = md_status in ('partial', 'error') or bool(reasons)
+        if lsp is not None and lsp != 'ready':
+            partial = True; reasons.append('lsp_status_not_ready') if not any('lsp' in x.lower() for x in reasons) else None
+        if md_status and md_status not in ('complete', 'partial', 'error'):
+            partial = True; reasons.append(f'md_status_{md_status}') if not reasons else None
+        if not partial: return result('complete', 0, summary='C++ 静态流程完整；仅覆盖 changed production，不证全仓无死码/无重复')
+        return result('partial', 1, reasons or ['partial_evidence'], summary='C++ 仅部分静态证据（CDB/LSP 存在盲区），不下全仓无死码/无重复结论')
+    try: status = json.loads(status_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError) as exc: return result('rejected', 2, summary=f'cpp-static-status.json 坏/不可解析：{exc}')
+    if not isinstance(status, dict): return result('rejected', 2, summary='cpp-static-status.json 非对象/不可解析')
+    if 'local_base_sha' in status and status.get('local_base_sha') not in (None, '') and str(status.get('local_base_sha')) != base:
+        return result('rejected', 2, summary=f'local_base_sha 失配（status={status.get("local_base_sha")}, base={base}）')
+    if 'local_head_sha' in status:
+        local_head = status.get('local_head_sha')
+        if local_head is None:
+            current_hash = hashlib.sha256(patch_bytes or b'').hexdigest()
+            if status.get('patch_sha256') != current_hash:
+                return result('rejected', 2, summary=f'local_head_sha 为 None（工作树）且 patch_sha256 与当前 diff.patch hash 不同（status={status.get("patch_sha256")}, diff={current_hash}）')
+        elif str(local_head) != head: return result('rejected', 2, summary=f'local_head_sha 失配（status={local_head}, head={head}）')
+    exit_code = _exit_code(status.get('exit_code')); status_value = str(status.get('status') or '').lower()
+    if exit_code is None or not status_value: return result('rejected', 2, summary='cpp-static-status.json 缺有效 status/exit_code，契约不可解析')
+    reasons = _reasons(status.get('incomplete_reasons')); coverage = status.get('coverage') if isinstance(status.get('coverage'), dict) else {}
+    if exit_code == 2 or status_value == 'rejected':
+        return result('rejected', 2, reasons, coverage, 'C++ 静态事实卡 rejected/exit 2：' + str(status.get('reason') or '身份/契约失配，拒收'))
+    unknown = status.get('unknown_cdb_files'); unknown = unknown if unknown is not None else coverage.get('unknown_cdb_files')
+    lsp, dup = status.get('lsp_status'), status.get('duplicates_status')
+    if unknown and 'unknown_cdb_files' not in reasons: reasons.append('unknown_cdb_files')
+    if lsp != 'ready' and not any('lsp' in x.lower() for x in reasons): reasons.append('lsp_status_not_ready')
+    if dup == 'unknown' and not any('duplicate' in x.lower() for x in reasons): reasons.append('duplicates_status_unknown')
+    partial = (exit_code == 1 or status_value in ('partial', 'error', 'skipped', 'missing') or bool(reasons) or unknown
+               or lsp != 'ready' or dup == 'unknown' or (exit_code == 0 and status_value not in ('', 'complete')))
+    if not partial: return result('complete', 0, (), coverage, 'C++ 静态流程完整；仅覆盖 changed production，不证全仓无死码/无重复')
+    return result('partial', 1, reasons or ['incomplete_evidence'], coverage, 'C++ 仅部分静态证据（CDB/LSP 存在盲区），保留已知事实，不下全仓无死码/无重复结论')
+
+def _find_cpp_artifacts(out, explicit):
+    pick = lambda parent: next((x for x in (parent / 'cpp-fact-card.md', parent / 'core-fact/fact-card.md', parent / 'fact-card.md') if x.is_file()), None)
+    if explicit is not None:
+        raw = os.path.expanduser(str(explicit)); path = Path(raw)
+        if not path.exists(): return None, None, f'显式 cpp-fact-card 路径不存在：{raw}'
+        if path.is_dir():
+            sp = path / 'cpp-static-status.json'; card = pick(path)
+            if not sp.is_file() and card is None: return None, None, f'显式 cpp-fact-card 目录无可解析产物：{raw}'
+            return (sp if sp.is_file() else None), card, None
+        if not path.is_file(): return None, None, f'显式 cpp-fact-card 路径不可解析：{raw}'
+        if path.suffix.lower() == '.json':
+            sibs = [path.parent / 'cpp-fact-card.md', path.parent / 'core-fact/fact-card.md']
+            if path.name == 'fact-card.json': sibs.insert(0, path.with_name('fact-card.md'))
+            return path, next((x for x in sibs if x.is_file()), None), None
+        if path.suffix.lower() in ('.md', '.markdown'):
+            cands = [path.parent / 'cpp-static-status.json']
+            if path.name == 'fact-card.md' and path.parent.name == 'core-fact': cands.append(path.parent.parent / 'cpp-static-status.json')
+            return next((x for x in cands if x.is_file()), None), path, None
+        return None, None, f'显式 cpp-fact-card 路径既非 MD 也非目录/JSON：{raw}'
+    parent = Path(out); sp = parent / 'cpp-static-status.json'
+    return (sp if sp.is_file() else None), pick(parent), None
+
+def _cpp_review_from_artifacts(out, base, head, patch_bytes, explicit):
+    status_path, card_path, error = _find_cpp_artifacts(out, explicit)
+    if error: return _cpp_result('rejected', 2, summary=error)
+    if status_path is None and card_path is None:
+        return _cpp_result('missing', None, summary='未发现 C++ 静态产物（未验证边界，不伪覆盖）；请通过 devbox_smoke --cpp-static-out 同窗口生成，或用 prep_review_pack --cpp-fact-card 显式提供')
+    return _cpp_review(status_path, card_path, base, head, patch_bytes)
+
+def _merge_static(py_res, cpp_res):
+    worst = max((py_res.get('status') or '', cpp_res.get('status') or ''), key=lambda x: _STATIC_STATUS_RANK.get(x, 3))
+    def unique(key):
+        return list(dict.fromkeys(str(x) for res in (py_res, cpp_res) for x in (res.get(key) or [])))
+    summary = '；'.join(f'{label}({res.get("status") or "unknown"}): {text}' for label, res in (('Python', py_res), ('C++', cpp_res))
+                        for text in [str(res.get('summary') or res.get('reason') or '').strip()] if text)
+    return {'engine': 'python+cpp', 'status': worst, 'exit_code': {'rejected': 2, 'partial': 1, 'complete': 0}.get(worst),
+            'output_paths': unique('output_paths'), 'incomplete_reasons': unique('incomplete_reasons'),
+            'coverage': cpp_res.get('coverage') if isinstance(cpp_res.get('coverage'), dict) else {},
+            'summary': summary, 'engines': {'python': py_res, 'cpp': cpp_res}}
+
+def static_review(repo, source, out, base, head, rows, skip, unsupported, patch_bytes=None, cpp_fact_card=None):
+    has_python, has_cpp = _has_python_rows(rows), _has_cpp_prod_rows(rows)
+    if not has_cpp: return _python_static_review(repo, source, out, base, head, rows, skip, unsupported)
+    if patch_bytes is None:
+        try: patch_bytes = (Path(out) / 'diff.patch').read_bytes()
+        except OSError: patch_bytes = b''
+    py_res = _python_static_review(repo, source, out, base, head, rows, skip, unsupported) if has_python else {'status': 'skipped', 'reason': '--skip-static or no Python changes'}
+    cpp_res = (_cpp_result('skipped', None, summary='--skip-static：C++ 静态审查已跳过') if skip
+               else _cpp_review_from_artifacts(out, base, head, patch_bytes, cpp_fact_card))
+    return cpp_res if not has_python else _merge_static(py_res, cpp_res)
 
 
 def _utf8_len(value):
@@ -849,6 +983,19 @@ def _evidence_entry_line(manifest, out):
     actual = '、'.join(parts) if parts else '未生成分片（见 manifest.json）'
     return (f"- 完整证据入口（同目录）：{out / 'review_bundle*.md'}（实际：{actual}）；"
             f"{out / 'diff.patch'}")
+
+
+def _cpp_boundary_note(cpp_static):
+    if not isinstance(cpp_static, dict): return ''
+    status = str(cpp_static.get('status') or ''); summary = str(cpp_static.get('summary') or '').strip()
+    if status == 'rejected': return f'C++ 静态事实卡被拒收（exit 2）：{summary}。'
+    if status == 'partial':
+        reasons = '、'.join(str(x) for x in (cpp_static.get('incomplete_reasons') or [])) or '未知'
+        return f'C++ 静态证据为 partial：CDB/LSP 存在盲区（incomplete_reasons={reasons}），保留已知事实，不下全仓无死码/无重复结论。'
+    if status == 'complete': return 'C++ 静态流程 complete：仅覆盖 changed production，不证明全仓无死码/无重复。'
+    if status == 'missing': return 'C++ 生产改动缺少静态事实卡（未验证边界，不伪覆盖）；请通过 devbox_smoke --cpp-static-out 同窗口生成，或用 prep_review_pack --cpp-fact-card 显式提供。'
+    if status == 'skipped': return 'C++ 静态审查已跳过（' + (summary or '--skip-static') + '）。'
+    return f'C++ 静态审查状态 {status}：{summary}。'
 
 
 def _core_header(manifest, out):
@@ -906,11 +1053,16 @@ def _core_header(manifest, out):
     lines.append(f"- Static: {static_display}")
     lines.append('- 恢复建议：空 diff 请重新选择 BASE/HEAD；冲突请先解决并提交；static exit 2 请修复身份/契约后重采。')
     unverified = '静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。'
-    skipped_unsupported = (manifest.get('static_review') or {}).get('skipped_unsupported') or []
+    static_meta = manifest.get('static_review') or {}
+    engines = static_meta.get('engines') if isinstance(static_meta, dict) and isinstance(static_meta.get('engines'), dict) else {}
+    py_static = engines.get('python') if engines else (static_meta if isinstance(static_meta, dict) and static_meta.get('engine') != CPP_STATIC_ENGINE else None)
+    cpp_static = engines.get('cpp') if engines else (static_meta if isinstance(static_meta, dict) and static_meta.get('engine') == CPP_STATIC_ENGINE else None)
+    skipped_unsupported = (py_static or static_meta).get('skipped_unsupported') or []
     if skipped_unsupported:
-        sample = ', '.join(skipped_unsupported[:8])
-        extra = f' 等共 {len(skipped_unsupported)} 项' if len(skipped_unsupported) > 8 else ''
+        sample = ', '.join(skipped_unsupported[:8]); extra = f' 等共 {len(skipped_unsupported)} 项' if len(skipped_unsupported) > 8 else ''
         unverified += f'基线存在未改动 symlink/submodule（{sample}{extra}），已跳过 python-static-review，无 Python 静态事实卡。'
+    cpp_note = _cpp_boundary_note(cpp_static)
+    if cpp_note: unverified += ' ' + cpp_note
     lines.append(f'- 未验证边界：{unverified}')
     lines.append(f"- 完整产物：{out / 'manifest.json'}；{out / 'diff.patch'}；{out / 'architecture.md'}；"
                  f"{out / 'topology.md'}；{out / 'neighborhood.md'}")
@@ -1132,6 +1284,34 @@ def _bundle_split(doc, limit):
     chunks, data = [], doc.encode('utf-8')
     while len(data) > limit: cut = data.rfind(b'\n', 0, limit); cut = cut if cut > 0 else limit - 1; chunks.append(data[:cut + 1]); data = data[cut + 1:]
     return chunks + ([data] if data else [])
+def _bundle_static_section(title, content, path=None, limit=CPP_STATIC_BUNDLE_LIMIT):
+    raw = str(content or ''); body = _utf8_prefix(raw, limit); path_text = f'- 完整路径：{path}\n' if path else ''
+    if _utf8_len(raw) > limit: body += f'\n[静态事实卡正文已按 {limit} B 预算截断；完整内容见：{path or "(unavailable)"}]\n'
+    return f'### {title}\n{path_text}{body}'
+
+def _bundle_cpp_section(out, cpp_res):
+    card_path = None
+    if isinstance(cpp_res, dict):
+        for item in cpp_res.get('output_paths') or []:
+            candidate = Path(str(item))
+            if candidate.suffix.lower() in ('.md', '.markdown') and candidate.is_file(): card_path = candidate; break
+    if not isinstance(cpp_res, dict):
+        return _bundle_static_section('4.2 C++ 静态事实卡', '本次无 C++ 生产改动或未启用 C++ 静态事实卡。')
+    status = str(cpp_res.get('status') or '')
+    if status == 'missing':
+        return _bundle_static_section('4.2 C++ 静态事实卡', 'C++ 生产改动缺少静态事实卡（未验证边界，不伪覆盖）。请通过 devbox_smoke --cpp-static-out 同窗口生成，或用 prep_review_pack --cpp-fact-card 显式提供。')
+    if status == 'skipped':
+        return _bundle_static_section('4.2 C++ 静态事实卡', 'C++ 静态审查已跳过：' + str(cpp_res.get('summary') or '--skip-static'), card_path)
+    content = (card_path.read_text(encoding='utf-8', errors='replace') if card_path and card_path.is_file() else
+               f"(C++ fact card unavailable; status={status}; summary={cpp_res.get('summary', '')}; output_paths={cpp_res.get('output_paths') or []})")
+    prefix = {
+        'partial': '> [未验证边界] C++ status=partial：CDB/LSP 存在盲区，保留已知事实，不下全仓无死码/无重复结论。incomplete_reasons=' + json.dumps(cpp_res.get('incomplete_reasons') or [], ensure_ascii=False) + '\n\n',
+        'complete': '> [范围] C++ status=complete：仅覆盖 changed production，不证全仓无死码/无重复。\n\n',
+        'rejected': f"> [拒收] C++ status=rejected：{cpp_res.get('summary', '')}\n\n",
+    }.get(status, '')
+    return _bundle_static_section('4.2 C++ 静态事实卡', prefix + content, card_path)
+
+
 def build_review_bundle(source, out, rows, patch_bytes, meta):
     patch = text(patch_bytes); stats = meta.get('stats') or {}; diff_ptr = out / 'diff.patch'
     doc = [f"# Review bundle ({meta.get('base', '')[:12]}..{meta.get('head', '')[:12]})", f"- BASE..HEAD: {meta.get('base')} .. {meta.get('head')}；{stats.get('files', len(rows))} files, +{stats.get('added_lines', 0)}/-{stats.get('deleted_lines', 0)} lines", "- 本 bundle 已含改动 diff、改动符号完整函数体与 1 跳调用方位置，禁止无故重跑全量 `git diff` / `git show`；bundle 标明省略处请局部 `Read(offset, limit)` 或单文件 pathspec 核验。", '']
@@ -1202,7 +1382,15 @@ def build_review_bundle(source, out, rows, patch_bytes, meta):
         hits = [f'{p[0][len(str(source)) + 1:] if p[0].startswith(str(source) + os.sep) else p[0]}:{p[1]}' for raw in raw_lines for p in [raw.split(':', 2)] if len(p) == 3 and p[1].isdigit() and not (p[0] == str(source / path) and int(p[1]) == dline)][:8]
         line = _utf8_prefix(f'- {name} ({path}:{dline}): ' + (', '.join(hits) or '(no refs)'), 12288 - cused)
         if line: clines.append(line); cused += _utf8_len(line) + 1
-    doc.extend(clines or ['(no symbols)']); fp = out / 'static-card' / 'fact-card.md'; doc.append('\n## 4. 静态事实卡'); doc.append(_utf8_prefix(fp.read_text(encoding='utf-8', errors='replace') if fp.is_file() else '(static fact-card.md unavailable)', 12240))
+    doc.extend(clines or ['(no symbols)'])
+    static_meta = meta.get('static_review') if isinstance(meta, dict) else None
+    cpp_res = None
+    if isinstance(static_meta, dict):
+        engines = static_meta.get('engines') if isinstance(static_meta.get('engines'), dict) else None
+        cpp_res = (engines.get('cpp') if isinstance(engines.get('cpp'), dict) else None) if engines is not None else (static_meta if static_meta.get('engine') == CPP_STATIC_ENGINE else None)
+    py_card = out / 'static-card' / 'fact-card.md'
+    py_text = py_card.read_text(encoding='utf-8', errors='replace') if py_card.is_file() else '(static fact-card.md unavailable)'
+    doc.append('\n## 4. 静态事实卡'); doc.append(_bundle_static_section('4.1 Python 静态事实卡', py_text, py_card)); doc.append(_bundle_cpp_section(out, cpp_res))
     body = '\n'.join(doc).rstrip('\n') + '\n'; max_raw = 4 * (BUNDLE_PART_LIMIT - 1024) - 2048
     if _utf8_len(body) > max_raw:
         keep = _utf8_prefix(body, max_raw - 8192); body = _utf8_prefix(keep + '\n## 省略文件清单（超 256KB 硬顶）\n' + '\n'.join('- ' + r['path'] for r in rows if r['path'] not in keep) + '\n', max_raw)
@@ -1359,10 +1547,13 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
             arch = architecture(source, rows)
             topo = topology(source, rows)
             neighbors = neighborhood(source, rows)
-            static = static_review(root, source, out, base_sha, head_sha, rows, args.skip_static, unsupported)
+            static = static_review(root, source, out, base_sha, head_sha, rows, args.skip_static,
+                                   unsupported, patch_bytes=patch, cpp_fact_card=args.cpp_fact_card)
             if static.get('exit_code') != 2:
                 try:
-                    bundle = build_review_bundle(source, out, rows, patch, {'base': base_sha, 'head': head_sha, 'stats': stats, 'commits': commits})
+                    bundle = build_review_bundle(source, out, rows, patch, {
+                        'base': base_sha, 'head': head_sha, 'stats': stats, 'commits': commits,
+                        'static_review': static})
                 except Exception:
                     bundle = {}
         if static.get('exit_code') == 2:
@@ -1479,6 +1670,8 @@ def main(argv=None):
                         help='Override analysis Python path (default: env STATIC_REVIEW_PYTHON)')
     parser.add_argument('--static-root', type=Path, default=None,
                         help='Override static-review skill root (default: env STATIC_REVIEW_ROOT)')
+    parser.add_argument('--cpp-fact-card', type=Path, default=None,
+                        help='Optional C++ static review fact card (Markdown file or artifact directory)')
     args = parser.parse_args(argv)
     if args.profile not in ('auto', 'none') and args.profile not in PROFILE_SECTIONS:
         available = ', '.join(sorted(PROFILE_SECTIONS)) or '(none configured)'
@@ -1550,9 +1743,12 @@ def main(argv=None):
                 source = Path(tmp)
                 unsupported = snapshot(repo, head, source)
                 arch, topo, neighbors = architecture(source, rows), topology(source, rows), neighborhood(source, rows)
-                static = static_review(repo, source, out, base, head, rows, args.skip_static, unsupported)
+                static = static_review(repo, source, out, base, head, rows, args.skip_static,
+                                       unsupported, patch_bytes=patch, cpp_fact_card=args.cpp_fact_card)
                 if static.get('exit_code') != 2:
-                    try: bundle = build_review_bundle(source, out, rows, patch, {'base': base, 'head': head, 'stats': stats, 'commits': commits})
+                    try: bundle = build_review_bundle(source, out, rows, patch, {
+                        'base': base, 'head': head, 'stats': stats, 'commits': commits,
+                        'static_review': static})
                     except Exception: bundle = {}
             if static.get('exit_code') == 2:
                 gate, reason = 'REJECT_STATIC_EXIT2', static['summary']

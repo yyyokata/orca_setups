@@ -6,13 +6,18 @@ master/origin/master and verifies slot + ~/Workspace top-level unchanged. Exit: 
 2 arg/base/patch error, 3 SSH/flock/local timeout, 4 cleanup verify fail; SIGINT/SIGTERM 130/143 after recovery.
 --dry-run resolves and prints the plan locally and never opens SSH."""
 from __future__ import annotations
-import argparse, json, os, pathlib, re, secrets, shlex, signal, subprocess, sys, time
+import argparse, base64, hashlib, io, json, os, pathlib, re, secrets, shlex, signal, subprocess, sys, tarfile, tempfile, time
+_SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path: sys.path.insert(0, _SCRIPT_DIR)
+from common.fsutil import atomic_write_bytes as _atomic_write_bytes, path_within as _path_within
 DEFAULT_HOST = "maintainer.0000@<devbox-ip>"
 PROJECTS = {"project-b": {"prefix": "//torch/", "repo": "project-b/torch", "root": "project-b", "pkg": "torch"},
             "project-c": {"prefix": "//repo-c/", "repo": "project-c/repo-c", "root": "project-c", "pkg": "repo-c"}}
 TARGET_CHARS = re.compile(r"^[A-Za-z0-9_./:@+-]+$"); PKG_SEG = re.compile(r"^[A-Za-z0-9_.+@-]+$")
 SHA_LIKE = re.compile(r"^[0-9a-fA-F]{7,40}$"); SHA40 = re.compile(r"^[0-9a-f]{40}$")
 REF_CHARS = re.compile(r"^[A-Za-z0-9_./^~@{}+-]+$"); RULE_RE = re.compile(r"(?m)^[ \t]*(cc_library|cc_test|cc_binary)\s*\(")
+TAG_CHARS = re.compile(r"^[A-Za-z0-9_-]{1,32}$"); CPP_PATCH_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".cuh"}
+CPP_SOURCE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".cu"}; CPP_CARD_MAX_BYTES = 256 * 1024
 START = time.monotonic()
 class _Fail(Exception):
     def __init__(self, status: str, code: int, message: str):
@@ -26,6 +31,90 @@ def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
 def _git_out(repo: str, *args: str) -> str | None:
     p = _git(repo, *args)
     return p.stdout.decode("utf-8", "replace").strip() if p.returncode == 0 else None
+def _check_tag(tag: str) -> str:
+    if not isinstance(tag, str) or not TAG_CHARS.match(tag): raise _Fail("arg_error", 2, f"invalid internal tag: {tag!r}")
+    return tag
+def _valid_cpp_skill(path) -> bool: return bool(path) and (pathlib.Path(path) / "scripts/diff/collect_evidence.py").is_file()
+def _resolve_cpp_skill(explicit: str | None) -> pathlib.Path:
+    env, here, raw, home = os.environ.get("CPP_STATIC_REVIEW_ROOT"), pathlib.Path(__file__).resolve().parent, pathlib.Path(__file__).absolute().parent, pathlib.Path.home()
+    if explicit is not None and not str(explicit).strip(): raise _Fail("arg_error", 2, "--cpp-static-skill must not be empty")
+    for value, label in ((explicit, "--cpp-static-skill"), (env, "CPP_STATIC_REVIEW_ROOT")):
+        if value:
+            p = pathlib.Path(os.path.expanduser(value))
+            if not _valid_cpp_skill(p): raise _Fail("arg_error", 2, f"invalid {label} (missing scripts/diff/collect_evidence.py): {value}")
+            return p.resolve()
+    cands = [here/"cpp-static-review", here/"skills/cpp-static-review", here.parent/"skills/shared-skills/cpp-static-review", raw/"cpp-static-review", raw/"skills/cpp-static-review", raw.parent/"skills/shared-skills/cpp-static-review", home/"Workspace/skills/shared-skills/cpp-static-review", home/".agents/skills/cpp-static-review", home/".claude/skills/cpp-static-review"]
+    for cand in cands:
+        if _valid_cpp_skill(cand): return cand.resolve()
+    raise _Fail("arg_error", 2, "cpp-static-review skill not found (need scripts/diff/collect_evidence.py); pass --cpp-static-skill or CPP_STATIC_REVIEW_ROOT")
+def _cpp_static_tar(patch: bytes, skill: pathlib.Path) -> bytes:
+    buf = io.BytesIO()
+    def add(tf, name, data): info = tarfile.TarInfo(name); info.size = len(data); info.mtime = 0; info.mode = 0o644; tf.addfile(info, io.BytesIO(data))
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        add(tf, "patch.diff", patch)
+        for path in sorted((skill / "scripts").rglob("*.py")):
+            if "__pycache__" not in path.parts: add(tf, "skill/" + path.relative_to(skill).as_posix(), path.read_bytes())
+    return buf.getvalue()
+def _cpp_change_reason(patch: bytes) -> str | None:
+    if not patch.strip(): return "empty_patch"
+    paths: list[str] = []
+    for line in patch.decode("utf-8", "replace").splitlines():
+        if line.startswith("diff --git "):
+            try: parts = shlex.split(line[11:])
+            except ValueError: parts = line[11:].split()
+            paths += [x[2:] if x.startswith(("a/", "b/")) else x for x in parts[:2]]
+        elif line.startswith(("--- a/", "+++ b/")): paths.append(line[6:].split("\t", 1)[0])
+    return None if any(pathlib.Path(p).suffix.lower() in CPP_PATCH_EXTS for p in paths) else "no_cpp_changes"
+def _csr_marker_payload(out: str, kind: str, tag: str) -> bytes | None:
+    lines = out.splitlines(); begin, end = f"__DS_CSR_{kind}_{tag}_BEGIN__", f"__DS_CSR_{kind}_{tag}_END__"
+    try: i = lines.index(begin); j = lines.index(end, i + 1)
+    except ValueError: return None
+    try: return base64.b64decode("".join(x.strip() for x in lines[i + 1:j]))
+    except Exception: return None
+def _strip_csr_lines(text: str) -> str:
+    kept: list[str] = []; skipping = False
+    for line in text.splitlines(keepends=True):
+        if line.strip().startswith("__DS_CSR_"): skipping = not line.strip().endswith("_END__")
+        elif not skipping: kept.append(line)
+    return "".join(kept)
+def _write_static_files(out_dir: str, status: dict, card_bytes: bytes | None) -> tuple[str, str | None]:
+    os.makedirs(out_dir, exist_ok=True); card_path, status_path = os.path.join(out_dir, "cpp-fact-card.md"), os.path.join(out_dir, "cpp-static-status.json")
+    if card_bytes is not None: _atomic_write_bytes(card_path, card_bytes); status["fact_card_path"] = card_path
+    else:
+        status["fact_card_path"] = None
+        try: pathlib.Path(card_path).unlink(missing_ok=True)
+        except OSError: pass
+    _atomic_write_bytes(status_path, json.dumps(status, ensure_ascii=False, indent=2).encode("utf-8"))
+    return status_path, status["fact_card_path"]
+def _static_status(res: dict, patch: bytes, project: str) -> dict:
+    return {"engine": "cpp-static-review", "status": "error", "exit_code": 1, "local_base_sha": res.get("base_sha"), "local_head_sha": res.get("head_sha"), "remote_base_sha": None, "remote_head_sha": None,
+            "patch_sha256": hashlib.sha256(patch or b"").hexdigest(), "incomplete_reasons": [], "coverage": {}, "lsp_status": "unavailable", "duplicates_status": "unknown", "dead_code_counts": {}, "fact_card_path": None, "elapsed_sec": 0.0, "project": project, "targets": list(res.get("targets") or []), "reason": None}
+def _finish_static(ctx: dict | None, reason: str) -> None:
+    if not ctx or ctx.get("done"): return
+    st = _static_status(ctx["res"], ctx["patch"], ctx["project"]); st.update(status="skipped", exit_code=0, reason=reason, incomplete_reasons=[reason], lsp_status="skipped")
+    status_path, _ = _write_static_files(ctx["out"], st, None); ctx["res"]["cpp_static"] = {"status": "skipped", "exit_code": 0, "fact_card_path": None, "status_path": status_path}; ctx["done"] = True
+def _process_static_success(ctx: dict, raw_out: str, elapsed: float) -> None:
+    res = ctx["res"]; st = _static_status(res, ctx["patch"], ctx["project"]); meta_bytes = _csr_marker_payload(raw_out, "META", ctx["tag"]); card_bytes = _csr_marker_payload(raw_out, "CARD", ctx["tag"]); meta = None; err = None
+    if meta_bytes is not None:
+        try: meta = json.loads(meta_bytes.decode("utf-8"))
+        except Exception: meta = None
+    if not isinstance(meta, dict): meta = None; err = "static_meta_invalid" if meta_bytes is not None else "static_meta_missing"
+    if meta is None:
+        err = err or "static_meta_invalid"; st.update(status="error", exit_code=1, reason=err, incomplete_reasons=[err], elapsed_sec=round(elapsed, 3))
+    else:
+        name = meta.get("status") if meta.get("status") in ("complete", "partial", "rejected", "skipped", "error") else "error"
+        ec = meta.get("exit_code"); ec = ec if isinstance(ec, int) else {"complete": 0, "partial": 1, "rejected": 2, "skipped": 0, "error": 1}.get(name, 1)
+        inc = [str(x) for x in meta.get("incomplete_reasons")] if isinstance(meta.get("incomplete_reasons"), list) else []
+        st.update(status=name, exit_code=int(ec), reason=meta.get("reason"), incomplete_reasons=inc, coverage=meta.get("coverage") if isinstance(meta.get("coverage"), dict) else {}, lsp_status=meta.get("lsp_status") if isinstance(meta.get("lsp_status"), str) else "unavailable", duplicates_status=meta.get("duplicates_status") if isinstance(meta.get("duplicates_status"), str) else "unknown", dead_code_counts=meta.get("dead_code_counts") if isinstance(meta.get("dead_code_counts"), dict) else {}, remote_base_sha=meta.get("remote_base_sha") or ctx.get("base_sha"), remote_head_sha=meta.get("remote_head_sha"), elapsed_sec=float(meta.get("elapsed_sec") if isinstance(meta.get("elapsed_sec"), (int, float)) else round(elapsed, 3)))
+    card = None
+    if card_bytes and isinstance(meta, dict) and st["status"] in ("complete", "partial") and meta.get("cli2_exit") in (0, 1):
+        try: card_bytes.decode("utf-8"); card = card_bytes[:CPP_CARD_MAX_BYTES] if card_bytes.strip() else None
+        except UnicodeDecodeError: pass
+    truncated = bool(meta and meta.get("card_truncated")) or bool(card and len(card_bytes or b"") > CPP_CARD_MAX_BYTES)
+    if truncated and "fact_card_truncated" not in st["incomplete_reasons"]: st["incomplete_reasons"].append("fact_card_truncated")
+    if truncated and st["status"] == "complete": st["status"], st["exit_code"] = "partial", 1
+    status_path, fact_path = _write_static_files(ctx["out"], st, card)
+    res["cpp_static"] = {"status": st["status"], "exit_code": st["exit_code"], "fact_card_path": fact_path, "status_path": status_path}; ctx["done"] = True; ctx["result"] = st
 def _parse_target(raw: str) -> dict:
     if not TARGET_CHARS.match(raw) or raw.count(":") != 1 or not raw.startswith("//"):
         raise _Fail("arg_error", 2, f"invalid target (charset //pkg:name): {raw!r}")
@@ -129,19 +218,20 @@ def _make_plan(project: str, infos: list[dict], update_deps: bool, run_test: boo
     if project == "project-c":
         steps.append({"target": ",".join(i["target"] for i in infos), "kind": "project-c", "cmds": [_project_c_cmd([i["target"] for i in infos], update_deps)], "fallback_rc": None})
     return steps
-def _run_script(project: str, infos: list[dict], steps: list[dict], run_test: bool) -> str:
+def _run_script(project: str, infos: list[dict], steps: list[dict], run_test: bool, snapshot_cdb: bool = False) -> str:
     cfg = PROJECTS[project]; out = ["set -u", "export PATH=/opt/tiger/typhoon-blade:$PATH", "PHASE=build",
            'emit() { printf "\\n__DS_PHASE__ ${PHASE}_$1 %s\\n" "$(date +%s%N)"; }', "trap 'emit end' EXIT",
            "trap 'exit 124' TERM", "trap 'exit 130' INT", "emit start"]
+    if snapshot_cdb: out.append("CDB_IDX=0"); root = cfg.get("root") or str(cfg.get("repo", "")).split("/", 1)[0]; snap = f'if [ -f "$HOME/Workspace/{root}/build64_release/compile_commands.json" ]; then cp "$HOME/Workspace/{root}/build64_release/compile_commands.json" "$CSR_TMP/cdb_part_${{CDB_IDX}}.json"; fi; CDB_IDX=$((CDB_IDX+1))'
     if project == "project-b":
         out.append('cd "$HOME/Workspace/project-b/torch/vendor/org-a_torch/csrc" || exit 2')
         for step in steps:
             if step["fallback_rc"] is not None:
                 out += [step["cmds"][0], "rc=$?",
                         f"if [ $rc -eq {step['fallback_rc']} ]; then printf '\\n__DS_STEP__ fallback {step['target']}\\n'; {step['cmds'][1]}; rc=$?; fi",
-                        "if [ $rc -ne 0 ]; then exit $rc; fi"]
-            else: out += [step["cmds"][0], "rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi"]
-    else: out += [f'cd "$HOME/Workspace/{cfg["repo"]}" || exit 2', steps[0]["cmds"][0], "rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi"]
+                        "if [ $rc -ne 0 ]; then exit $rc; fi"] + ([snap] if snapshot_cdb else [])
+            else: out += [step["cmds"][0], "rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi"] + ([snap] if snapshot_cdb else [])
+    else: out += [f'cd "$HOME/Workspace/{cfg["repo"]}" || exit 2', steps[0]["cmds"][0], "rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi"] + ([snap] if snapshot_cdb else [])
     out += ["emit end", "PHASE=test", "emit start"]
     if run_test:
         for info in infos:
@@ -151,25 +241,139 @@ def _run_script(project: str, infos: list[dict], steps: list[dict], run_test: bo
                     '(cd "$_d" 2>/dev/null || cd /; "$_e")', "rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi"]
     out.append("exit 0")
     return "\n".join(out)
-def _remote_script(project: str, tag: str, base_sha: str, timeout: int, lock_timeout: int, run_script: str) -> str:
-    cfg = PROJECTS[project]
+_CPP_STATIC_TEMPLATE = r'''set -u
+TAG=@@TAG@@; REPO=@@REPO@@; BASE_SHA=@@BASE_SHA@@; DEADLINE=@@DEADLINE@@; PY_PREF=@@PY_PREF@@; CLANGD_PREF=@@CLANGD_PREF@@
+: "${CSR_TMP:?CSR_TMP missing}"; STATIC_START=$(date +%s%N 2>/dev/null || echo 0); PY=""
+for p in "$PY_PREF" "$HOME/miniconda3/bin/python3" /usr/local/bin/python3.8; do
+  if [ -x "$p" ]; then PY="$p"; break; elif [ -n "$p" ] && [ "${p#*/}" = "$p" ]; then PY=$(command -v "$p" 2>/dev/null || true); [ -n "$PY" ] && break; fi
+done
+[ -n "$PY" ] || PY=$(command -v python3 2>/dev/null || true)
+if [ -z "$PY" ]; then
+  payload="{\"status\":\"error\",\"exit_code\":1,\"reason\":\"python_not_found\",\"incomplete_reasons\":[\"python_not_found\"],\"remote_base_sha\":\"$BASE_SHA\",\"remote_head_sha\":null,\"coverage\":{},\"lsp_status\":\"unavailable\",\"duplicates_status\":\"unknown\",\"dead_code_counts\":{},\"cli1_exit\":null,\"cli2_exit\":null}"
+  printf '__DS_CSR_META_%s_BEGIN__\n' "$TAG"; printf '%s' "$payload" | base64; printf '\n__DS_CSR_META_%s_END__\n' "$TAG"; exit 0
+fi
+"$PY" -I - "$CSR_TMP" "$REPO" "$BASE_SHA" "$DEADLINE" "$CLANGD_PREF" "$TAG" "$STATIC_START" <<'PYEOF'
+import base64, glob, json, os, re, shutil, subprocess, sys, time
+csr, repo_raw, base, deadline, clangd_pref, tag, start = sys.argv[1:8]; PY = sys.executable; start_ns = int(start) if start.isdigit() else 0
+def read_json(path):
+    try: return json.load(open(path, encoding="utf-8"))
+    except Exception: return None
+def dget(x, *ks):
+    for k in ks: x = x.get(k) if isinstance(x, dict) else None
+    return x
+def emit_marker(kind, data): sys.stdout.write("__DS_CSR_%s_%s_BEGIN__\n%s__DS_CSR_%s_%s_END__\n" % (kind, tag, base64.encodebytes(data).decode("ascii"), kind, tag))
+def find_clangd():
+    if clangd_pref and os.path.isfile(clangd_pref) and os.access(clangd_pref, os.X_OK): return clangd_pref
+    q = shutil.which(clangd_pref) if clangd_pref and "/" not in clangd_pref else None
+    q = q or shutil.which("clangd") or next((p for p in ("/usr/lib/llvm-18/bin/clangd", "/usr/bin/clangd-18") if os.access(p, os.X_OK)), None)
+    return q or next((p for p in sorted(glob.glob("/usr/lib/llvm-*/bin/clangd"), key=lambda p: [int(x) for x in re.findall(r"\d+", p)], reverse=True) if os.access(p, os.X_OK)), None)
+def finish(force=None, rc1=None, rc2=None, head=None):
+    ev, fd = os.path.join(csr, "evidence"), os.path.join(csr, "fact"); rj = lambda n, d=ev: read_json(os.path.join(d, n))
+    collection, fact = rj("collection-result.json"), rj("fact-card.json", fd)
+    raw_cov, raw_lsp, raw_dead, raw_dup = rj("raw/coverage.json"), rj("raw/lsp-summary.json"), rj("raw/dead-code.json"), rj("raw/duplicates.json")
+    cov = dget(fact, "coverage"); cov = cov if isinstance(cov, dict) else (raw_cov if isinstance(raw_cov, dict) else {})
+    lo = dget(fact, "lsp"); lo = lo if isinstance(lo, dict) else (raw_lsp if isinstance(raw_lsp, dict) else {}); lsp = lo.get("status") if isinstance(lo.get("status"), str) else "unavailable"
+    du = dget(fact, "limited_rules", "duplicates"); du = du if isinstance(du, dict) else (raw_dup if isinstance(raw_dup, dict) else {}); dup = du.get("status") if isinstance(du.get("status"), str) else "unknown"
+    de = dget(fact, "unused_and_check_candidates", "buckets"); de = de if isinstance(de, dict) else dget(raw_dead, "buckets")
+    dead = {str(k): len(v) if isinstance(v, list) else v for k, v in (de if isinstance(de, dict) else {}).items() if isinstance(v, (list, int))}; inc, reason = [], None
+    if force: status, exit_code, reason, inc = "error", 1, force, [force]
+    elif rc1 not in (0, 1) or rc2 not in (0, 1):
+        key, rc = ("cli1", rc1) if rc1 not in (0, 1) else ("cli2", rc2)
+        if rc is None: reason = "%s_not_run" % key; status, exit_code, inc = "error", 1, reason, [reason]
+        elif rc == 2: status, exit_code = "rejected", 2
+        else: reason = "%s_exit_%s" % (key, rc); status, exit_code, inc = "error", 1, [reason]
+    else:
+        br = dget(collection, "incomplete_reasons"); br = br if isinstance(br, list) and br else (dget(fact, "incomplete_reasons") if isinstance(dget(fact, "incomplete_reasons"), list) else [])
+        inc = [str(x) for x in br]; cs, fs = dget(collection, "status"), dget(fact, "status")
+        ok = rc1 == 0 and rc2 == 0 and cs in (None, "complete") and fs in (None, "complete") and not inc
+        status, exit_code = ("complete", 0) if ok else ("partial", 1)
+        if not ok and not inc: inc = ["incomplete"]
+    if status in ("rejected", "error") and not inc:
+        err = rj("error.json") or rj("error.json", fd)
+        if isinstance(err, dict): reason = err.get("code") or status; inc = [str(reason)] + ([str(err["message"])] if err.get("message") else [])
+        else: inc = [status]
+    card, truncated = None, False; cp = os.path.join(fd, "fact-card.md")
+    if rc2 in (0, 1) and os.path.isfile(cp):
+        try: raw = open(cp, "rb").read(); truncated = len(raw) > 262144; card = raw[:262144] if truncated else raw
+        except Exception: card = None
+    if truncated and "fact_card_truncated" not in inc: inc.append("fact_card_truncated")
+    if truncated and status == "complete": status, exit_code = "partial", 1
+    elapsed = round(max(0.0, (time.time_ns() - start_ns) / 1e9), 3) if start_ns > 0 else 0.0
+    meta = {"status": status, "exit_code": exit_code, "reason": reason, "incomplete_reasons": inc, "coverage": cov, "lsp_status": lsp, "duplicates_status": dup, "dead_code_counts": dead, "collection_status": dget(collection, "status"), "fact_card_status": dget(fact, "status"), "cli1_exit": rc1, "cli2_exit": rc2, "remote_base_sha": base, "remote_head_sha": head, "elapsed_sec": elapsed, "card_truncated": truncated}
+    emit_marker("META", json.dumps(meta, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    if card is not None: emit_marker("CARD", card)
+clangd = find_clangd()
+if not clangd: finish(force="clangd_not_found"); raise SystemExit
+if not os.path.isdir(repo_raw): finish(force="repo_missing"); raise SystemExit
+try: os.chdir(repo_raw); repo = os.path.realpath(repo_raw)
+except OSError: finish(force="repo_realpath_fail"); raise SystemExit
+env = dict(os.environ, GIT_AUTHOR_NAME="devbox-smoke", GIT_AUTHOR_EMAIL="devbox-smoke@invalid", GIT_COMMITTER_NAME="devbox-smoke", GIT_COMMITTER_EMAIL="devbox-smoke@invalid"); head = None
+try:
+    with open(os.path.join(csr, "static.log"), "a") as log:
+        ok = all(subprocess.run(c, cwd=repo, env=env, stdout=log, stderr=log).returncode == 0 for c in (["git", "checkout", "--detach", "-q", "HEAD"], ["git", "add", "-A"], ["git", "commit", "--no-verify", "-q", "-m", "devbox-smoke-tmp"]))
+        if ok: head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=env, capture_output=True, text=True).stdout.strip() or None
+except Exception: head = None
+if not head: finish(force="csr_head_commit_fail"); raise SystemExit
+try:
+    merged, seen, exts = [], set(), {".c", ".cc", ".cpp", ".cxx", ".cu"}
+    for part in sorted(glob.glob(os.path.join(csr, "cdb_part_*.json"))):
+        data = read_json(part); entries = (data.get("compile_commands") or data.get("entries") or []) if isinstance(data, dict) else data
+        for e in entries if isinstance(entries, list) else []:
+            if not isinstance(e, dict) or not isinstance(e.get("file"), str) or not e.get("file"): continue
+            d = e.get("directory") if isinstance(e.get("directory"), str) and e.get("directory") else repo
+            fp = os.path.realpath(os.path.normpath(e["file"] if os.path.isabs(e["file"]) else os.path.join(d, e["file"]))); rel = os.path.relpath(fp, repo)
+            if os.path.splitext(fp)[1].lower() not in exts or fp in seen or rel == os.pardir or rel.startswith(os.pardir + os.sep): continue
+            seen.add(fp); ne = dict(e); ne["file"], ne["directory"] = fp, os.path.realpath(os.path.normpath(d)); merged.append(ne)
+    with open(os.path.join(csr, "merged_cdb.json"), "w", encoding="utf-8") as f: json.dump(merged, f, ensure_ascii=False, separators=(",", ":"))
+except Exception: finish(force="cdb_merge_fail"); raise SystemExit
+ev, fact = os.path.join(csr, "evidence"), os.path.join(csr, "fact")
+cli1 = [PY, "-I", "-B", os.path.join(csr, "skill/scripts/diff/collect_evidence.py"), "--repo", repo, "--base", base, "--head", head, "--compdb", os.path.join(csr, "merged_cdb.json"), "--clangd-bin", clangd, "--output", ev, "--jobs", "8", "--request-timeout-seconds", "25", "--deadline-seconds", str(deadline), "--production-prefix", ".", "--test-prefix", "tests", "test", "--test-glob", "*_test.cc", "*_test.cpp", "*_test.cu", "test_*.cc", "test_*.cpp", "*_unittest.cc"]
+with open(os.path.join(csr, "cli1.log"), "w") as log: rc1 = subprocess.run(cli1, stdout=log, stderr=subprocess.STDOUT).returncode; rc2 = None
+if rc1 in (0, 1):
+    cli2 = [PY, "-I", "-B", os.path.join(csr, "skill/scripts/diff/mr_fact_card.py"), "--repo", repo, "--evidence", ev, "--base", base, "--head", head, "--output", fact]
+    with open(os.path.join(csr, "cli2.log"), "w") as log: rc2 = subprocess.run(cli2, stdout=log, stderr=subprocess.STDOUT).returncode
+finish(rc1=rc1, rc2=rc2, head=head)
+PYEOF
+'''
+def _cpp_static_script(project: str, tag: str, base_sha: str, deadline: int, py_pref: str | None, clangd_pref: str | None) -> str:
+    cfg = PROJECTS[project]; repo_ref = '"$HOME/Workspace/' + cfg["repo"] + '"'
+    return (_CPP_STATIC_TEMPLATE.replace("@@TAG@@", shlex.quote(tag)).replace("@@REPO@@", repo_ref).replace("@@BASE_SHA@@", shlex.quote(base_sha))
+            .replace("@@DEADLINE@@", str(int(deadline))).replace("@@PY_PREF@@", shlex.quote(py_pref or "")).replace("@@CLANGD_PREF@@", shlex.quote(clangd_pref or "")))
+_PROC_SCAN = r'''scan() { MPS=""; for d in /proc/[0-9]*; do
+  p=${d#/proc/}; case "$p" in "$$"|"$PPID") continue;; esac; [ -r "$d/cmdline" ] || continue
+  c=""; while IFS= read -r -d '' x; do c="$c $x"; done < "$d/cmdline" 2>/dev/null || true; case "$c" in *"RECOVER_CTL=rc_${TAG}"*) continue;; esac
+  case "$c" in *"$MARK"*|*"/tmp/devbox_smoke_csr_${TAG}_"*) MPS="$MPS $p"; continue;; esac
+  [ -r "$d/environ" ] || continue; e=""; while IFS= read -r -d '' x; do e="$e $x"; done < "$d/environ" 2>/dev/null || true; case "$e" in *"/tmp/devbox_smoke_csr_${TAG}_"*) MPS="$MPS $p";; esac
+done; }
+csr_kill() { scan; if [ -z "$MPS" ]; then return 0; fi; for p in $MPS; do kill -TERM "$p" 2>/dev/null || true; done; i=0; while [ $i -lt 150 ]; do [ $((i % 5)) -eq 0 ] && scan; [ -z "$MPS" ] && break; sleep 0.1 9>&-; i=$((i+1)); done; for p in $MPS; do kill -KILL "$p" 2>/dev/null || true; done; sleep 0.2 9>&- || true; scan; [ -z "$MPS" ]; }'''
+def _remote_script(project: str, tag: str, base_sha: str, timeout: int, lock_timeout: int, run_script: str, cpp_static: dict | None = None) -> str:
+    cfg = PROJECTS[project]; _check_tag(tag)
+    if cpp_static is None:
+        patch_vars = 'PATCH="/tmp/devbox_smoke_$$.patch"; RUNLOG="/tmp/devbox_smoke_$$.runlog"; FL=""'
+        patch_read = 'cat > "$PATCH" || { rm -f "$PATCH" "$STATE"; rm -rf /tmp/devbox_smoke_csr_${TAG}* 9>&- 2>/dev/null || true; ev patch_read_fail; exit 2; }'; static_block = ""
+    else:
+        patch_vars = f'CSR_TMP="/tmp/devbox_smoke_csr_${{TAG}}_$$"; PATCH="$CSR_TMP/patch.diff"; RUNLOG="/tmp/devbox_smoke_$$.runlog"; FL=""\nexport CSR_TMP'
+        patch_read = 'mkdir -p "$CSR_TMP" || { rm -f "$STATE"; ev patch_read_fail; exit 2; }\ntar -xzf - -C "$CSR_TMP" || { rm -rf "$CSR_TMP"; rm -f "$STATE"; ev patch_read_fail; exit 2; }'
+        static_block = ""
+        if cpp_static.get("run_static") and cpp_static.get("static_body"): static_block = f'STATIC_TIMEOUT={int(cpp_static.get("deadline", 90)) + 30}\nCSR_STATIC={shlex.quote(cpp_static["static_body"])}\nev static_start\nsetsid timeout --signal=TERM --kill-after=15 "$STATIC_TIMEOUT" bash -c "$CSR_STATIC" 9>&- 2>>"$CSR_TMP/static.err" & CHILD=$!\nwait "$CHILD"; SRC=$?; CHILD=""\nev static_done "rc=$SRC"\n'
     return f"""set -u
 export PATH=/opt/tiger/typhoon-blade:$PATH
-TAG={shlex.quote(tag)}; RUN_TAG="devbox_smoke_{project}_{tag}"
+TAG={shlex.quote(tag)}; RUN_TAG="devbox_smoke_{project}_{tag}"; MARK="$RUN_TAG"
 REPO="$HOME/Workspace/{cfg['repo']}"; WS_ROOT="$HOME/Workspace"
 LOCK="/tmp/devbox_smoke_{project}.lock"; STATE="/tmp/devbox_smoke_{project}.${{TAG}}.state"; WS_SNAP="/tmp/devbox_smoke_{project}.${{TAG}}.ws"
-PATCH="/tmp/devbox_smoke_$$.patch"; RUNLOG="/tmp/devbox_smoke_$$.runlog"; FL=""
+{patch_vars}
 BASE_SHA={shlex.quote(base_sha)}; TIMEOUT={int(timeout)}; LOCK_TIMEOUT={int(lock_timeout)}; RUN={shlex.quote(run_script)}
 ev() {{ printf '\\n__DS__ event=%s%s\\n' "$1" "${{2:+ $2}}"; }}
+{_PROC_SCAN}
 cd "$REPO" || {{ ev repo_missing; exit 2; }}
 state() {{ printf '%s %s %s %s\\n' "$$" "$PATCH" "$RUNLOG" "$1" > "$STATE"; }}
-early() {{ if [ -n "$FL" ]; then kill "$FL" 2>/dev/null; wait "$FL" 2>/dev/null; fi; state aborted 2>/dev/null; exit "$1"; }}
+early() {{ if [ -n "$FL" ]; then kill "$FL" 2>/dev/null; wait "$FL" 2>/dev/null; fi; rm -rf /tmp/devbox_smoke_csr_${{TAG}}* 9>&- 2>/dev/null || true; state aborted 2>/dev/null; exit "$1"; }}
 trap 'early 143' TERM; trap 'early 130' INT; trap 'early 129' HUP
 state waiting
-cat > "$PATCH" || {{ rm -f "$PATCH" "$STATE"; ev patch_read_fail; exit 2; }}
+{patch_read}
 exec 9>"$LOCK"; flock -w "$LOCK_TIMEOUT" 9 & FL=$!
 wait "$FL"; LRC=$?; FL=""; trap - INT TERM HUP
-if [ $LRC -ne 0 ]; then rm -f "$PATCH" "$STATE"; ev lock_timeout; exit 3; fi
+if [ $LRC -ne 0 ]; then rm -f "$PATCH" "$STATE"; rm -rf /tmp/devbox_smoke_csr_${{TAG}}* 9>&- 2>/dev/null || true; ev lock_timeout; exit 3; fi
 git() {{ command git "$@" 9>&-; }}
 bg() {{ setsid "$@" 9>&- & CHILD=$!; wait "$CHILD"; local rc=$?; CHILD=""; return $rc; }}
 restore() {{ ( cd "$REPO" && git checkout --force -q master && git reset --hard -q origin/master && git clean -fd -q; for b in $(git for-each-ref --format='%(refname:short)' refs/heads | grep -vx master); do git branch -D "$b" >/dev/null 2>&1 || true; done ) 9>&-; }}
@@ -183,7 +387,8 @@ verify() {{
 }}
 cleanup() {{
   if [ -n "${{CHILD:-}}" ]; then kill -TERM -- "-$CHILD" 2>/dev/null || kill -TERM "$CHILD" 2>/dev/null || true; i=0; while kill -0 "$CHILD" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1 9>&-; i=$((i+1)); done; kill -KILL -- "-$CHILD" 2>/dev/null || kill -KILL "$CHILD" 2>/dev/null || true; wait "$CHILD" 2>/dev/null || true; CHILD=""; fi
-  restore 2>/dev/null; verify; vrc=$?; rm -f "$PATCH" "$RUNLOG" 9>&-; if [ $vrc -eq 0 ]; then rm -f "$STATE" "$WS_SNAP" 9>&-; fi; return $vrc
+  if [ -n "${{CSR_TMP:-}}" ] && ! csr_kill; then echo "[cleanup-verify][FAIL] reason=csr_process"; ev cleanup_fail; return 1; fi
+  restore 2>/dev/null; verify; vrc=$?; rm -f "$PATCH" "$RUNLOG" 9>&-; rm -rf /tmp/devbox_smoke_csr_${{TAG}}* 9>&- 2>/dev/null || true; if [ $vrc -eq 0 ]; then rm -f "$STATE" "$WS_SNAP" 9>&-; fi; return $vrc
 }}
 finish() {{ rc=$?; trap - EXIT; trap '' INT TERM HUP; cleanup; vrc=$?; if [ $vrc -ne 0 ]; then exit 4; fi; exit $rc; }}
 trap finish EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
@@ -205,20 +410,22 @@ setsid timeout --signal=TERM --kill-after=15 "$TIMEOUT" bash -c "$RUN" >"$RUNLOG
 wait "$CHILD"; RRC=$?; CHILD=""; cat "$RUNLOG" 9>&-
 if [ $RRC -eq 124 ] || [ $RRC -eq 137 ]; then ev run_timeout "rc=$RRC"; exit 1; fi
 if [ $RRC -ne 0 ]; then ev run_fail "rc=$RRC"; exit 1; fi
-ev run_ok; exit 0
+{static_block}ev run_ok; exit 0
 """
 def _recover_script(project: str, tag: str) -> str:
-    cfg = PROJECTS[project]
-    return f"""set -u
+    cfg = PROJECTS[project]; _check_tag(tag)
+    return f"""set -u; RECOVER_CTL=rc_{tag}
 REPO="$HOME/Workspace/{cfg['repo']}"; WS_ROOT="$HOME/Workspace"
+TAG={shlex.quote(tag)}
 LOCK="/tmp/devbox_smoke_{project}.lock"; STATE="/tmp/devbox_smoke_{project}.{tag}.state"; WS_SNAP="/tmp/devbox_smoke_{project}.{tag}.ws"
 MARK="devbox_smoke_{project}_{tag}"; RPID=""; RPATCH=""; RRUNLOG=""; RPHASE=""; MPS=""
 read_state() {{ RPID=""; RPATCH=""; RRUNLOG=""; RPHASE=""; if [ -f "$STATE" ]; then read -r RPID RPATCH RRUNLOG RPHASE < "$STATE" 2>/dev/null || true; fi; case "${{RPID:-}}" in ''|*[!0-9]*) RPID="" ;; esac; }}
-scan() {{ MPS=""; for d in /proc/[0-9]*; do p=${{d#/proc/}}; case "$p" in "$$"|"$PPID") continue;; esac; [ -r "$d/cmdline" ] || continue; c=""; while IFS= read -r -d '' x; do c="$c $x"; done < "$d/cmdline" 2>/dev/null || true; case "$c" in *"$MARK"*) MPS="$MPS $p";; esac; done; }}
+{_PROC_SCAN}
 read_state; scan; for p in $MPS; do kill -TERM "$p" 2>/dev/null || true; done
 i=0; while [ $i -lt 150 ]; do [ $((i % 5)) -eq 0 ] && scan; [ -z "$MPS" ] && break; sleep 0.1 9>&-; i=$((i+1)); done
 for p in $MPS; do kill -KILL "$p" 2>/dev/null || true; done; sleep 0.2 9>&- || true
 read_state; scan
+rm -rf /tmp/devbox_smoke_csr_${{TAG}}* 9>&- 2>/dev/null || true
 rm_own() {{ [ -z "$RPATCH" ] || rm -f "$RPATCH" 9>&-; [ -z "$RRUNLOG" ] || rm -f "$RRUNLOG" 9>&-; rm -f "$STATE" "$WS_SNAP" "${{WS_SNAP}}.now" 9>&-; }}
 if [ -n "$MPS" ]; then echo "[cleanup-verify][FAIL] reason=orphan_pid"; echo "__DS_RECOVER__ cleanup=fail"; exit 4; fi
 if [ ! -f "$STATE" ] || [ "$RPHASE" = waiting ] || [ "$RPHASE" = aborted ]; then rm_own; echo "[cleanup-verify][OK] note=phase_${{RPHASE:-none}}"; echo "__DS_RECOVER__ cleanup=ok"; exit 0; fi
@@ -244,6 +451,7 @@ def _recover(host: str, project: str, tag: str) -> tuple[bool, str]:
         return p.returncode == 0 and "[cleanup-verify][OK]" in out, out
     except Exception as exc: return False, str(exc)
 def _phases(out: str) -> dict:
+    out = _strip_csr_lines(out)
     res: dict = {"build_sec": None, "test_sec": None, "test_start": False, "test_lines": []}
     stamps: dict = {}; lines = out.splitlines(); rx = re.compile(r"__DS_PHASE__ (build|test)_(start|end) (\d+)"); test_idx = None
     for idx, line in enumerate(lines):
@@ -261,6 +469,7 @@ def _phases(out: str) -> dict:
             if line and not line.startswith("__DS") and not line.startswith("[cleanup-verify]"): res["test_lines"].append(line)
     return res
 def _error_excerpt(out: str) -> list[str]:
+    out = _strip_csr_lines(out)
     lines = [l for l in out.splitlines() if not l.startswith("__DS") and not l.startswith("[cleanup-verify]")]
     for i, line in enumerate(lines):
         if re.search(r"(?:^|\s)(?:fatal )?error:", line, re.I) or "Blade(error)" in line: return lines[max(0, i - 2):max(0, i - 2) + 35]
@@ -310,22 +519,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default="auto"); ap.add_argument("--head", default=None); ap.add_argument("--include-untracked", action="store_true")
     ap.add_argument("--update-deps", action="store_true"); ap.add_argument("--timeout", type=int, default=180); ap.add_argument("--lock-timeout", type=int, default=120)
     ap.add_argument("--host", default=os.environ.get("DEVBOX_SSH_HOST") or DEFAULT_HOST); ap.add_argument("--json", action="store_true"); ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--cpp-static-out", default=None); ap.add_argument("--cpp-static-skill", default=None); ap.add_argument("--cpp-static-deadline", type=int, default=90); ap.add_argument("--cpp-static-python", default=None); ap.add_argument("--cpp-static-clangd", default=None)
     args = ap.parse_args(argv)
     raw_targets = [x.strip() for item in args.target for x in item.split(",")]
     res: dict = {"status": "arg_error", "project": None if args.project == "auto" else args.project, "targets": raw_targets or args.target,
                  "base_sha": None, "head_sha": None, "patch_bytes": 0, "build_sec": None, "test_sec": None, "total_sec": 0.0, "remote_clean": "na", "exit": 2, "warnings": []}
-    warnings = res["warnings"]
+    warnings = res["warnings"]; static_ctx: dict | None = None
     def fail(status: str, code: int, lines: list[str], excerpt: list[str] | None = None, clean: str | None = None) -> int:
         res["status"], res["exit"] = status, code; res["remote_clean"] = clean if clean is not None else res["remote_clean"]; res["error"] = lines[0] if code and lines else None
+        if code != 0 and static_ctx is not None and not static_ctx.get("done"):
+            _finish_static(static_ctx, "build_or_test_failed" if status in ("compile_fail", "test_fail") or (status == "timeout" and code == 1) else "local_timeout" if status == "timeout" else "interrupted" if status == "interrupted" else status)
         return _emit(res, args.json, lines, excerpt)
     try:
         if not raw_targets or any(not x for x in raw_targets): raise _Fail("arg_error", 2, "--target is required (repeatable and/or comma-separated)")
         if args.timeout <= 0 or args.lock_timeout < 0: raise _Fail("arg_error", 2, "--timeout must be >0 and --lock-timeout >=0")
+        if args.cpp_static_deadline <= 0: raise _Fail("arg_error", 2, "--cpp-static-deadline must be > 0")
         if not args.host or args.host.startswith("-") or re.search(r"\s", args.host): raise _Fail("arg_error", 2, f"invalid --host: {args.host!r}")
         repo_dir = os.path.abspath(os.path.expanduser(args.repo_dir))
         if not os.path.isdir(repo_dir): raise _Fail("arg_error", 2, f"repo dir not found: {repo_dir}")
         repo = _git_out(repo_dir, "rev-parse", "--show-toplevel")
         if not repo: raise _Fail("arg_error", 2, f"not a git work tree: {repo_dir}")
+        cpp_out = cpp_skill = None; static_py = (args.cpp_static_python if args.cpp_static_python is not None else os.environ.get("DEVBOX_CPP_STATIC_PYTHON")) or None; static_clangd = (args.cpp_static_clangd if args.cpp_static_clangd is not None else os.environ.get("DEVBOX_CPP_STATIC_CLANGD")) or None
+        if args.cpp_static_out is not None:
+            if not str(args.cpp_static_out).strip(): raise _Fail("arg_error", 2, "--cpp-static-out must not be empty")
+            cpp_out = os.path.abspath(os.path.expanduser(args.cpp_static_out))
+            if _path_within(cpp_out, repo_dir) or _path_within(cpp_out, repo): raise _Fail("arg_error", 2, "--cpp-static-out must not be inside --repo-dir")
+            if os.path.exists(cpp_out) and not os.path.isdir(cpp_out): raise _Fail("arg_error", 2, f"--cpp-static-out is not a directory: {cpp_out}")
+            cpp_skill = _resolve_cpp_skill(args.cpp_static_skill)
         infos = [_parse_target(t) for t in raw_targets]
         project = _resolve_project(repo, args.project, infos); res["project"] = project; cfg = PROJECTS[project]
         for info in infos:
@@ -335,20 +555,30 @@ def main(argv: list[str] | None = None) -> int:
         patch, warn = _build_patch(repo, base_sha, head_sha, args.include_untracked); warnings.extend(warn)
         steps = _make_plan(project, infos, args.update_deps, args.run_test)
         res.update({"targets": raw_targets, "base_sha": base_sha, "head_sha": head_sha, "patch_bytes": len(patch)})
-        run_sh = _run_script(project, infos, steps, args.run_test)
+        cpp_reason = _cpp_change_reason(patch) if cpp_out is not None else None
+        run_sh = _run_script(project, infos, steps, args.run_test, snapshot_cdb=bool(cpp_out is not None and cpp_reason is None))
         if args.dry_run:
             lines = [f"[devbox-smoke] DRY-RUN (no SSH) project={project} repo_dir={repo} host={args.host}",
                      f"base_sha={base_sha} head_sha={head_sha or 'worktree'} patch_bytes={len(patch)} update_deps={args.update_deps} run_test={args.run_test} timeout={args.timeout} lock_timeout={args.lock_timeout}",
                      f"lock=/tmp/devbox_smoke_{project}.lock patch=/tmp/devbox_smoke_$$.patch"]
+            plan = {"repo_dir": repo, "host": args.host, "update_deps": args.update_deps, "run_test": args.run_test, "steps": steps}
+            if cpp_out is not None:
+                lines.append(f"cpp_static out={cpp_out} skill={cpp_skill} deadline={args.cpp_static_deadline}"); plan["cpp_static"] = {"out": cpp_out, "skill": str(cpp_skill), "deadline": args.cpp_static_deadline}
             for info in infos: lines.append(f"target={info['target']} kind={info['kind']}")
             for step in steps:
                 for idx, cmd in enumerate(step["cmds"]): lines.append(f"cmd[{idx + 1}]={cmd}" + ("  # fallback only if rc=214" if idx == 1 else ""))
-            res.update(status="dry_run", exit=0, plan={"repo_dir": repo, "host": args.host, "update_deps": args.update_deps, "run_test": args.run_test, "steps": steps})
+            res.update(status="dry_run", exit=0, plan=plan)
             return _emit(res, args.json, lines + ["--- run script ---"] + run_sh.splitlines())
-        tag = secrets.token_hex(4); script = _remote_script(project, tag, base_sha, args.timeout, args.lock_timeout, run_sh)
+        tag = secrets.token_hex(4); ssh_input = patch; total_timeout = args.timeout + args.lock_timeout + 30
+        if cpp_out is not None:
+            static_ctx = {"res": res, "patch": patch, "project": project, "out": cpp_out, "tag": tag, "base_sha": base_sha, "done": False}
+            static_body = _cpp_static_script(project, tag, base_sha, args.cpp_static_deadline, static_py, static_clangd) if cpp_reason is None else None
+            script = _remote_script(project, tag, base_sha, args.timeout, args.lock_timeout, run_sh, cpp_static={"run_static": cpp_reason is None, "deadline": args.cpp_static_deadline, "static_body": static_body})
+            ssh_input = _cpp_static_tar(patch, cpp_skill); total_timeout += args.cpp_static_deadline + 30
+        else: script = _remote_script(project, tag, base_sha, args.timeout, args.lock_timeout, run_sh)
         old_term, old_int = signal.signal(signal.SIGTERM, _sig), signal.signal(signal.SIGINT, _sig)
-        stop_sig: int | None = None; timed_out = False; cp = None
-        try: cp = subprocess.run(_ssh_cmd(args.host, script), input=patch, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=args.timeout + args.lock_timeout + 30)
+        stop_sig: int | None = None; timed_out = False; cp = None; static_start = time.monotonic()
+        try: cp = subprocess.run(_ssh_cmd(args.host, script), input=ssh_input, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=total_timeout)
         except _Stop as exc: stop_sig = exc.signum
         except subprocess.TimeoutExpired: timed_out = True
         finally: signal.signal(signal.SIGTERM, old_term); signal.signal(signal.SIGINT, old_int)
@@ -358,7 +588,8 @@ def main(argv: list[str] | None = None) -> int:
             lines = [f"[devbox-smoke] {label}; remote recovery: {'ok' if ok else 'FAIL'}"] + ([] if ok else recout.splitlines()[-10:])
             if ok: return fail("timeout" if timed_out else "interrupted", 3 if timed_out else 128 + stop_sig, lines)
             return fail("cleanup_fail", 4, lines)
-        out = cp.stdout.decode("utf-8", "replace"); rc = cp.returncode; phases = _phases(out)
+        raw_out = cp.stdout.decode("utf-8", "replace"); out = _strip_csr_lines(raw_out) if static_ctx is not None else raw_out
+        rc = cp.returncode; phases = _phases(out)
         res["build_sec"], res["test_sec"] = phases["build_sec"], phases["test_sec"]
         ev = {e[0]: e[1].strip() for e in re.findall(r"^__DS__ event=(\S+)(.*)$", out, re.M)}
         cleanup_ok = ("cleanup_ok" in ev) or ("[cleanup-verify][OK]" in out); clean = "ok" if cleanup_ok else "na"
@@ -369,7 +600,12 @@ def main(argv: list[str] | None = None) -> int:
         if "base_missing" in ev or "base_checkout_fail" in ev: return fail("base_error", 2, [f"[devbox-smoke] base {base_sha} unavailable on remote (missing after fetch or checkout failed; unpushed local ancestor?); pass --base with a remote ancestor ref/SHA"], clean=clean)
         if "patch_fail" in ev or "patch_read_fail" in ev: return fail("patch_error", 2, ["[devbox-smoke] git apply failed on remote"], _error_excerpt(out)[-20:], clean)
         if "repo_missing" in ev: return fail("base_error", 2, ["[devbox-smoke] remote fixed-slot repo missing"], clean="na")
-        if rc == 0 and "run_ok" in ev and cleanup_ok: return fail("ok", 0, phases["test_lines"][-25:] if args.run_test else [], clean="ok")
+        if rc == 0 and "run_ok" in ev and cleanup_ok:
+            lines_out = list(phases["test_lines"][-25:]) if args.run_test else []
+            if static_ctx is not None:
+                _finish_static(static_ctx, cpp_reason) if cpp_reason in ("empty_patch", "no_cpp_changes") else _process_static_success(static_ctx, raw_out, time.monotonic() - static_start)
+                cs = res.get("cpp_static") or {}; lines_out.append(f"[devbox-smoke] cpp-static status={cs.get('status')} exit={cs.get('exit_code')} fact_card={cs.get('fact_card_path') or 'na'}")
+            return fail("ok", 0, lines_out, clean="ok")
         if rc == 1 and cleanup_ok and "run_timeout" in ev: return fail("timeout", 1, [f"[devbox-smoke] remote {'test' if phases['test_start'] else 'build'} timed out after {args.timeout}s"], _error_excerpt(out), "ok")
         if rc == 1 and cleanup_ok and "run_fail" in ev: return fail("test_fail" if phases["test_start"] else "compile_fail", 1, [], _error_excerpt(out), "ok")
         if rc == 255 or not cleanup_ok:

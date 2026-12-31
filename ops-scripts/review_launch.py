@@ -206,9 +206,57 @@ def _render_a4(pack):
     if p.returncode != 0:
         print(p.stderr or p.stdout, end="", file=sys.stderr); return None
     return os.path.join(pack, "review-pack-a4.md")
+def _load_prev_manifest(prev_pack):
+    if not prev_pack: return None
+    path = prev_pack if os.path.isfile(prev_pack) else os.path.join(prev_pack, "manifest.json")
+    try:
+        with open(path, encoding="utf-8") as f: m = json.load(f)
+    except Exception:
+        return None
+    return m if isinstance(m, dict) and m.get("prod_added") is not None else None
+def _r2_patch_bloat(args, m):
+    cur_pa = int(m.get("prod_added") or 0); cur_pd = int(m.get("prod_deleted") or 0)
+    prev = _load_prev_manifest(getattr(args, "prev_pack", None))
+    if prev is not None:
+        prev_pa = int(prev.get("prod_added") or 0); prev_pd = int(prev.get("prod_deleted") or 0)
+        if prev.get("base_sha") == m.get("base_sha"):
+            delta_added = cur_pa - prev_pa; delta_deleted = cur_pd - prev_pd
+            delta_net = (cur_pa - cur_pd) - (prev_pa - prev_pd)
+        else:
+            delta_added = cur_pa; delta_deleted = cur_pd; delta_net = cur_pa - cur_pd
+        rel_growth = round(delta_added / prev_pa, 4) if prev_pa > 0 else None
+    elif m.get("mode") == "incremental":
+        prev_pa = 0
+        delta_added = cur_pa; delta_deleted = cur_pd; delta_net = cur_pa - cur_pd
+        rel_growth = None
+    else:
+        return {"triggered": False, "delta_added": 0, "delta_deleted": 0, "delta_net": 0, "prev_prod_added": 0, "rel_growth": None, "reasons": []}
+    reasons = []
+    if delta_net > 60: reasons.append("A:delta_net>60")
+    if prev_pa > 0 and delta_net > 20 and delta_added > 30 and delta_added / prev_pa > 0.30:
+        reasons.append("B:delta_net>20&delta_added>30&delta_added/prev_prod_added>0.30")
+    return {"triggered": bool(reasons), "delta_added": delta_added, "delta_deleted": delta_deleted, "delta_net": delta_net, "prev_prod_added": prev_pa, "rel_growth": rel_growth, "reasons": reasons}
+def _r2_bloat_line(bloat):
+    return (f"DRY-RUN R2-BLOAT: triggered={bloat.get('triggered')} delta_added={bloat.get('delta_added')} "
+            f"delta_deleted={bloat.get('delta_deleted')} delta_net={bloat.get('delta_net')} "
+            f"prev_prod_added={bloat.get('prev_prod_added')} rel_growth={bloat.get('rel_growth')} reasons={bloat.get('reasons')}")
+def _r2_bloat_reminder(bloat):
+    reasons = "; ".join(str(r) for r in (bloat.get("reasons") or [])) or "A/B 未命中"
+    return (f"R2 补丁膨胀提醒：delta_added={bloat.get('delta_added')} delta_deleted={bloat.get('delta_deleted')} "
+            f"delta_net={bloat.get('delta_net')} prev_prod_added={bloat.get('prev_prod_added')} "
+            f"rel_growth={bloat.get('rel_growth')}；命中规则：{reasons}。"
+            "A4 除核查上轮 P0/P1 是否闭环外，须专项核查返修补丁是否过度工程或引入 >=3 处平行重复分支/路径，"
+            "按精简与正确性同权 P1 打回。")
 def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
     out = os.path.dirname(pack_path)
     lines = _diff_guard(out, a1_inject) + [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: {role}; scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(out, a1_inject)
+    if round_ >= 2 and role == "a4":
+        try:
+            with open(os.path.join(out, "manifest.json"), encoding="utf-8") as f: m = json.load(f)
+        except Exception: m = {}
+        bloat = m.get("r2_patch_bloat") if isinstance(m, dict) else None
+        if isinstance(bloat, dict) and bloat.get("triggered"):
+            lines.append(_r2_bloat_reminder(bloat))
     if role == "a4":
         lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     else:
@@ -286,6 +334,7 @@ def _cmd_start(args):
     prep_role = "a4" if args.round >= 2 and not args.full_find else "a3"
     prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", out_dir, "--role", prep_role, "--scope", args.scope]
     prep += (["--min-level", args.min_level] if args.min_level else []) + (["--max-net", str(args.max_net)] if args.max_net is not None else []) + (["--no-bloat-gate"] if args.no_bloat_gate else [])
+    if args.cpp_fact_card is not None: prep += ["--cpp-fact-card", args.cpp_fact_card]
     p = subprocess.run(prep, text=True, capture_output=True)
     if p.stdout: print(p.stdout, end="" if p.stdout.endswith("\n") else "\n")
     if p.stderr: print(p.stderr, end="", file=sys.stderr)
@@ -296,6 +345,12 @@ def _cmd_start(args):
     except Exception as exc:
         print(f"ERROR: manifest.json 不可读: {exc}", file=sys.stderr); return 2
     if m.get("scope") != args.scope: print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
+    if args.round >= 2:
+        bloat = _r2_patch_bloat(args, m); m["r2_patch_bloat"] = bloat; _write_json(mpath, m)
+        if args.dry_run: print(_r2_bloat_line(bloat))
+        else:
+            _tel("r2_patch_bloat", status="triggered" if bloat["triggered"] else "skip",
+                 reason=",".join(bloat["reasons"]), exit_code=0, **{k: bloat[k] for k in ("triggered", "delta_added", "delta_deleted", "delta_net", "prev_prod_added", "rel_growth", "reasons")})
     level, gate = m.get("effective_level"), m.get("gate")
     if gate != "PASS" or level == "no_code_diff": print(f"GATE {gate} effective_level={level}: 0 review workers"); return 0
     if args.min_level and LEVEL_RANK.get(level, -1) < LEVEL_RANK[args.min_level]: print(f"ERROR: prep effective_level={level!r} 低于 --min-level {args.min_level}（单向升档未生效）", file=sys.stderr); return 2
@@ -355,6 +410,7 @@ def main(argv=None):
     s.add_argument("--max-net", type=int, default=None); s.add_argument("--no-bloat-gate", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--smoke-cmd", default=None); s.add_argument("--no-smoke-gate", action="store_true")
+    s.add_argument("--cpp-fact-card", default=None)
     v = sub.add_parser("verify")
     v.add_argument("--pack", required=True); v.add_argument("--findings", action="append", required=True)
     v.add_argument("--worktree", required=True); v.add_argument("--repo-project", default=None)
