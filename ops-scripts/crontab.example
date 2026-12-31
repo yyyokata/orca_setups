@@ -1,0 +1,24 @@
+# 0-Token automation baseline template (sanitized).
+# Do not install blindly: replace /opt/orca, adjust TZ/schedules, and dry-run each script before --live.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+TZ=Asia/Shanghai
+ORCA_CLI_COMMAND=/opt/orca/cli/bin/orca
+
+# Generic daemon liveness supervisor (@reboot + every minute; flock prevents overlap)
+@reboot /opt/orca/ops-scripts/orca-daemons-ensure.sh >> /tmp/orca-cron-daemons.log 2>&1
+* * * * * /opt/orca/ops-scripts/orca-daemons-ensure.sh >> /tmp/orca-cron-daemons.log 2>&1
+
+# Sub-chat cleanup + stalled-loop scan | canary calibration + stalled-loop scan
+*/30 * * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_cleanup_chats.py --live >> /tmp/orca-cron-cleanup-chats.log 2>&1
+0 10,14,18,22 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_canary_gate.py --live >> /tmp/orca-cron-canary.log 2>&1
+
+# Generic CI observer poll (register watches with `ci_watch.py add` after an authorized push)
+*/8 * * * * /usr/bin/python3 /opt/orca/ops-scripts/ci_watch.py poll --live >> /tmp/orca-cron-ci-watch.log 2>&1
+
+# Daily review Stage 1 local facts | Layer-4 auto-sync watchdog (default dry-run; --live enables sync)
+20 9 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_daily_stage1.py --live >> /tmp/orca-cron-stage1.log 2>&1
+25 23 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_sync_setups.py --live >> /tmp/orca-cron-sync-setups.log 2>&1
+
+# Idle Orca worktree cleanup
+15 */2 * * * /usr/bin/python3 /opt/orca/ops-scripts/cron_cleanup_worktrees.py --live >> /tmp/orca-cron-cleanup-worktrees.log 2>&1

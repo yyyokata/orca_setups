@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "thresholdPercent": 70,
+  "consecutiveMisses": 3,
+  "globalBypassUntil": null,
+  "pauses": [
+    {
+      "key": "<normalized-session-key>",
+      "id": "<request-id>",
+      "model": "provider-primary/<model-name>",
+      "inputTokens": 12000,
+      "cacheReadTokens": 0,
+      "consecutiveMisses": 3,
+      "status": "paused"
+    }
+  ],
+  "bypasses": []
+}

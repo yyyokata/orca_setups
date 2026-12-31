@@ -1,0 +1,11 @@
+# Reference %UserProfile%\.wslconfig for a 32 GB Windows host (sanitized template).
+# Copy to %UserProfile%\.wslconfig and adjust memory/processors to your host;
+# do not overwrite an existing .wslconfig without merging your own settings.
+# Apply changes with `wsl --shutdown` (closes all running WSL distributions).
+[wsl2]
+memory=12GB
+processors=16
+swap=4GB
+
+[experimental]
+autoMemoryReclaim=gradual

@@ -1,0 +1,31 @@
+{
+  "model": "provider-secondary/reasoning-model",
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+    "ANTHROPIC_AUTH_TOKEN": "YOUR_MAGPIE_TOKEN",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "provider-primary/fast-model:max[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "provider-secondary/reasoning-model:high[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "auto-model-a:high[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "provider-primary/fast-model:max[1m]",
+    "ANTHROPIC_SMALL_FAST_MODEL": "provider-primary/fast-model:max[1m]",
+    "CLAUDE_CODE_MODEL_CAPABILITIES": "provider-primary/fast-model=effort,max_effort;provider-secondary/reasoning-model=effort,high_effort,max_effort;auto-model-a=effort,high_effort,max_effort",
+    "ENABLE_TOOL_SEARCH": "true",
+    "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "230000",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"
+  },
+  "autoCompactWindow": 230000,
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/pre_bash_guard.py", "timeout": 5}]},
+      {"matcher": "Read", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/pre_read_guard.py", "timeout": 5}]},
+      {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/pre_edit_guard.py", "timeout": 5}]}
+    ],
+    "SessionStart": [
+      {"matcher": "compact", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/post_compact_pointer.py", "timeout": 5}]}
+    ],
+    "UserPromptSubmit": [
+      {"matcher": "", "hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/post_compact_pointer.py", "timeout": 5}]}
+    ]
+  }
+}

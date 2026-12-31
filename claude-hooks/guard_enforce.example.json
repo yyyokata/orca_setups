@@ -1,0 +1,20 @@
+{
+  "_description": "Sanitized gate-mode baseline for claude-hooks/pre_bash_guard.py. Copy to ~/.orca/state/guard_enforce.json and tune per rule. Fields starting with _ are documentation only: the loader reads only the four rule keys below. Env overrides: ORCA_GUARD_ENFORCE_CONFIG (all configurable rules), ORCA_GUARD_ENFORCE_PATH (perf_skill_bash_gate), ORCA_A1A2_GUARD_MODE=shadow|enforce, ORCA_OWNER_OVERRIDE=1.",
+  "_defaults": {
+    "a1_a2_model_route": "ENFORCE (code fallback: DEFAULT_A12_MODE=enforce; requires the approved fast-tier --model and --effort max; deepseek requires max)",
+    "bash_pure_read_gate": "SHADOW (code fallback)",
+    "bash_py_json_gate": "SHADOW (code fallback)",
+    "perf_skill_bash_gate": "SHADOW (code fallback; also accepts OFF)"
+  },
+  "_modes": {"SHADOW": "record telemetry only; never block", "ENFORCE": "block the tool call and return guidance", "OFF": "perf_skill_bash_gate only: disable the perf-skill Bash guard", "booleans": "true/false are accepted as ENFORCE/SHADOW by _gate_mode (a1_a2_model_route, bash_pure_read_gate, bash_py_json_gate)"},
+  "_examples": {
+    "all_shadow": {"a1_a2_model_route": "SHADOW", "bash_pure_read_gate": "SHADOW", "bash_py_json_gate": "SHADOW", "perf_skill_bash_gate": "SHADOW"},
+    "enforce_all_shadowable": {"a1_a2_model_route": "ENFORCE", "bash_pure_read_gate": "ENFORCE", "bash_py_json_gate": "ENFORCE", "perf_skill_bash_gate": "ENFORCE"},
+    "disable_perf_route": {"perf_skill_bash_gate": "OFF"}
+  },
+  "_hard_gates_always_on": "Assistant safety, review-dispatch routing, write-protection gates, daily-review delivery, and CLI help-cache gates are hard-coded and not controlled by this file.",
+  "a1_a2_model_route": "ENFORCE",
+  "bash_pure_read_gate": "ENFORCE",
+  "bash_py_json_gate": "ENFORCE",
+  "perf_skill_bash_gate": "SHADOW"
+}
