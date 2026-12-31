@@ -37,6 +37,14 @@ def load_cron_module():
 
 CRON_MOD = load_cron_module()
 
+
+def new_chat_tail(arch_full):
+    return (
+        "\n\n---\n"
+        f"> 完整证据归档：`{arch_full}`\n"
+        "> [系统投递：本场每日复盘主报已由后台独立出稿并过六门禁；接收子对话首轮仅输出 NO_REPLY 静默呈现。Owner 后续追问、讨论或拍板 B 类方案时全工具正常响应。]"
+    )
+
 FAKE_ORCA = r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
@@ -256,7 +264,8 @@ class Base(unittest.TestCase):
             for it in items:
                 st = it.get("stage", "")
                 label = CRON_MOD.STAGE_LABELS.get(st, "未知")
-                sec4.append(f"| #{it['id']} | {it.get('title', '')} | `{st}`（{label}） | {it.get('next_check', '-')} |")
+                detail = it.get("ab_metrics") if st in ("ab", "verified") else it.get("next_check", "-")
+                sec4.append(f"| #{it['id']} | {it.get('title', '')} | `{st}`（{label}） | {detail} |")
         if section5 is None:
             section5 = [
                 "| 步骤 | 回执 |", "|---|---|",
@@ -508,7 +517,7 @@ class TestLiveSend(Base):
 
 
 class TestPublishGates(Base):
-    def test_publish_positive_atomic_archive_one_line_home_and_dedup(self):
+    def test_publish_positive_new_chat_full_brief_tail_and_dedup(self):
         self.write_ledger([self.ledger_item(1, YESTERDAY, "verified")])
         brief, full = self.build_brief(YESTERDAY), self.build_full(YESTERDAY)
         proc, data = self.publish(brief, full)
@@ -524,17 +533,87 @@ class TestPublishGates(Base):
         self.assertEqual(len(sends), 1)
         s = sends[0]
         self.assertEqual(s["to"], ["bot:Utility"])
-        self.assertIn("reasoning-model-session-123", s["body"])
-        self.assertIn("reasoning-model:high", s["body"])
-        self.assertIn(str(arch_b), s["body"])
-        self.assertNotIn("\n", s["body"].strip())
+        self.assertEqual(s["chat"], ["new"])
+        self.assertEqual(s["type"], ["handoff"])
+        self.assertEqual(s["subject"], [f"[cron-daily-stage1] {YESTERDAY} 每日复盘晨报"])
+        self.assertNotIn("374", s["subject"][0])
+        expected_body = arch_b.read_text(encoding="utf-8").rstrip() + new_chat_tail(arch_f)
+        self.assertEqual(s["body"], expected_body)
+        self.assertIn("## 一、整体成本", s["body"])
+        self.assertIn("今日改进清单", s["body"])
+        for stale in ("reasoning-model-session-123", "reasoning-model:high", "reasoning-model:high", "每日复盘已发布"):
+            self.assertNotIn(stale, s["body"])
+        self.assertEqual(data["sendCount"], 1)
+        home = [x for x in data["sends"] if x["kind"] == "home"][0]
+        self.assertFalse(home["deduped"])
+        self.assertTrue(home["newChat"])
         self.assertIn("<!-- stage1-delivery home msg_fake", arch_f.read_text(encoding="utf-8"))
-        # rerun: no duplicate send, archive refreshed
+        # rerun: no duplicate send/chat, archive refreshed, marker deduped
         proc2, d2 = self.publish(brief, full)
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
         self.assertEqual(len(self.fake_sends()), 1)
+        self.assertEqual(d2["sendCount"], 0)
         self.assertTrue(any(x.get("deduped") for x in d2["sends"]))
+        self.assertEqual(d2["sends"][0]["newChat"], True)
         self.assertEqual(d2["status"], "published")
+
+    def test_send_handoff_new_chat_flag_assembly_table(self):
+        for flag, expect_chat in ((False, []), (True, ["new"])):
+            with self.subTest(new_chat=flag):
+                self.orca_log.unlink(missing_ok=True)
+                Path(str(self.orca_log) + ".count").unlink(missing_ok=True)
+                ok, detail = CRON_MOD.send_handoff(
+                    str(self.fake_orca), "bot:Target", "参数拼装", "正文",
+                    new_chat=flag, env=self.env(), retries=1,
+                )
+                self.assertTrue(ok, detail)
+                sends = self.fake_sends()
+                self.assertEqual(len(sends), 1)
+                self.assertEqual(sends[0]["to"], ["bot:Target"])
+                self.assertEqual(sends[0]["type"], ["handoff"])
+                self.assertEqual(sends[0]["from"], ["orca:background-tasks"])
+                self.assertEqual(sends[0]["chat"], expect_chat)
+                if not flag:
+                    self.assertNotIn("--chat", sends[0]["argv"])
+
+    def test_old_home_marker_dedupes_without_new_chat_table(self):
+        self.write_ledger([self.ledger_item(1, YESTERDAY, "verified")])
+        brief, full = self.build_brief(YESTERDAY), self.build_full(YESTERDAY)
+        legacy_marker = "<!-- stage1-delivery home msg_legacy_home_001 -->"
+        for where in ("brief", "full"):
+            with self.subTest(marker_in=where):
+                adir = self.tmp / f"legacy-{where}"
+                adir.mkdir()
+                arch_b = adir / f"daily-review-{YESTERDAY}.md"
+                arch_f = adir / f"daily-review-{YESTERDAY}-full.md"
+                if where == "brief":
+                    arch_b.write_text(brief.rstrip() + "\n" + legacy_marker + "\n", encoding="utf-8")
+                    arch_f.write_text(full, encoding="utf-8")
+                else:
+                    arch_f.write_text(full.rstrip() + "\n" + legacy_marker + "\n", encoding="utf-8")
+                before = len(self.fake_sends())
+                proc, data = self.publish(brief, full, env_over={"ORCA_ARCHIVE_DIR": str(adir)})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(len(self.fake_sends()), before)
+                self.assertEqual(data["sendCount"], 0)
+                home = [x for x in data["sends"] if x["kind"] == "home"][0]
+                self.assertTrue(home["deduped"])
+                self.assertEqual(home["messageId"], "msg_legacy_home_001")
+                self.assertEqual(home["newChat"], True)
+                self.assertIn(legacy_marker, arch_f.read_text(encoding="utf-8"))
+
+    def test_utility_bot_env_override_targets_override_only(self):
+        self.write_ledger([self.ledger_item(1, YESTERDAY, "verified")])
+        proc, data = self.publish(self.build_brief(YESTERDAY), self.build_full(YESTERDAY), env_over={"ORCA_UTILITY_BOT": "测试员"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        sends = self.fake_sends()
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0]["to"], ["bot:测试员"])
+        self.assertEqual(sends[0]["chat"], ["new"])
+        self.assertEqual(sends[0]["subject"], [f"[cron-daily-stage1] {YESTERDAY} 每日复盘晨报"])
+        self.assertTrue(sends[0]["body"].endswith(new_chat_tail(self.archive_dir / f"daily-review-{YESTERDAY}-full.md")))
+        self.assertEqual([x["to"] for x in data["sends"] if x["kind"] == "home"], ["bot:测试员"])
+        self.assertEqual(data["sends"][0]["newChat"], True)
 
     def test_g1_structure_todo_size_utf8_and_exact_14000_boundary(self):
         self.write_ledger([self.ledger_item(1, YESTERDAY, "verified")])
@@ -599,7 +678,7 @@ class TestPublishGates(Base):
         self.assertTrue(any("missing_ledger_item:#2" in e for e in data["errors"]))
         self.assertTrue(any("unexpected_ledger_item:#99" in e for e in data["errors"]))
         # duplicate row
-        row2 = "| #2 | 动作2 | `ab`（效果实测(A/B)） | 次日验收 |"
+        row2 = f"| #2 | 动作2 | `ab`（效果实测(A/B)） | {self.ledger_item(2, YESTERDAY, 'ab')['ab_metrics']} |"
         brief_dup = self.build_brief(YESTERDAY, items=items).replace(row2, row2 + "\n" + row2)
         proc, data = self.publish(brief_dup, self.build_full(YESTERDAY, items=items))
         self.assertEqual(proc.returncode, 1)
@@ -856,7 +935,11 @@ class TestPublishG6AtomicSend(Base):
         self.assertTrue(any("⚠️ 连续2日未见效" in ln and "漏洞 8 条" in ln for ln in ab.splitlines()))
         sends = self.fake_sends()
         self.assertEqual([s["to"][0] for s in sends], ["bot:Utility", "bot:Planner"])
+        self.assertEqual([s["chat"] for s in sends], [["new"], []])
+        self.assertEqual([x["newChat"] for x in data["sends"]], [True, False])
         self.assertEqual(sends[0]["from"], ["orca:background-tasks"])
+        self.assertEqual(sends[0]["subject"], [f"[cron-daily-stage1] {YESTERDAY} 每日复盘晨报"])
+        self.assertEqual(sends[1]["subject"], [f"[cron-daily-stage1] {YESTERDAY} 每日复盘红灯升级（联合复核根因）"])
         self.assertIn("联合复核根因", sends[1]["body"])
         self.assertIn("⚠️ 连续2日未见效", sends[1]["body"])
         # rerun: no duplicate home nor escalation
@@ -865,6 +948,7 @@ class TestPublishG6AtomicSend(Base):
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
         self.assertEqual(len(self.fake_sends()), n_before)
         self.assertTrue(all(x.get("deduped") for x in d2["sends"]))
+        self.assertEqual([x["newChat"] for x in d2["sends"]], [True, False])
         # B-class and escape-valve rows with Item/msg references in evidence use the same identity as history
         for (tag, row, expect_id) in (
             ("b", "| 🔴 假绿 3 单 Item #7 | 缺少结果断言 | 目标误放0 | B类 待Owner确认Spec(门禁策略) |", "spec:门禁策略"),
@@ -886,6 +970,7 @@ class TestPublishG6AtomicSend(Base):
             self.assertIn("⚠️ 连续2日未见效", (adir / f"daily-review-{YESTERDAY}.md").read_text(encoding="utf-8"))
             sends = self.fake_sends()
             self.assertEqual(len(sends), before + 2, tag)
+            self.assertEqual([sends[-2]["chat"], sends[-1]["chat"]], [["new"], []], tag)
             self.assertIn(expect_id, sends[-1]["body"])
 
     def test_g6_first_day_degraded_escalates_and_preserves_red_semantics(self):
@@ -902,6 +987,9 @@ class TestPublishG6AtomicSend(Base):
         self.assertIn("⚠️ 连续2日未见效", ab)
         sends = self.fake_sends()
         self.assertEqual([s["to"][0] for s in sends], ["bot:Utility", "bot:Planner"])
+        self.assertEqual([s["chat"] for s in sends], [["new"], []])
+        self.assertEqual([x["newChat"] for x in data["sends"]], [True, False])
+        self.assertIn("联合复核根因", sends[1]["body"])
         # gate failure + degraded: zero archive write and zero sends
         for p in list(self.archive_dir.glob("*")):
             if p.name != f"daily-review-{YESTERDAY}.md" and p.name != f"daily-review-{YESTERDAY}-full.md":
@@ -944,11 +1032,18 @@ class TestPublishG6AtomicSend(Base):
         self.assertTrue(data["published"])
         self.assertTrue(data["errors"])
         self.assertEqual(len(self.fake_sends()), 3)  # 3 send attempts, none success
-        # rerun with working orca sends home once
+        self.assertTrue(all(s["chat"] == ["new"] and s["to"] == ["bot:Utility"] for s in self.fake_sends()))
+        self.assertEqual(data["sends"][0]["newChat"], True)
+        self.assertEqual(len(data["sends"][0]["attempts"]), 3)
+        self.assertNotIn("<!-- stage1-delivery home", (self.archive_dir / f"daily-review-{YESTERDAY}-full.md").read_text(encoding="utf-8"))
+        # rerun with working orca sends home once as a new chat and writes the marker
         proc2, d2 = self.publish(brief, full)
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
         self.assertEqual(d2["status"], "published")
         self.assertEqual(len(self.fake_sends()), 4)
+        self.assertEqual(self.fake_sends()[-1]["chat"], ["new"])
+        self.assertEqual(d2["sends"][0]["newChat"], True)
+        self.assertIn("<!-- stage1-delivery home msg_fake", (self.archive_dir / f"daily-review-{YESTERDAY}-full.md").read_text(encoding="utf-8"))
 
 
 class TestGuardAndPromptAndRealSamples(Base):
@@ -967,10 +1062,11 @@ class TestGuardAndPromptAndRealSamples(Base):
         return proc.returncode, data
 
     def test_guard_blocks_only_daily_review_home_bypass_and_preserves_legal(self):
+        orca_bin = str(Path.home() / ".orca/cli/bin/orca")
         blocked_cmds = [
             'orca orchestration send --to bot:Utility --type handoff --subject "2026-12-29 每日复盘" --body "正文" --json',
             'orca orchestration send --to bot:Utility --type message --subject "日报" --body "今日复盘正文：成本 $626" --json',
-            'python3 ~/.orca/cli/bin/orca orchestration send --to=bot:Utility --subject="x" --body="daily-review body" --json',
+            f'python3 {orca_bin} orchestration send --to=bot:Utility --subject="x" --body="daily-review body" --json',
         ]
         for cmd in blocked_cmds:
             with self.subTest(cmd=cmd):
@@ -1008,15 +1104,16 @@ class TestGuardAndPromptAndRealSamples(Base):
             rc, data = self.run_hook(cmd)
             self.assertNotEqual((data.get("hookSpecificOutput") or {}).get("permissionDecision"), "deny", data)
         # Live independent hook rules remain active alongside the daily-review Home guard:
-        # perf poll detection (heredoc false positive fixed; sleep+gpu/artifact/nested jump detected).
+        # perf poll detection (heredoc and short one-shot probe false positives fixed; long sleep/loop/nested jump detected).
         spec = importlib.util.spec_from_file_location("item374_merged_hook", HOOK)
         hook = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hook)
         self.assertIsNone(hook._perf_bash_pattern("cat <<'EOF'\nwhile true; do sleep 1; nvidia-smi; done\nEOF"))
+        self.assertIsNone(hook._perf_bash_pattern("sleep 1; nvidia-smi"))
         for cmd in (
-            "sleep 1; nvidia-smi",
+            "sleep 60; nvidia-smi",
             "while true; do sleep 1; cat poll.out; done",
-            "bash -c \"python3 jump_session.py --command 'sleep 1; nvidia-smi'\"",
+            'bash -c "sleep 60; nvidia-smi"',
             "while true; do sleep 2; nvidia-smi; done",
         ):
             self.assertEqual(hook._perf_bash_pattern(cmd), "manual_poll", cmd)
@@ -1078,7 +1175,9 @@ class TestGuardAndPromptAndRealSamples(Base):
         bad = [(it.get("id"), mod.validate_ab_metrics(it.get("ab_metrics"))) for it in scope if mod.validate_ab_metrics(it.get("ab_metrics"))]
         self.assertEqual(bad, [], f"real in-scope ledger must pass without weakening rules: {bad}")
         # real 12-28 and 12-29 handwritten/old-format reports must NOT pass G1 six-section v3 gate
-        for d in ("2026-12-28", "2026-12-29"):
+        # 2026-12-28 old handwritten format must NOT pass G1 six-section v3 gate
+        # (2026-12-29 was later migrated in place to the six-section v3 format).
+        for d in ("2026-12-28",):
             rp = Path.home() / f".orca/bots/bot-4/memory/archive/daily-review-{d}.md"
             if rp.exists():
                 g1, brief_text, _ = CRON_MOD.gate_g1(str(rp), str(rp))

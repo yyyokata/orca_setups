@@ -34,7 +34,7 @@ ARCHIVE_DIR = os.environ.get('ORCA_ARCHIVE_DIR') or str(_CFG.get('archive_dir') 
 REPORT_SCRIPT = os.environ.get('DAILY_TOPDOWN_REPORT_SCRIPT', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'daily_topdown_report.mjs')); DRAFT_DIR = os.environ.get('ORCA_DAILY_REVIEW_DRAFT_DIR') or '/tmp'; ORCA_FROM_HANDLE = "cron-daily-stage1"; BACKGROUND_SENDER = "orca:background-tasks"
 ORCA_CALLER_IDENTITY_ENV_KEYS = frozenset({'ORCA_AGENT_SESSION_ID', 'ORCA_SESSION_ID', 'ORCA_TERMINAL_HANDLE', 'ORCA_AGENT_PANE', 'ORCA_PANE_KEY', 'ORCA_AGENT_LAUNCH', 'ORCA_AGENT_LAUNCH_TOKEN', 'ORCA_AGENT_SESSION_TOOL_TOKEN', 'ORCA_SHARED_TOOL_PROCESS_PROVIDER', 'HERMES_SESSION_ID', 'HERMES_SESSION_CHAT_ID', 'ORCA_STRUCTURED_SESSION', 'ORCA_BOT_TOOLS_TOKEN', 'ORCA_CHAT_SCRATCH_DIR', 'CLAUDECODE'})
 ORCA_CALLER_IDENTITY_ENV_PREFIXES = ("CLAUDE_CODE_",); _TARGET_ROLES = _CFG.get('target_roles') if isinstance(_CFG.get('target_roles'), list) else ['planner', 'lead']; _DEFAULT_ROLE_BOTS = {'planner': 'Planner', 'lead': 'Lead', 'utility': 'Utility', 'worker': 'Coder'}; TARGET_BOTS = tuple((str(_BOTS_MAP.get(role) or _DEFAULT_ROLE_BOTS.get(str(role)) or role) for role in _TARGET_ROLES))
-UTILITY_BOT = str(_BOTS_MAP.get('utility') or _DEFAULT_ROLE_BOTS['utility']); CST = dt.timezone(dt.timedelta(hours=8)); DATE_RE = re.compile('^\\d{4}-\\d{2}-\\d{2}$'); (REPORT_TIMEOUT_S, SEND_TIMEOUT_S) = (180, 30); (BRIEF_TARGET_BYTES, BRIEF_MAX_BYTES) = (12 * 1024, 14000); (REPORT_ATTEMPTS, SEND_ATTEMPTS) = (3, 3)
+UTILITY_BOT = os.environ.get('ORCA_UTILITY_BOT') or str(_BOTS_MAP.get('utility') or _DEFAULT_ROLE_BOTS['utility']); CST = dt.timezone(dt.timedelta(hours=8)); DATE_RE = re.compile('^\\d{4}-\\d{2}-\\d{2}$'); (REPORT_TIMEOUT_S, SEND_TIMEOUT_S) = (180, 30); (BRIEF_TARGET_BYTES, BRIEF_MAX_BYTES) = (12 * 1024, 14000); (REPORT_ATTEMPTS, SEND_ATTEMPTS) = (3, 3)
 SAFE_PATH_DIRS = [os.path.join(ORCA_ROOT, 'cli', 'bin'), os.path.join(HOME, '.local', 'bin'), os.path.join(HOME, '.local', 'lib', 'node', 'bin'), '/usr/local/bin', '/usr/bin', '/bin']; BRIEF_SECTIONS = ('## 一、整体成本', '## 二、逐 Action 指标去黑盒', '## 三、工作质量与效果', '## 四、事后回溯与成对 A→B', '## 五、SSOT 4 步回执', '## 六、今日改进清单（数据驱动）'); SECTION6_HEADERS = ('触发数据证据（精确数字）', '根因', '改进方案 & 锁定目标 A/B 指标', '执行分层与状态')
 STAGE_LABELS = {'plan': '规划', 'code': '编码', 'apply': '落地(Apply)', 'ab': '效果实测(A/B)', 'verified': '已闭环(A/B达标)', 'canceled': '已取消'}; CLOSED_STAGES = ('verified', 'canceled'); (BIND_START, BIND_END) = ('<!-- GATE:BIND_START -->', '<!-- GATE:BIND_END -->'); (RED, REPEAT_MARK, DEGRADED_MARK) = ('🔴', '⚠️ 连续2日未见效', 'stage1_status=degraded')
 TODO_RE = re.compile('\\{\\{[^}\\n]*\\}\\}|\\bTODO\\b|\\bTBD\\b|待填充|待补充'); DELIVERY_MARKER_RE = re.compile('<!--\\s*stage1-delivery\\s+([a-z]+)\\s+([A-Za-z0-9_\\-]+)\\s*-->')
@@ -1432,7 +1432,7 @@ def _resolve_publish_paths(args_brief: str | None, args_full: str | None, publis
         return (derive(path, False), path) if 'full' in os.path.basename(path) else (path, derive(path, True))
     return (os.path.join(draft_dir, f'daily-review-brief-draft-{date_str}.md'), os.path.join(draft_dir, f'daily-review-full-draft-{date_str}.md'))
 
-def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, date_str: str | None=None, env: dict[str, str] | None=None, dry_run: bool=False, now_cst: dt.datetime | None=None, archive_dir: str=ARCHIVE_DIR, ledger_json: str | None=None, session_id: str='') -> dict[str, Any]:
+def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, date_str: str | None=None, env: dict[str, str] | None=None, dry_run: bool=False, now_cst: dt.datetime | None=None, archive_dir: str=ARCHIVE_DIR, ledger_json: str | None=None) -> dict[str, Any]:
     env = env if env is not None else build_cron_env(strip_session_id=True); now = now_cst or dt.datetime.now(tz=CST); now = now.replace(tzinfo=CST) if now.tzinfo is None else now.astimezone(CST); timestamp = now.strftime('%Y-%m-%d %H:%M:%S')
 
     def err_summary(status: str, code: int, errors: list[str], date: str='') -> dict[str, Any]:
@@ -1515,11 +1515,11 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
             return
         markers_written[kind] = message_id; full_archive_text = full_archive_text.rstrip('\n') + f'\n<!-- stage1-delivery {kind} {message_id} -->\n'; _write_text_atomic(arch_full, full_archive_text)
 
-    def deliver(kind: str, to: str, subject: str, body: str) -> None:
+    def deliver(kind: str, to: str, subject: str, body: str, new_chat: bool=False) -> None:
         nonlocal delivery_error
         if existing_markers.get(kind):
-            summary['sends'].append({'kind': kind, 'to': to, 'ok': True, 'deduped': True, 'messageId': existing_markers[kind], 'detail': f'deduped marker messageId={existing_markers[kind]}'}); return
-        meta: dict[str, Any] = {}; (ok, detail) = send_handoff(orca_bin, to, subject, body, new_chat=False, env=env, meta=meta); summary['sends'].append({'kind': kind, 'to': to, 'ok': ok, 'deduped': False, 'detail': detail, 'messageId': meta.get('messageId', ''), 'attempts': meta.get('attempts', [])})
+            summary['sends'].append({'kind': kind, 'to': to, 'ok': True, 'deduped': True, 'newChat': bool(new_chat), 'messageId': existing_markers[kind], 'detail': f'deduped marker messageId={existing_markers[kind]}'}); return
+        meta: dict[str, Any] = {}; (ok, detail) = send_handoff(orca_bin, to, subject, body, new_chat=new_chat, env=env, meta=meta); summary['sends'].append({'kind': kind, 'to': to, 'ok': ok, 'deduped': False, 'newChat': bool(new_chat), 'detail': detail, 'messageId': meta.get('messageId', ''), 'attempts': meta.get('attempts', [])})
         if ok:
             summary['sendCount'] += 1
             try:
@@ -1528,8 +1528,8 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
                 delivery_error = True; summary['errors'].append(f'{kind}_marker_write_failed: {exc}')
         else:
             delivery_error = True; summary['errors'].append(f'{kind}_send_failed: {detail}')
-    eff_session = session_id or os.environ.get('ORCA_DAILY_REVIEW_SESSION_ID') or os.environ.get('ORCA_AGENT_SESSION_ID') or os.environ.get('ORCA_SESSION_ID') or ''; entry_hint = f'后台 reasoning-model:high 会话入口 chat:{eff_session}（Automations → 每日全天 Token 效率与团队分工复盘最新 run）' if eff_session else '后台 reasoning-model:high 会话（Automations → 每日全天 Token 效率与团队分工复盘最新 run）'
-    deliver('home', f'bot:{UTILITY_BOT}', f'{date_str} 每日复盘已出 [review:none]', f'{date_str} 每日复盘已发布：{arch_brief}（完整证据：{arch_full}）；{entry_hint}，可直接点进续聊。')
+    brief_tail = f"\n\n---\n> 完整证据归档：`{arch_full}`\n> [系统投递：本场每日复盘主报已由后台独立出稿并过六门禁；接收子对话首轮仅输出 NO_REPLY 静默呈现。Owner 后续追问、讨论或拍板 B 类方案时全工具正常响应。]"
+    deliver('home', f'bot:{UTILITY_BOT}', f'{date_str} 每日复盘晨报', brief_out.rstrip() + brief_tail, new_chat=True)
     if escalation_required:
         deliver('escalation', 'bot:Planner', f'{date_str} 每日复盘红灯升级（联合复核根因）', f"{date_str} 每日复盘触发升级（{REPEAT_MARK}）：degraded={degraded} ({'; '.join(degraded_reasons) or 'none'})；repeated={', '.join(sorted(repeated_ids)) or 'none'}；主报：{arch_brief}；完整证据：{arch_full}。请联合复核根因并确认 A/B 类整改（不建第二本台账，复用唯一改进台账/历史报告）。")
     if delivery_error:
@@ -1624,7 +1624,7 @@ def main() -> int:
         sys.stderr.write('--live cannot be combined with --draft/--publish\n'); return 2
     if args.date and (not DATE_RE.match(args.date)):
         sys.stderr.write(f'invalid --date: {args.date!r}\n'); return 2
-    session_id = os.environ.get('ORCA_DAILY_REVIEW_SESSION_ID') or os.environ.get('ORCA_AGENT_SESSION_ID') or os.environ.get('ORCA_SESSION_ID') or ''; env = build_cron_env(strip_session_id=True); is_publish = args.publish is not None; lock_fp = None
+    env = build_cron_env(strip_session_id=True); is_publish = args.publish is not None; lock_fp = None
     if not args.draft:
         lock_path = (args.publish_lock_file or ((args.lock_file + '.publish') if args.lock_file != DEFAULT_LOCK_FILE else DEFAULT_PUBLISH_LOCK_FILE)) if is_publish else args.lock_file
         os.makedirs(os.path.dirname(lock_path) or '/tmp', exist_ok=True); lock_fp = open(lock_path, 'a+', encoding='utf-8')
@@ -1654,7 +1654,7 @@ def main() -> int:
                     except ValueError as exc:
                         summary = {'timestamp': now_cst.strftime('%Y-%m-%d %H:%M:%S'), 'mode': 'publish', 'date': date_for_paths, 'ok': False, 'exitCode': 2, 'status': 'invalid_path', 'errors': [str(exc)], 'sends': [], 'sendCount': 0, 'published': False, 'gates': []}; code = 2
                     else:
-                        summary = execute_publish(brief_path=bp, full_path=fp, date_str=args.date, env=env, dry_run=bool(args.dry_run), now_cst=now_cst, archive_dir=ARCHIVE_DIR, session_id=session_id); code = int(summary.get('exitCode', 0 if summary.get('ok') else 1))
+                        summary = execute_publish(brief_path=bp, full_path=fp, date_str=args.date, env=env, dry_run=bool(args.dry_run), now_cst=now_cst, archive_dir=ARCHIVE_DIR); code = int(summary.get('exitCode', 0 if summary.get('ok') else 1))
             else:
                 summary = execute_stage1(live=bool(args.live), env=env, date_str=args.date, now_cst=now_cst); code = 0 if summary['ok'] else 1
         except Exception as exc:
