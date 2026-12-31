@@ -816,6 +816,106 @@ def _strip_prompt_preambles(prompt: str) -> str:
     return _strip_orca_preambles(text)
 
 
+_NEEDS_YOU_MAX_ITEMS = 5
+_NEEDS_YOU_TITLE_MAX = 36
+
+
+def _is_owner_direct_prompt(prompt: str) -> bool:
+    raw = (prompt or "").strip()
+    if not raw or _CONT_RE.match(raw) or raw.startswith(_META_PREFIXES) or _WORKER_PREAMBLE in raw:
+        return False
+    stripped = _strip_prompt_preambles(raw)
+    if not stripped or stripped.startswith(_META_PREFIXES) or _WORKER_PREAMBLE in stripped:
+        return False
+    if _FROM_HEAD_RE.match(stripped) or stripped.startswith(("──── From:", "---- From:")):
+        return False
+    if _chat_BRIDGE_HEAD_RE.match(stripped) or "<<<chat_MESSAGE_BEGIN" in stripped:
+        return False
+    if "ORCA:SIDE-CHAT" in stripped or "[自动换新]" in stripped:
+        return False
+    if stripped.startswith(("[Orca", "<task-notification>")):
+        return False
+    return True
+
+
+def _owner_bot_id(bot_dir: str) -> str:
+    if not bot_dir:
+        return ""
+    key = ("owner_bot_id", bot_dir)
+    if key in _IDENTITY_CACHE:
+        return _IDENTITY_CACHE[key]
+    bot_id = ""
+    try:
+        with open(os.path.join(bot_dir, "bot.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            bot_id = str(data.get("id") or "").strip()
+    except Exception:
+        bot_id = ""
+    _IDENTITY_CACHE[key] = bot_id
+    return bot_id
+
+
+def _needs_you_items_for_session(sid: str, bot_dir: str) -> list[tuple[object, object]]:
+    db = os.environ.get("ORCA_BOT_ITEMS_DB") or os.path.join(_orca_root(), "bot-items.sqlite")
+    if not db or not os.path.isfile(db):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+        try:
+            owner_id = _owner_bot_id(bot_dir)
+            if owner_id:
+                rows = conn.execute(
+                    "SELECT uid, number, title, chat_id FROM items "
+                    "WHERE owner_bot_id = ? AND status = 'needs_you' "
+                    "ORDER BY last_activity_at DESC LIMIT 20",
+                    (owner_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT uid, number, title, chat_id FROM items "
+                    "WHERE status = 'needs_you' ORDER BY last_activity_at DESC LIMIT 20"
+                ).fetchall()
+            if not rows:
+                return []
+            sid_l = sid.lower()
+            matched: list[tuple[object, object]] = []
+            for uid, number, title, chat_id in rows:
+                if str(chat_id or "").strip().lower() == sid_l:
+                    matched.append((number, title))
+                    continue
+                hit = conn.execute(
+                    "SELECT json_extract(actor, '$.chatId') FROM item_events "
+                    "WHERE item_uid = ? AND kind = 'status' AND json_extract(data, '$.to') = 'needs_you' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (uid,),
+                ).fetchone()
+                if hit and str(hit[0] or "").strip().lower() == sid_l:
+                    matched.append((number, title))
+            return matched
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
+def _needs_you_guard_message(items: list[tuple[object, object]]) -> tuple[str, str]:
+    shown: list[str] = []
+    ids: list[str] = []
+    for number, title in items[:_NEEDS_YOU_MAX_ITEMS]:
+        text = " ".join(str(title or "").split())
+        if len(text) > _NEEDS_YOU_TITLE_MAX:
+            text = text[:_NEEDS_YOU_TITLE_MAX]
+        shown.append(f"#{number} {text}" if text else f"#{number}")
+        ids.append(str(number))
+    msg = (
+        "[needs-you-guard] 当前对话存在未销账 Needs you 事项（" + "；".join(shown) + "）："
+        "若 Owner 本轮已在聊天框拍板，严禁只写评论不销卡；因 CLI 禁 `needs-you` 直跳 `waiting`，"
+        "须先 `orca bot item set <id> --status in-progress` 销卡再切 `waiting`/`done`。"
+    )
+    return msg, "needs_you:" + ",".join(ids)
+
+
 def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple[str | None, str]:
     """One-shot consume memory/last-home-tail.md for the new Home session."""
     tail_path = os.path.join(bot_dir, "memory", "last-home-tail.md")
@@ -886,10 +986,7 @@ def main() -> int:
         is_compact_start = event == "SessionStart" and source == "compact"
 
         transcript_path = str(payload.get("transcript_path") or "").strip()
-        bot_dir = _home_bot_dir()
-        is_home = bool(bot_dir)
-        if not is_home:
-            _, bot_dir, _ = _session_identity()
+        is_home, bot_dir, role = _session_identity()
         skip_above = (0 if is_compact_start else HOME_SIZE_BYTES) if is_home else (WORKER_SIZE_BYTES if event == "UserPromptSubmit" else None)
         size_bytes, compacts, calls = _transcript_stats(transcript_path, skip_scan_above=skip_above)
 
@@ -916,6 +1013,18 @@ def main() -> int:
             if hits:
                 msg = (f"{msg}\n\n" if msg else "") + _perf_hint(hits)
                 _tel("skill_route_inject", ",".join(hits), skills=hits)
+        sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
+        if (
+            event == "UserPromptSubmit"
+            and role in ("home", "bot_subchat")
+            and sid
+            and _is_owner_direct_prompt(prompt if isinstance(prompt, str) else "")
+        ):
+            ny_items = _needs_you_items_for_session(sid, bot_dir)
+            if ny_items:
+                ny_msg, ny_detail = _needs_you_guard_message(ny_items)
+                msg = f"{msg}\n\n{ny_msg}" if msg else ny_msg
+                detail = f"{detail}|{ny_detail}" if detail else ny_detail
         if not msg:
             print("{}")
             return 0
