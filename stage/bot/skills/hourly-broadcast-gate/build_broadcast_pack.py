@@ -184,6 +184,12 @@ def _cst_day_start_ms(now_ms: int) -> int:
     return int(dt.datetime.fromtimestamp(now_ms / 1000.0, TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
 
 
+def _cst_yesterday_2150_ms(now_ms: int) -> int:
+    now_local = dt.datetime.fromtimestamp(now_ms / 1000.0, TZ)
+    today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int((today_start - dt.timedelta(days=1) + dt.timedelta(hours=21, minutes=50)).timestamp() * 1000)
+
+
 def _merged_ts_ms(r: dict[str, Any]) -> int:
     return (_iso_ms(r.get("merged_at")) or 0) or (_iso_ms(r.get("updated_at")) or 0)
 
@@ -299,8 +305,8 @@ def _fetch_items(db_path: str, now_ms: int, names: dict[str, str], anomalies: li
             dict(r)
             for r in con.execute(
                 "SELECT number,owner_bot_id,status,title,closed_at FROM items "
-                "WHERE status='done' AND closed_at>=? ORDER BY closed_at DESC LIMIT 20",
-                (_cst_day_start_ms(now_ms),),
+                "WHERE status='done' AND closed_at>=? ORDER BY closed_at DESC LIMIT 40",
+                (_cst_yesterday_2150_ms(now_ms),),
             )
         ]
         ev_ids = [r[k] for r in active for k in ("wait_event", "question_event") if r[k]]
@@ -405,7 +411,12 @@ def _fetch_items(db_path: str, now_ms: int, names: dict[str, str], anomalies: li
             }
         )
     done_list = [
-        {"num": r["number"], "bot": names.get(r["owner_bot_id"], "?"), "title": _sanitize_human_text(r["title"] or "")}
+        {
+            "num": r["number"],
+            "bot": names.get(r["owner_bot_id"], "?"),
+            "title": _sanitize_human_text(r["title"] or ""),
+            "closed_at_ms": _ts_ms(r["closed_at"]),
+        }
         for r in closed
     ]
     return items, done_list
@@ -531,10 +542,11 @@ def _fetch_from_ledger(ledger_db: str, now_ms: int, max_age_s: float = LEDGER_MA
         con.row_factory = sqlite3.Row
         open_rows = [dict(r) for r in con.execute("SELECT * FROM mrs WHERE state='open'")]
         today_start_ms = _cst_day_start_ms(now_ms)
+        yesterday_2150_ms = _cst_yesterday_2150_ms(now_ms)
         merged_rows = []
         for r in con.execute("SELECT * FROM mrs WHERE state='merged'"):
             d = dict(r)
-            if _merged_ts_ms(d) >= today_start_ms:
+            if _merged_ts_ms(d) >= yesterday_2150_ms:
                 merged_rows.append(d)
         meta_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(item_meta)")}
         meta_defaults = {
@@ -564,7 +576,8 @@ def _fetch_from_ledger(ledger_db: str, now_ms: int, max_age_s: float = LEDGER_MA
         }
         tables = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         broadcast_seen: dict[str, dict[str, Any]] = {}
-        if "broadcast_seen" in tables:
+        broadcast_seen_loaded = "broadcast_seen" in tables
+        if broadcast_seen_loaded:
             for r in con.execute("SELECT * FROM broadcast_seen"):
                 d = dict(r)
                 broadcast_seen[str(d.get("entity_key") or "")] = d
@@ -595,6 +608,7 @@ def _fetch_from_ledger(ledger_db: str, now_ms: int, max_age_s: float = LEDGER_MA
         "merged_rows": merged_rows,
         "item_meta": item_meta,
         "broadcast_seen": broadcast_seen,
+        "broadcast_seen_loaded": broadcast_seen_loaded,
         "latest_shown_at": latest_shown_at,
         "ledger_age_m": max(0, int(round(age_s / 60.0))),
         "unique_open_iids": unique_open_iids,
@@ -812,13 +826,77 @@ def _extract_wait_mrs(item: dict[str, Any], repo_list: list[str], unique_open_ii
     return []
 
 
-def _classify_fallback_item(title: str, override: str = "") -> tuple[str, str]:
+def _classify_fallback_item(title: str, override: str = "", bot: str = "", repo_context: set[str] | None = None) -> tuple[str, str]:
     if MR_LEDGER is not None and hasattr(MR_LEDGER, "_classify_item"):
+        ctx = set(repo_context or ())
         try:
-            return MR_LEDGER._classify_item(title, "", override, set())
+            return MR_LEDGER._classify_item(title, "", override, ctx, bot=bot)
+        except TypeError:
+            # Backward compatible with an older mr_ledger module lacking the bot parameter.
+            try:
+                return MR_LEDGER._classify_item(title, "", override, ctx)
+            except Exception:
+                pass
         except Exception:
             pass
     return "unclassified", "unclassified"
+
+
+def _fallback_item_repo_context(
+    title: str,
+    linked: list[str],
+    repo_list: list[str],
+    open_repo_by_key: dict[str, str],
+    *,
+    refs: str = "",
+    wait_note: str = "",
+    comments: list[str] | None = None,
+    unique_open_iids: dict[Any, str] | None = None,
+    open_iids_by_repo: dict[str, set[int]] | None = None,
+) -> set[str]:
+    ctx: set[str] = set()
+    if MR_LEDGER is not None and hasattr(MR_LEDGER, "_kw_repos"):
+        try:
+            ctx |= set(MR_LEDGER._kw_repos(title or "", repo_list))
+        except Exception:
+            pass
+    mr_keys = list(linked or [])
+    if MR_LEDGER is not None and hasattr(MR_LEDGER, "extract_item_mrs"):
+        try:
+            mr_keys += list(
+                MR_LEDGER.extract_item_mrs(
+                    title or "",
+                    refs or "",
+                    wait_note or "",
+                    repo_list,
+                    unique_open_iids=unique_open_iids or {},
+                    open_iids_by_repo=open_iids_by_repo or {},
+                    comments=comments or [],
+                )
+            )
+        except Exception:
+            pass
+    # Explicit repository links stay valid even when the snapshot's open-MR set is stale
+    # or the linked MR is already closed; reuse mr_ledger's explicit-repo parser so bare
+    # numbers without a repository still never guess a repo.
+    if MR_LEDGER is not None and hasattr(MR_LEDGER, "_explicit_repos") and hasattr(MR_LEDGER, "_repo_alias_map"):
+        try:
+            mr_text = " ".join(
+                x for x in ([title or "", refs or "", wait_note or ""] + [c or "" for c in (comments or [])]) if x
+            )
+            aliases = MR_LEDGER._repo_alias_map(repo_list)
+            ctx |= set(MR_LEDGER._explicit_repos(mr_text, aliases))
+        except Exception:
+            pass
+    for key in mr_keys:
+        if not isinstance(key, str) or "#" not in key:
+            continue
+        rp = key.rsplit("#", 1)[0]
+        if rp in repo_list:
+            ctx.add(rp)
+        elif key in open_repo_by_key:
+            ctx.add(open_repo_by_key[key])
+    return ctx
 
 
 def _classify_fallback_mr(row: dict[str, Any]) -> tuple[str, str]:
@@ -888,6 +966,71 @@ def _entity_key_mr(row: dict[str, Any]) -> str:
 
 def _entity_key_item(item: dict[str, Any]) -> str:
     return "item:" + str(item.get("num"))
+
+
+def _entity_key_done_item(num: Any) -> str:
+    return "done_item:" + str(num)
+
+
+def _entity_key_merged_mr(row: dict[str, Any]) -> str:
+    return "merged_mr:" + str(row.get("repo") or "") + "#" + str(row.get("iid") or row.get("num"))
+
+
+def _done_entry(d: dict[str, Any]) -> dict[str, str]:
+    return {
+        "entity_key": _entity_key_done_item(d.get("num")),
+        "entity_kind": "done_item",
+        "section": "done",
+        "fingerprint": "done:" + str(int(d.get("closed_at_ms") or 0)),
+    }
+
+
+def _merged_entry(r: dict[str, Any]) -> dict[str, str]:
+    return {
+        "entity_key": _entity_key_merged_mr(r),
+        "entity_kind": "merged_mr",
+        "section": "done",
+        "fingerprint": "merged:" + str(_merged_ts_ms(r)),
+    }
+
+
+def _seen_shown_count(seen: dict[str, Any], key: str) -> int:
+    row = seen.get(key)
+    if not isinstance(row, dict):
+        return 0
+    try:
+        return int(row.get("shown_count") or 0)
+    except Exception:
+        return 0
+
+
+def _select_done_rows(
+    done_24h: list[dict[str, Any]],
+    merged_rows: list[dict[str, Any]],
+    broadcast_seen: dict[str, Any],
+    now_ms: int,
+    allow_yesterday: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filter today's merged/done rows plus one-shot unshown carryover from yesterday 21:50 CST."""
+    today_start_ms = _cst_day_start_ms(now_ms)
+    yesterday_2150_ms = _cst_yesterday_2150_ms(now_ms)
+
+    def _keep(ts_ms: int, key: str) -> bool:
+        if ts_ms >= today_start_ms:
+            return True
+        if not allow_yesterday or ts_ms < yesterday_2150_ms:
+            return False
+        return _seen_shown_count(broadcast_seen, key) == 0
+
+    done_kept = [
+        d for d in done_24h
+        if _keep(int(d.get("closed_at_ms") or 0), _entity_key_done_item(d.get("num")))
+    ]
+    merged_kept = [
+        r for r in merged_rows
+        if _keep(_merged_ts_ms(r), _entity_key_merged_mr(r))
+    ]
+    return done_kept, merged_kept
 
 
 def _is_torch_repo(repo: str) -> bool:
@@ -1115,6 +1258,29 @@ def _prepare(
 
     items: list[dict[str, Any]] = []
     items_by_mr: dict[str, list[dict[str, Any]]] = {}
+    open_repo_by_key: dict[str, str] = {}
+    for r in open_rows:
+        rp = str(r.get("repo") or "")
+        if rp:
+            open_repo_by_key[rp + "#" + str(r.get("iid") or "")] = rp
+    fb_open_iids_by_repo = open_iids_by_repo
+    fb_unique_open_iids = unique_open_iids
+    if not fb_open_iids_by_repo and open_rows:
+        derived_open: dict[str, set[int]] = {}
+        iid_repos: dict[int, set[str]] = {}
+        for r in open_rows:
+            rp = str(r.get("repo") or "")
+            try:
+                iid = int(r.get("iid") or 0)
+            except Exception:
+                continue
+            if not rp or iid <= 0:
+                continue
+            derived_open.setdefault(rp, set()).add(iid)
+            if rp in repo_list:
+                iid_repos.setdefault(iid, set()).add(rp)
+        fb_open_iids_by_repo = derived_open
+        fb_unique_open_iids = {iid: next(iter(s)) for iid, s in iid_repos.items() if len(s) == 1}
     for it in items_raw:
         iid = int(it["num"])
         meta = item_meta.get(iid) or {}
@@ -1129,7 +1295,29 @@ def _prepare(
         track = str(meta.get("track") or "").strip()
         track_source = str(meta.get("track_source") or "").strip()
         if not track:
-            track, track_source = _classify_fallback_item(it.get("title_raw") or "", str(meta.get("track_override") or ""))
+            fb_title = str(it.get("title_raw") or meta.get("title") or "")
+            fb_comments = [
+                str(e.get("text") or "")
+                for e in (it.get("recent_events") or [])
+                if isinstance(e, dict) and e.get("text")
+            ]
+            fb_ctx = _fallback_item_repo_context(
+                fb_title,
+                linked,
+                repo_list,
+                open_repo_by_key,
+                refs=str(it.get("refs") or ""),
+                wait_note=str(it.get("wait_note") or ""),
+                comments=fb_comments,
+                unique_open_iids=fb_unique_open_iids,
+                open_iids_by_repo=fb_open_iids_by_repo,
+            )
+            track, track_source = _classify_fallback_item(
+                fb_title,
+                str(meta.get("track_override") or ""),
+                bot=str(it.get("bot") or ""),
+                repo_context=fb_ctx,
+            )
         wait_tag = _parse_wait_tag(it.get("wait_note") or "")
         wait_kind = str(meta.get("wait_kind") or wait_tag.get("kind") or "")
         wait_until = str(meta.get("wait_until") or wait_tag.get("until") or "")
@@ -2236,18 +2424,23 @@ def build_pack(
         improve_lines.append((ln, []))
 
     done_lines: list[tuple[str, list[dict[str, str]]]] = []
-    merged_rows = data.get("merged_rows") or []
-    if merged_rows or done_24h:
+    broadcast_seen = data.get("broadcast_seen") or {}
+    allow_yesterday = mr_source == "ledger" and bool(data.get("broadcast_seen_loaded"))
+    done_kept, merged_kept = _select_done_rows(
+        done_24h, data.get("merged_rows") or [], broadcast_seen, now_ms, allow_yesterday
+    )
+    if merged_kept or done_kept:
         done_lines.append(("## 今日合入与结案", []))
-        if merged_rows:
+        if merged_kept:
+            ordered_merged = sorted(merged_kept, key=_merged_ts_ms, reverse=True)
             pieces = []
-            for r in sorted(merged_rows, key=_merged_ts_ms, reverse=True):
+            for r in ordered_merged:
                 code = REPO_TO_SPEC.get(str(r.get("repo") or ""), ("?", None))[0]
                 pieces.append(code + "!" + str(r.get("iid")) + " " + _bclip(r.get("title"), 4096))
-            done_lines.append(("- 合入MR: " + "；".join(pieces), []))
-        if done_24h:
-            pieces = [_bclip(d["title"], 4096) for d in done_24h]
-            done_lines.append(("- 结案事项: " + "；".join(pieces), []))
+            done_lines.append(("- 合入MR: " + "；".join(pieces), [_merged_entry(r) for r in ordered_merged]))
+        if done_kept:
+            pieces = [_bclip(d["title"], 4096) for d in done_kept]
+            done_lines.append(("- 结案事项: " + "；".join(pieces), [_done_entry(d) for d in done_kept]))
 
     fixed_blocks = header_lines + health_lines + pinned_lines + improve_lines
     all_entity_keys = {_entity_key_mr(r) for r in rows} | {_entity_key_item(it) for it in items}
@@ -2422,9 +2615,9 @@ def build_pack(
         "full_overview": full_overview,
         "open_mrs": len(rows),
         "ancient_torch": len(ctx["ancient"]),
-        "merged_24h": len(merged_rows),
-        "merged_today": len(merged_rows),
-        "done_today": len(done_24h),
+        "merged_24h": len(merged_kept),
+        "merged_today": len(merged_kept),
+        "done_today": len(done_kept),
         "active_items": len(items),
         "needs_you": pin_meta["needs_you"],
         "pinned_individual": pin_meta["pinned_individual"],
