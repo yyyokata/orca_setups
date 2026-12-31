@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import socket
@@ -49,7 +50,7 @@ def find_entry(plan: dict, cid: str):
 
 def classify(chats, *, items=None, working=None, person=None, automation=None,
              targeted=None, bot_initiated=None, human=None, broadcast_state_chat_id="",
-             self_session_id="", bot="utility", time_scale=1.0):
+             self_session_id="", bot="utility", time_scale=1.0, blocked=None, gate_ok=True):
     items = items or []
     return cc.classify_bot_chats(
         bot,
@@ -65,6 +66,8 @@ def classify(chats, *, items=None, working=None, person=None, automation=None,
         broadcast_state_chat_id=broadcast_state_chat_id,
         bot_initiated_chat_ids=bot_initiated or set(),
         human_participated_chat_ids=human or set(),
+        long_wait_archive_blocked_ids=blocked,
+        long_wait_archive_gate_ok=gate_ok,
         time_scale=time_scale,
     )
 
@@ -176,7 +179,7 @@ class HelperRulesTests(unittest.TestCase):
             ("utility", {"id": "c-periodic", "title": "每日全天效率与质量复盘 run 7"}, set(), {"c-periodic"}, {"c-periodic"}, False),
             ("lead", {"id": "c-non-owner", "title": "帮我一下"}, set(), {"c-non-owner"}, {"c-non-owner"}, False),
             # Item 413: bridge-title chats with real bridge-sender human journal evidence
-            # relax the non-OWNER_BOTS early return to the 6h Owner rule.
+            # relax the non-OWNER_BOTS early return to the 1h Owner rule.
             ("惊舟", {"id": "c-jz-bridge-human", "title": "fei" + "shu-bridge: project-a team group"}, set(), set(), {"c-jz-bridge-human"}, True),
             ("惊舟", {"id": "c-jz-bridge-upper", "title": " FEI" + "SHU-BRIDGE: CoWork "}, set(), set(), {"c-jz-bridge-upper"}, True),
             ("惊舟", {"id": "c-jz-bridge-person", "title": "fei" + "shu-bridge: x"}, {"c-jz-bridge-person"}, set(), set(), True),
@@ -242,7 +245,7 @@ class ClassifyRulesTests(unittest.TestCase):
                 self.assertEqual(got_bucket, bucket)
                 self.assertEqual(entry.get("rule") or entry.get("reason"), expected)
 
-    def test_untitled_2h_boundary_and_owner_6h(self):
+    def test_untitled_2h_boundary_and_owner_1h(self):
         cases = [
             ("", 2 * HOUR - 1, {}, "kept", "untitled_under_2h"),
             ("(untitled)", 2 * HOUR, {}, "candidates", "rule2_untitled_idle_2h"),
@@ -265,10 +268,10 @@ class ClassifyRulesTests(unittest.TestCase):
         bucket, entry = find_entry(plan, "c-work")
         self.assertEqual((bucket, entry["reason"]), ("protected", "working"))
 
-        # Owner participation keeps the 6h rule instead of the 2h untitled rule.
+        # Owner participation keeps the 1h rule instead of the 2h untitled rule.
         for age, bucket, expected in [
-            (3 * HOUR, "protected", "owner_participated_under_6h"),
-            (6 * HOUR, "candidates", "rule3_owner_chat_idle_6h"),
+            (30 * MIN, "protected", "owner_participated_under_1h"),
+            (1 * HOUR, "candidates", "rule3_owner_chat_idle_1h"),
         ]:
             with self.subTest(owner_person_age=age):
                 plan = classify([mk_chat("c-owner", "(untitled)", age)], person={"c-owner"})
@@ -277,9 +280,9 @@ class ClassifyRulesTests(unittest.TestCase):
                 self.assertEqual(entry.get("rule") or entry.get("reason"), expected)
 
         # Prose lastAsked still counts as owner evidence on untitled chats.
-        plan = classify([mk_chat("c-prose", "(untitled)", 3 * HOUR, lastAsked="帮我看看这个")])
+        plan = classify([mk_chat("c-prose", "(untitled)", 30 * MIN, lastAsked="帮我看看这个")])
         bucket, entry = find_entry(plan, "c-prose")
-        self.assertEqual((bucket, entry["reason"]), ("protected", "owner_participated_under_6h"))
+        self.assertEqual((bucket, entry["reason"]), ("protected", "owner_participated_under_1h"))
 
     def test_existing_protections_unchanged(self):
         item = {"number": 42, "title": "开放条目", "status": "open", "chat": {"id": "c-item", "kind": "sub"}}
@@ -290,7 +293,7 @@ class ClassifyRulesTests(unittest.TestCase):
             ("c-active", mk_chat("c-active", "orca:background-tasks: x", 4 * MIN), {}, {}, {}, {}, {}, "", "active_under_5m"),
             ("c-auto", mk_chat("c-auto", "orca:background-tasks: x", 3 * HOUR), {}, {}, {}, {"c-auto"}, {}, "", "automation_target"),
             ("c-item", mk_chat("c-item", "orca:background-tasks: x", 3 * HOUR), {}, {}, {}, {}, {}, "", "open_item_direct_chat"),
-            ("c-owner", mk_chat("c-owner", "帮我看下", 3 * HOUR), {"c-owner"}, {}, {}, {}, {}, "", "owner_participated_under_6h"),
+            ("c-owner", mk_chat("c-owner", "帮我看下", 30 * MIN), {"c-owner"}, {}, {}, {}, {}, "", "owner_participated_under_1h"),
             ("c-bcast", mk_chat("c-bcast", "orca:background-tasks: x", 3 * HOUR), {}, {}, {}, {}, {}, "c-bcast", "latest_broadcast_state"),
         ]
         for cid, chat, person, working, automation, targeted, human, bcast, expected in cases:
@@ -309,16 +312,16 @@ class ClassifyRulesTests(unittest.TestCase):
                 self.assertEqual(bucket, "protected")
                 self.assertIn(expected, entry["reason"])
 
-    def test_jingzhou_bridge_chat_owner_6h_protection_and_reclaim(self):
+    def test_jingzhou_bridge_chat_owner_1h_protection_and_reclaim(self):
         title = "fei" + "shu-bridge: project-a team group"
         cases = [
-            ("c-jz-fresh", title, 5 * HOUR + 59 * MIN, {"c-jz-fresh"}, "protected", "owner_participated_under_6h"),
-            ("c-jz-just-under", title, 6 * HOUR - 1, {"c-jz-just-under"}, "protected", "owner_participated_under_6h"),
-            ("c-jz-at-6h", title, 6 * HOUR, {"c-jz-at-6h"}, "candidates", "rule3_owner_chat_idle_6h"),
-            ("c-jz-over-6h", title, 7 * HOUR, {"c-jz-over-6h"}, "candidates", "rule3_owner_chat_idle_6h"),
-            ("c-jz-upper", "FEI" + "SHU-BRIDGE: CoWork", 6 * HOUR, {"c-jz-upper"}, "candidates", "rule3_owner_chat_idle_6h"),
-            ("c-jz-no-human", title, 6 * HOUR, set(), "kept", "under_24h"),
-            ("c-jz-nonbridge", "普通项目群", 6 * HOUR, {"c-jz-nonbridge"}, "kept", "under_24h"),
+            ("c-jz-fresh", title, 59 * MIN, {"c-jz-fresh"}, "protected", "owner_participated_under_1h"),
+            ("c-jz-just-under", title, 1 * HOUR - 1, {"c-jz-just-under"}, "protected", "owner_participated_under_1h"),
+            ("c-jz-at-1h", title, 1 * HOUR, {"c-jz-at-1h"}, "candidates", "rule3_owner_chat_idle_1h"),
+            ("c-jz-over-1h", title, 7 * HOUR, {"c-jz-over-1h"}, "candidates", "rule3_owner_chat_idle_1h"),
+            ("c-jz-upper", "FEI" + "SHU-BRIDGE: CoWork", 1 * HOUR, {"c-jz-upper"}, "candidates", "rule3_owner_chat_idle_1h"),
+            ("c-jz-no-human", title, 1 * HOUR, set(), "kept", "under_24h"),
+            ("c-jz-nonbridge", "普通项目群", 1 * HOUR, {"c-jz-nonbridge"}, "kept", "under_24h"),
         ]
         for cid, chat_title, age, human, bucket, expected in cases:
             with self.subTest(cid=cid):
@@ -332,12 +335,12 @@ class ClassifyRulesTests(unittest.TestCase):
                 self.assertEqual(entry.get("rule") or entry.get("reason"), expected)
 
         owner_cases = [
-            ("utility", "c-u-fresh", title, 3 * HOUR, {"c-u-fresh"}, {}, "protected", "owner_participated_under_6h"),
-            ("utility", "c-u-old", title, 6 * HOUR, {"c-u-old"}, {}, "candidates", "rule3_owner_chat_idle_6h"),
+            ("utility", "c-u-fresh", title, 30 * MIN, {"c-u-fresh"}, {}, "protected", "owner_participated_under_1h"),
+            ("utility", "c-u-old", title, 1 * HOUR, {"c-u-old"}, {}, "candidates", "rule3_owner_chat_idle_1h"),
             ("utility", "c-u-no-human", title, 3 * HOUR, set(), {}, "kept", "under_24h"),
-            ("utility", "c-u-prose", title, 3 * HOUR, set(), {"lastAsked": "帮我看下"}, "protected", "owner_participated_under_6h"),
-            ("planner", "c-p-human", title, 3 * HOUR, {"c-p-human"}, {}, "protected", "owner_participated_under_6h"),
-            ("planner", "c-p-old", title, 6 * HOUR, {"c-p-old"}, {}, "candidates", "rule3_owner_chat_idle_6h"),
+            ("utility", "c-u-prose", title, 30 * MIN, set(), {"lastAsked": "帮我看下"}, "protected", "owner_participated_under_1h"),
+            ("planner", "c-p-human", title, 30 * MIN, {"c-p-human"}, {}, "protected", "owner_participated_under_1h"),
+            ("planner", "c-p-old", title, 1 * HOUR, {"c-p-old"}, {}, "candidates", "rule3_owner_chat_idle_1h"),
         ]
         for bot, cid, chat_title, age, human, extra, bucket, expected in owner_cases:
             with self.subTest(bot=bot, cid=cid):
@@ -443,6 +446,71 @@ class ClassifyRulesTests(unittest.TestCase):
         self.assertEqual(blk_closed["replyableOwners"], [])
         self.assertEqual(blk_closed["fencedClosedReqs"], [])
 
+    def test_plan_a_long_wait_classification_boundaries(self):
+        def it(num, status, cid="c-item", title=None):
+            return {"number": num, "title": title or f"长等事项 {num}", "status": status, "chat": {"id": cid, "kind": "sub"}}
+        wait_item = it(1, "waiting")
+        long_title = "这是一个很长的项目对话标题用于引用"
+        cases = [
+            ("waiting_1h", [mk_chat("c-item", "项目对话", HOUR)], [wait_item], {}, "candidates", "rule4_long_wait_archive_1h"),
+            ("planned_3h", [mk_chat("c-item", "项目对话", 3 * HOUR)], [it(1, "planned")], {}, "candidates", "rule4_long_wait_archive_1h"),
+            ("waiting_59m", [mk_chat("c-item", "项目对话", HOUR - 1)], [wait_item], {}, "protected", "open_item_direct_chat"),
+            ("mixed_working", [mk_chat("c-item", "项目对话", 3 * HOUR)], [wait_item, it(2, "working")], {}, "protected", "open_item_direct_chat"),
+            ("needs_you", [mk_chat("c-item", "项目对话", 3 * HOUR)], [it(1, "needs_you")], {}, "protected", "open_item_direct_chat"),
+            ("in_progress", [mk_chat("c-item", "项目对话", 3 * HOUR)], [it(1, "in_progress")], {}, "protected", "open_item_direct_chat"),
+            ("blocked_worker", [mk_chat("c-item", "项目对话", 3 * HOUR)], [wait_item], {"blocked": {"c-item"}}, "protected", "open_item_direct_chat"),
+            ("gate_failed", [mk_chat("c-item", "项目对话", 3 * HOUR)], [wait_item], {"gate_ok": False}, "protected", "open_item_direct_chat"),
+            ("archive_whitelist", [mk_chat("c-item", "[长等单归档] 静默长等单归档", 3 * HOUR)], [wait_item], {}, "protected", "long_wait_archive_whitelist"),
+            ("other_item_title_ref", [mk_chat("c-item", long_title, 3 * HOUR)], [wait_item, it(2, "waiting", cid="c-other", title=long_title)], {}, "protected", "open_item_title:#2"),
+            ("stale_mr_ref", [mk_chat("c-item", "MR !123 项目对话", 25 * HOUR)], [wait_item, it(2, "waiting", cid="c-other", title="修复 MR !123")], {}, "protected", "open_item_direct_chat"),
+        ]
+        for name, chats, items, kw, bucket, expected in cases:
+            with self.subTest(name=name):
+                plan = classify(chats, items=items, **kw)
+                got_bucket, entry = find_entry(plan, "c-item")
+                self.assertEqual(got_bucket, bucket, entry)
+                self.assertIn(expected, entry.get("rule") or entry.get("reason"))
+        bc_chats = [mk_chat("c-bc-latest", "10:00 全队事务播报", 10 * MIN), mk_chat("c-item", "11:00 全队事务播报", 3 * HOUR, unread=True)]
+        bucket, entry = find_entry(classify(bc_chats, items=[wait_item]), "c-item")
+        self.assertEqual(bucket, "protected")
+        self.assertIn("broadcast_unread", entry["reason"])
+
+    def test_zombie_brec_conversation_target_and_to_bot_name(self):
+        req = {"mf": "orca_session_id:sid-from", "mt": "", "mid": "msg-conv", "mread": 1, "tbi": "bot-util",
+               "brec": json.dumps({"toBotName": "测试员", "conversation": "c-conv"})}
+        snap = base_snapshot(activeBotIds={"bot-util": "测试员"}, liveSessions={"sid-from": 1}, globalOpenSessions={"sid-from": 1}, openReqs=[req])
+        blk = cc.classify_zombie_blocker("c-conv", snap)
+        self.assertEqual(blk["category"], "inbound_open_request_unreplied")
+        self.assertEqual(blk["inboundOpenReqs"][0]["toBotName"], "测试员")
+        self.assertEqual(cc.classify_zombie_blocker("c-other", snap)["category"], "clear")
+        req2 = dict(req, mf="", rf="orca_session_id:sid-from", mid="msg-conv2", brec=json.dumps({"conversation": "orca_session_id:c-conv2"}))
+        snap2 = base_snapshot(liveSessions={"sid-from": 1}, globalOpenSessions={"sid-from": 1}, openReqs=[req2])
+        blk2 = cc.classify_zombie_blocker("c-conv2", snap2); self.assertEqual((blk2["category"], blk2["inboundOpenReqs"][0]["fromSessionId"]), ("inbound_open_request_unreplied", "sid-from"))
+
+    def test_iter_session_ids_and_mail_gate_signature(self):
+        auto = {"enabled": True, "bot": {"chat": {"sessionId": "s-chat"}}, "nested": [{"sessionId": " s-list "}, {"x": 1}]}
+        self.assertEqual(cc._iter_session_ids(auto), {"s-chat", "s-list"})
+        self.assertEqual(cc._iter_session_ids({"sessionId": ""}), set())
+        params = list(inspect.signature(cc._mail_wake_target_gate).parameters)
+        for removed in ("person_ids", "automation_ids", "human_ids", "owner_entries"):
+            self.assertNotIn(removed, params)
+        self.assertIn("time_scale", params)
+
+    def test_relay_eval_archive_gate_and_clear_control(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "journal.db")
+            make_journal_db(db, [])
+            old, new = "c-old", "c-new"
+            snap = base_snapshot(globalOpenSessions={old: 1, new: 1}, activeBotIds={"bot-util": "测试员"})
+            cand = {"bot": "测试员", "old_sid": old, "new_sid": new, "message_id": "m-relay", "created_at": NOW - 10 * MIN, "gate_passed": False}
+            kw = dict(snapshot=snap, working_ids=set(), needs_human_ids=set(), targeted_auto_chat_ids=set(), now_ms=NOW, session_db_path=db)
+            def chats(old_title):
+                return {"测试员": [mk_chat(old, old_title, 6 * MIN), mk_chat(new, "新项目对话", 2 * MIN)]}
+            held = cc._relay_eval([dict(cand)], chats_by_bot=chats("[长等单归档] 静默长等单归档"), **kw)
+            self.assertEqual((held[0]["status"], held[0]["reason"], held[0]["gate_passed"]), ("held", "old_is_archive_chat", False))
+            passed = cc._relay_eval([dict(cand)], chats_by_bot=chats("普通项目对话"), **kw)
+            self.assertEqual((passed[0]["status"], passed[0]["reason"], passed[0]["gate_passed"]), ("close_pending", "", True))
+
 
 class JournalLoaderTests(unittest.TestCase):
     def test_journal_participation_loader(self):
@@ -533,8 +601,7 @@ class SettleAndWakeHelperTests(unittest.TestCase):
             args = dict(
                 target_chat_id="t-ok", target_bot_id="bot-plan", snapshot=snap,
                 allowed_chat_ids=None, bot_chats_map=chats_map, sender_home_chat_id="sender-home",
-                working_ids=set(), targeted_ids=set(), person_ids=set(), automation_ids=set(),
-                human_ids=set(), owner_entries={}, now_ms=NOW, time_scale=1.0,
+                working_ids=set(), targeted_ids=set(), now_ms=NOW, time_scale=1.0,
             )
             args.update(kw)
             return cc._mail_wake_target_gate(**args)
@@ -560,7 +627,7 @@ class SettleAndWakeHelperTests(unittest.TestCase):
             ("open_turn", {"snapshot": base_snapshot(activeBotIds=base_ok, openTurnSessions={"t-ok": 1})}, "wait_recipient_idle", "target_open_turn"),
             ("active_worker", {"snapshot": base_snapshot(activeBotIds=base_ok, contexts={"d1": {"status": "dispatched", "assignee_orca_session_id": "t-ok"}})}, "wait_recipient_idle", "target_active_worker"),
             ("idle_under_2h", {"target_chat_id": "t-fresh"}, "wait_recipient_idle", "target_idle_under_2h"),
-            ("owner_under_6h", {"target_chat_id": "t-owner", "person_ids": {"t-owner"}}, "wait_recipient_idle", "target_owner_participated_under_6h"),
+            ("owner_participated_passes", {"target_chat_id": "t-owner"}, "", ""),
             ("scaled_pass", {"target_chat_id": "t-scaled-pass", "time_scale": 0.1}, "", ""),
             ("scaled_wait", {"target_chat_id": "t-scaled-wait", "time_scale": 0.1}, "wait_recipient_idle", "target_idle_under_2h"),
         ]
@@ -672,7 +739,8 @@ class ExecuteCleanupHarness(unittest.TestCase):
     def run_cleanup(self, chats, *, live=False, snapshot=None, worktrees=None, items=None,
                     wake_responses=None, reply_responses=None, close_status=None,
                     env_extra=None, journal_rows=None, state_obj=None, now=NOW,
-                    only_chats=None, only_phase="chats", time_scale=1.0, bots=None, chats_by_bot=None):
+                    only_chats=None, only_phase="chats", time_scale=1.0, bots=None, chats_by_bot=None,
+                    automations=None, item_pages=None, reassign_fail=None):
         if journal_rows is None:
             journal_rows = []
         if state_obj is not None:
@@ -696,7 +764,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
             if len(cmd) >= 3 and cmd[1] == "worktree" and cmd[2] == "ps":
                 return ok_payload({"worktrees": worktrees})
             if cmd[1:3] == ["automations", "list"]:
-                return ok_payload({"automations": []})
+                return ok_payload({"automations": automations or []})
             if cmd[1:4] == ["bot", "chats", "close"]:
                 ids = cmd[4:cmd.index("--bot")]
                 return ok_payload({"chats": [
@@ -709,7 +777,13 @@ class ExecuteCleanupHarness(unittest.TestCase):
                 if bot == cc._UTILITY_BOT_NAME:
                     return ok_payload({"chats": [{"id": "sender-home", "home": True, "closed": False}]})
                 return ok_payload({"chats": (chats_by_bot or {}).get(bot, chats)})
+            if cmd[1:4] == ["bot", "item", "list"] and item_pages:
+                n = sum(1 for c, _, _ in calls if c[1:4] == ["bot", "item", "list"])
+                pg = item_pages[n - 1] if n <= len(item_pages) else {"items": []}
+                return pg if isinstance(pg, tuple) else ok_payload(pg)
             if cmd[1:3] == ["bot", "item"]:
+                if cmd[1:4] == ["bot", "item", "reassign"] and reassign_fail:
+                    return reassign_fail
                 return ok_payload({"items": items})
             if cmd[1:3] == ["bot", "list"]:
                 return ok_payload({"bots": [{"name": b} for b in bots]})
@@ -1388,7 +1462,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         finally:
             sock.close()
 
-    def test_live_jingzhou_bridge_chat_6h_protection_and_reclaim(self):
+    def test_live_jingzhou_bridge_chat_1h_protection_and_reclaim(self):
         bridge_body = {
             "from": {"kind": "agent", "senders": [{"name": "fei" + "shu-bridge"}]},
             "blocks": [{"text": "CoWork message"}],
@@ -1396,10 +1470,10 @@ class ExecuteCleanupHarness(unittest.TestCase):
         human_body = {"typedBy": {"by": "device"}, "blocks": [{"text": "human message"}]}
         title = "fei" + "shu-bridge: project-a team group"
         chats = [
-            mk_chat("c-jz-fresh", title, 5 * HOUR),
-            mk_chat("c-jz-old", title, 6 * HOUR),
-            mk_chat("c-jz-noev", title, 6 * HOUR),
-            mk_chat("c-jz-human-nonbridge", "普通项目群", 6 * HOUR),
+            mk_chat("c-jz-fresh", title, 50 * MIN),
+            mk_chat("c-jz-old", title, 1 * HOUR),
+            mk_chat("c-jz-noev", title, 1 * HOUR),
+            mk_chat("c-jz-human-nonbridge", "普通项目群", 3 * HOUR),
         ]
         summary = self.run_cleanup(
             chats,
@@ -1417,8 +1491,8 @@ class ExecuteCleanupHarness(unittest.TestCase):
         for bucket in ("protected", "kept", "candidates"):
             for entry in plan[bucket]:
                 buckets[entry["id"]] = (bucket, entry.get("rule") or entry.get("reason"))
-        self.assertEqual(buckets["c-jz-fresh"], ("protected", "owner_participated_under_6h"))
-        self.assertEqual(buckets["c-jz-old"], ("candidates", "rule3_owner_chat_idle_6h"))
+        self.assertEqual(buckets["c-jz-fresh"], ("protected", "owner_participated_under_1h"))
+        self.assertEqual(buckets["c-jz-old"], ("candidates", "rule3_owner_chat_idle_1h"))
         self.assertEqual(buckets["c-jz-noev"], ("kept", "under_24h"))
         self.assertEqual(buckets["c-jz-human-nonbridge"], ("kept", "under_24h"))
         close_calls = [
@@ -1437,11 +1511,11 @@ class ExecuteCleanupHarness(unittest.TestCase):
         human_body = {"typedBy": {"by": "device"}, "blocks": [{"text": "human message"}]}
         title = "fei" + "shu-bridge: project-a team group"
         chats = [
-            mk_chat("c-u-bridge-human", title, 3 * HOUR),
-            mk_chat("c-u-bridge-old", title, 6 * HOUR),
+            mk_chat("c-u-bridge-human", title, 50 * MIN),
+            mk_chat("c-u-bridge-old", title, 1 * HOUR),
             mk_chat("c-u-bridge-noev", title, 3 * HOUR),
-            mk_chat("c-u-bridge-prose", title, 3 * HOUR, lastAsked="帮我看下"),
-            mk_chat("c-u-nonbridge-human", "weekly report", 3 * HOUR),
+            mk_chat("c-u-bridge-prose", title, 50 * MIN, lastAsked="帮我看下"),
+            mk_chat("c-u-nonbridge-human", "weekly report", 50 * MIN),
             mk_chat("c-u-nonbridge-noev", "weekly report", 3 * HOUR),
         ]
         summary = self.run_cleanup(
@@ -1460,11 +1534,11 @@ class ExecuteCleanupHarness(unittest.TestCase):
         for bucket in ("protected", "kept", "candidates"):
             for entry in plan[bucket]:
                 buckets[entry["id"]] = (bucket, entry.get("rule") or entry.get("reason"))
-        self.assertEqual(buckets["c-u-bridge-human"], ("protected", "owner_participated_under_6h"))
-        self.assertEqual(buckets["c-u-bridge-old"], ("candidates", "rule3_owner_chat_idle_6h"))
+        self.assertEqual(buckets["c-u-bridge-human"], ("protected", "owner_participated_under_1h"))
+        self.assertEqual(buckets["c-u-bridge-old"], ("candidates", "rule3_owner_chat_idle_1h"))
         self.assertEqual(buckets["c-u-bridge-noev"], ("kept", "under_24h"))
-        self.assertEqual(buckets["c-u-bridge-prose"], ("protected", "owner_participated_under_6h"))
-        self.assertEqual(buckets["c-u-nonbridge-human"], ("protected", "owner_participated_under_6h"))
+        self.assertEqual(buckets["c-u-bridge-prose"], ("protected", "owner_participated_under_1h"))
+        self.assertEqual(buckets["c-u-nonbridge-human"], ("protected", "owner_participated_under_1h"))
         self.assertEqual(buckets["c-u-nonbridge-noev"], ("kept", "under_24h"))
         close_calls = [
             cmd for cmd, _, _ in self.calls
@@ -1472,6 +1546,179 @@ class ExecuteCleanupHarness(unittest.TestCase):
         ]
         self.assertEqual(len(close_calls), 1)
         self.assertEqual(close_calls[0][4:close_calls[0].index("--bot")], ["c-u-bridge-old"])
+
+    def test_plan_a_dry_run_and_archive_whitelist_never_closed(self):
+        cid, arch = "c-wait", "c-archive"
+        chats = [mk_chat(cid, "项目对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 静默长等单归档", 30 * HOUR)]
+        items = [{"number": 7, "title": "长等事项", "status": "waiting", "version": 3, "chat": {"id": cid, "kind": "sub"}}]
+        s = self.run_cleanup(chats, items=items, live=False)
+        self.assertTrue(s["ok"], s["errors"])
+        cand = next(c for c in s["bots"]["测试员"]["candidates"] if c["id"] == cid)
+        self.assertEqual((cand["rule"], cand["archiveChatId"], cand["archiveReassign"]["planned"]), ("rule4_long_wait_archive_1h", arch, 1))
+        self.assertTrue(any("long_wait_archive_whitelist" in p.get("reason", "") for p in s["bots"]["测试员"]["protected"] if p["id"] == arch))
+        self.assertFalse(any(cmd[1:4] in (["bot", "item", "reassign"], ["bot", "chats", "close"], ["bot", "chats", "open"]) for cmd, _, _ in self.calls))
+        self.calls.clear()
+        s = self.run_cleanup([mk_chat(arch, "[长等单归档] 静默长等单归档", 30 * HOUR)], live=True)
+        self.assertTrue(s["ok"], s["errors"])
+        self.assertFalse(any(cmd[1:4] in (["bot", "chats", "close"], ["bot", "item", "reassign"]) for cmd, _, _ in self.calls))
+        snap_rf = base_snapshot(openReqs=[{"mf": "", "rf": "orca_session_id:c-wait", "mt": "", "mid": "msg-rf", "mread": 1, "tbi": "bot-util", "brec": json.dumps({"conversation": "c-conv-other"})}])
+        self.calls.clear()
+        s = self.run_cleanup(chats, items=items, snapshot=snap_rf, live=True)
+        self.assertTrue(s["ok"], s["errors"])
+        self.assertEqual((find_entry(s["bots"]["测试员"], cid)[0], any(cmd[1:4] in (["bot", "item", "reassign"], ["bot", "chats", "close"]) for cmd, _, _ in self.calls)), ("protected", False))
+
+    def test_plan_a_live_reassigns_waiting_and_planned_then_closes_old(self):
+        cid, arch = "c-wait", "c-archive"
+        chats = [mk_chat(cid, "项目对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 静默长等单归档", 30 * HOUR)]
+        items = [
+            {"number": 7, "title": "长等事项", "status": "waiting", "version": 3, "chat": {"id": cid, "kind": "sub"}},
+            {"number": 8, "title": "长等计划", "status": "planned", "version": 4, "chat": {"id": cid, "kind": "sub"}},
+        ]
+        env_extra = {"ORCA_AGENT_SESSION_SPAWN_TOKEN": "sp", "ORCA_BOT_TOOLS_TOKEN": "bt", "ORCA_STRUCTURED_SESSION": "ss", "ORCA_AGENT_SESSION_ID": "parent-sid"}
+        s = self.run_cleanup(chats, items=items, live=True, env_extra=env_extra)
+        self.assertTrue(s["ok"], s["errors"])
+        re_calls = [(cmd, env) for cmd, _, env in self.calls if cmd[1:4] == ["bot", "item", "reassign"]]
+        self.assertEqual([cmd[4] for cmd, _ in re_calls], ["7", "8"])
+        for cmd, env in re_calls:
+            self.assertEqual(cmd[cmd.index("--to") + 1], "bot:测试员")
+            self.assertEqual(cmd[cmd.index("--chat") + 1], arch)
+            self.assertEqual(cmd[cmd.index("--note") + 1], "long_wait_archive_1h")
+            self.assertEqual(env["ORCA_AGENT_SESSION_ID"], arch)
+            for key in ("ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_BOT_TOOLS_TOKEN", "ORCA_STRUCTURED_SESSION"):
+                self.assertNotIn(key, env)
+        self.assertEqual([c[c.index("--expected-version") + 1] for c, _ in re_calls], ["3", "4"])
+        close = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "chats", "close"]]
+        self.assertEqual(len(close), 1)
+        self.assertEqual(close[0][4:close[0].index("--bot")], [cid])
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "open"] for cmd, _, _ in self.calls))
+
+    def test_plan_a_reassign_failure_and_missing_or_ambiguous_target(self):
+        cid, arch = "c-wait", "c-archive"
+        item = {"number": 7, "title": "长等事项", "status": "waiting", "version": 3, "chat": {"id": cid, "kind": "sub"}}
+        chats = [mk_chat(cid, "项目对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 静默", 30 * HOUR)]
+        s = self.run_cleanup(chats, items=[item], live=True, reassign_fail=(1, "", "version_conflict"))
+        self.assertFalse(s["ok"])
+        self.assertTrue(any("long_wait_archive_reassign" in e for e in s["errors"]))
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+        self.assertFalse(next(c for c in s["bots"]["测试员"]["candidates"] if c["id"] == cid)["archiveReassign"]["ok"])
+        for name, run_chats in (
+            ("missing", [mk_chat(cid, "项目对话", 3 * HOUR)]),
+            ("ambiguous", [mk_chat(cid, "项目对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 一", 30 * HOUR), mk_chat("c-arch2", "[长等单归档] 二", 30 * HOUR)]),
+        ):
+            with self.subTest(name=name):
+                self.calls.clear()
+                s = self.run_cleanup(run_chats, items=[item], live=True)
+                self.assertTrue(s["ok"], s["errors"])
+                self.assertTrue(any("archive_chat_missing" in w for w in s["warnings"]))
+                self.assertFalse(any(cmd[1:4] in (["bot", "item", "reassign"], ["bot", "chats", "close"]) for cmd, _, _ in self.calls))
+
+    def test_plan_a_mapping_reopens_closed_archive_once_and_blocks_enabled_auto(self):
+        cid, arch = "c-wait", "c-archive"
+        item = {"number": 7, "title": "长等事项", "status": "waiting", "version": 3, "chat": {"id": cid, "kind": "sub"}}
+        s = self.run_cleanup([mk_chat(cid, "项目对话", 3 * HOUR)], items=[item], live=True,
+                             state_obj={"version": 1, "archive_chat_ids": {"测试员": arch}})
+        self.assertTrue(s["ok"], s["errors"])
+        opens = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "chats", "open"]]
+        self.assertEqual(len(opens), 1)
+        self.assertEqual((opens[0][4], opens[0][opens[0].index("--bot") + 1]), (arch, "测试员"))
+        self.assertTrue(any(cmd[1:4] == ["bot", "item", "reassign"] for cmd, _, _ in self.calls))
+        self.assertTrue(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+        self.calls.clear()
+        auto = {"id": "a1", "enabled": True, "sessionId": cid, "bot": {"runsIn": "new"}}
+        s = self.run_cleanup([mk_chat(cid, "项目对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 静默", 30 * HOUR)], items=[item], live=True, automations=[auto])
+        self.assertTrue(s["ok"], s["errors"])
+        bucket, entry = find_entry(s["bots"]["测试员"], cid)
+        self.assertEqual(bucket, "protected")
+        self.assertIn("open_item_direct_chat", entry["reason"])
+        self.assertFalse(any(cmd[1:4] in (["bot", "item", "reassign"], ["bot", "chats", "close"]) for cmd, _, _ in self.calls))
+
+    def test_plan_a_item_pagination_full_scan_and_page_failure_fail_closed(self):
+        cid, arch = "c-wait", "c-archive"
+        chats = [mk_chat(cid, "项目对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 静默", 30 * HOUR)]
+        page1 = {"items": [{"number": 7, "title": "长等事项", "status": "waiting", "version": 3, "chat": {"id": cid, "kind": "sub"}}], "nextCursor": "cur-2"}
+        page2 = {"items": [{"number": 8, "title": "进行中", "status": "in_progress", "version": 1, "chat": {"id": cid, "kind": "sub"}}]}
+        s = self.run_cleanup(chats, item_pages=[page1, page2], live=True)
+        self.assertTrue(s["ok"], s["errors"])
+        lists = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "item", "list"]]
+        self.assertEqual(len(lists), 2)
+        self.assertIn("--cursor", lists[1])
+        self.assertIn("cur-2", lists[1])
+        self.assertEqual(find_entry(s["bots"]["测试员"], cid)[0], "protected")
+        self.assertFalse(any(cmd[1:4] in (["bot", "item", "reassign"], ["bot", "chats", "close"]) for cmd, _, _ in self.calls))
+        self.calls.clear()
+        s = self.run_cleanup(chats, item_pages=[page1, (1, "", "page2_boom")], live=True)
+        self.assertFalse(s["ok"])
+        self.assertTrue(any("page2_boom" in e for e in s["errors"]))
+        self.assertFalse(any(cmd[1:4] in (["bot", "item", "reassign"], ["bot", "chats", "close"]) for cmd, _, _ in self.calls))
+
+    def test_relay_migrates_open_items_then_closes_old_and_failure_holds(self):
+        old, new = "c-old", "c-new"
+        row = {"fh": "orca_session_id:" + old, "th": "orca_session_id:" + new, "tbi": "bot-util", "mid": "m-relay", "subj": "[rollover-relay]", "ct": NOW - 10 * MIN, "seq": 1}
+        snap = base_snapshot(globalOpenSessions={old: 1, new: 1}, activeBotIds={"bot-util": "测试员"}, relayMsgs=[row])
+        chats = [mk_chat(old, "项目对话", 6 * MIN), mk_chat(new, "新项目对话", 2 * MIN)]
+        items = [
+            {"number": 11, "title": "待确认", "status": "needs_you", "version": 2, "chat": {"id": old, "kind": "sub"}},
+            {"number": 12, "title": "长等计划", "status": "waiting", "version": 5, "chat": {"id": old, "kind": "sub"}},
+        ]
+        s = self.run_cleanup(chats, items=items, snapshot=snap, live=True, only_phase=None)
+        self.assertTrue(s["ok"], s["errors"])
+        re_calls = [(cmd, env) for cmd, _, env in self.calls if cmd[1:4] == ["bot", "item", "reassign"]]
+        self.assertEqual([cmd[4] for cmd, _ in re_calls], ["11", "12"])
+        for cmd, env in re_calls:
+            self.assertEqual(cmd[cmd.index("--chat") + 1], new)
+            self.assertEqual(cmd[cmd.index("--note") + 1], "relay_auto_close")
+            self.assertEqual(env["ORCA_AGENT_SESSION_ID"], new)
+        close = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "chats", "close"]]
+        self.assertEqual(len(close), 1)
+        self.assertEqual(close[0][4:close[0].index("--bot")], [old])
+        self.assertEqual(s["relayAutoClose"]["evaluated"][0]["status"], "closed")
+        self.calls.clear()
+        s = self.run_cleanup(chats, items=items, snapshot=snap, live=True, only_phase=None, reassign_fail=(1, "", "relay_conflict"))
+        self.assertFalse(s["ok"])
+        self.assertTrue(any("relay_item_reassign" in e for e in s["errors"]))
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+        ev = s["relayAutoClose"]["evaluated"][0]
+        self.assertEqual((ev["status"], ev["gate_passed"]), ("held", False))
+        self.assertIn("relay_item_migration_failed", ev["reason"])
+        self.calls.clear()
+        old, new, arch = "c-mix-old", "c-mix-new", "c-mix-arch"
+        snap = base_snapshot(globalOpenSessions={old: 1, new: 1}, activeBotIds={"bot-util": "测试员"}, relayMsgs=[{"fh": "orca_session_id:" + old, "th": "orca_session_id:" + new, "tbi": "bot-util", "mid": "m-mix", "subj": "[rollover-relay]", "ct": NOW - 10 * MIN, "seq": 1}])
+        items = [dict(number=n, title=t, status=st, version=v, chat={"id": c, "kind": "sub"}) for n, t, st, v, c in [(11, "迁入待确认", "needs_you", 2, old), (12, "目标旧等待", "waiting", 5, new), (13, "迁入进行中", "working", 7, old)]]
+        s = self.run_cleanup([mk_chat(old, "项目对话", 6 * MIN), mk_chat(new, "目标旧对话", 3 * HOUR), mk_chat(arch, "[长等单归档] 静默", 30 * HOUR)], items=items, snapshot=snap, live=True, only_phase=None)
+        self.assertTrue(s["ok"], s["errors"])
+        re_calls = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "item", "reassign"]]
+        self.assertEqual([(cmd[4], cmd[cmd.index("--chat") + 1], cmd[cmd.index("--note") + 1]) for cmd in re_calls], [("11", new, "relay_auto_close"), ("13", new, "relay_auto_close")])
+        close = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "chats", "close"]]
+        self.assertEqual((len(close), close[0][4:close[0].index("--bot")]), (1, [old]))
+        bucket, entry = find_entry(s["bots"]["测试员"], new)
+        self.assertEqual((bucket, "open_item_direct_chat" in entry["reason"]), ("protected", True))
+        self.calls.clear()
+        a, b, c = "c-chain-a", "c-chain-b", "c-chain-c"
+        snap = base_snapshot(globalOpenSessions={a: 1, b: 1, c: 1}, activeBotIds={"bot-util": "测试员"}, relayMsgs=[{"fh": f"orca_session_id:{o}", "th": f"orca_session_id:{n}", "tbi": "bot-util", "mid": f"m-{o}-{n}", "subj": "[rollover-relay]", "ct": NOW - m * MIN, "seq": q} for o, n, m, q in [(a, b, 20, 1), (b, c, 10, 2)]])
+        items = [{"number": 21, "title": "接力单", "status": "needs_you", "version": 4, "chat": {"id": a, "kind": "sub"}}]
+        s = self.run_cleanup([mk_chat(a, "A对话", 6 * MIN), mk_chat(b, "B对话", 6 * MIN), mk_chat(c, "C对话", 6 * MIN)], items=items, snapshot=snap, live=True, only_phase=None)
+        self.assertTrue(s["ok"], s["errors"])
+        re_calls = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "item", "reassign"]]
+        self.assertEqual([(cmd[4], cmd[cmd.index("--chat") + 1], cmd[cmd.index("--expected-version") + 1]) for cmd in re_calls], [("21", c, "4")])
+        close = [cmd for cmd, _, _ in self.calls if cmd[1:4] == ["bot", "chats", "close"]]
+        self.assertEqual((len(close), sorted(close[0][4:close[0].index("--bot")])), (1, sorted([a, b])))
+        self.assertEqual((find_entry(s["bots"]["测试员"], c)[0], [e["status"] for e in s["relayAutoClose"]["evaluated"]]), ("protected", ["closed", "closed"]))
+
+    def test_reassign_chat_open_items_updates_chat_and_version(self):
+        for resp, expected in (({"item": {"version": 9}}, 9), ({"items": []}, 8)):
+            it = {"number": 21, "version": 7, "chat": {"id": "c-a", "kind": "sub"}}
+            mig = cc._reassign_chat_open_items("orca", "测试员", "c-a", "c-c", [it], "relay_auto_close", dry_run=False, env={}, open_chats={"c-a", "c-c"}, cmd_runner=lambda cmd, timeout=30, env=None, r=resp: ok_payload(r))
+            self.assertEqual((mig["ok"], it["chat"]["id"], it["version"]), (True, "c-c", expected))
+
+    def test_unknown_zombie_category_skips_close(self):
+        cid = "c-unknown"
+        s = self.run_cleanup([mk_chat(cid, "(untitled)", 3 * HOUR)], snapshot="snapshot-unavailable", live=True)
+        self.assertTrue(s["ok"], s["errors"])
+        self.assertEqual(find_entry(s["bots"]["测试员"], cid)[0], "candidates")
+        diag = self.diag_by_id(s)[cid]
+        self.assertEqual((diag["category"], diag["action"]), ("unknown", "skip_blocker"))
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+
 
 class TimeScaleAndIsolationTests(unittest.TestCase):
     def test_active_and_idle_boundaries_default_and_scaled(self):
