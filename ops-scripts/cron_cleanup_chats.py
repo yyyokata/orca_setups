@@ -75,6 +75,9 @@ DEFAULT_STATE_FILE = os.environ.get(
     "ORCA_CLEANUP_STATE",
     str(_CFG.get("state_file") or os.path.join(ORCA_ROOT, "state", "cron-cleanup-state.json")),
 )
+DEFAULT_BOT_CHATS_SNAPSHOT = os.environ.get("ORCA_BOT_CHATS_SNAPSHOT") or os.path.join(
+    ORCA_ROOT, "state", "bot-chats-snapshot.json"
+)
 CLAUDE_PROJECTS_DIR = os.environ.get("CLAUDE_PROJECTS_DIR") or str(
     _COLLECT_CFG.get("claude_projects_dir") or os.path.join(HOME, ".claude", "projects")
 )
@@ -2260,19 +2263,83 @@ def cleanup_idle_workers_once(orca_bin: str, *, live: bool, env: dict[str, str],
     out["ok"] = not out["errors"]; return out
 
 
+def validate_bot_chats_snapshot(bots: Any, chats: Any) -> list[dict[str, Any]]:
+    if not isinstance(bots, list) or not bots or not all(isinstance(b, str) and b.strip() for b in bots):
+        raise ValueError("snapshot bots must be a non-empty string list")
+    if not isinstance(chats, list) or not chats:
+        raise ValueError("snapshot chats must be a non-empty list")
+    if not all(isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] for c in chats):
+        raise ValueError("snapshot chats must be objects with non-empty string id")
+    if not any(c.get("home") is True for c in chats):
+        raise ValueError("snapshot chats must include at least one home chat")
+    return chats
+
+
+def write_bot_chats_snapshot(path: str, bots: list[str], chats: list[dict[str, Any]]) -> dict[str, Any]:
+    bots = [b.strip() for b in bots] if isinstance(bots, list) and all(isinstance(b, str) for b in bots) else bots
+    validate_bot_chats_snapshot(bots, chats)
+    payload = {"ok": True, "result": {"bots": bots, "chats": chats}}
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".bot-chats-snapshot.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return {"path": path, "bots": len(bots), "chats": len(chats), "homeChats": sum(1 for c in chats if c.get("home") is True)}
+
+
+def export_bot_chats_snapshot_once(*, live: bool, bot_chats_all: dict[str, Any] | None, bot_chats_err: str, summary: dict[str, Any]) -> None:
+    if not live:
+        return
+    snapshot_path = os.environ.get("ORCA_BOT_CHATS_SNAPSHOT") or DEFAULT_BOT_CHATS_SNAPSHOT
+    if isinstance(bot_chats_all, dict):
+        try:
+            summary["botChatsSnapshot"] = {"ok": True, **write_bot_chats_snapshot(snapshot_path, bot_chats_all.get("bots") or [], bot_chats_all.get("chats") or [])}
+        except Exception as exc:
+            summary["botChatsSnapshot"] = {"ok": False, "path": snapshot_path, "error": str(exc)}
+            summary.setdefault("warnings", []).append(f"bot_chats_snapshot: {exc}")
+    else:
+        summary["botChatsSnapshot"] = {"ok": False, "path": snapshot_path, "reason": bot_chats_err or "bot_chats_all_unavailable"}
+        summary.setdefault("warnings", []).append("bot_chats_snapshot: skipped: " + str(bot_chats_err or "bot_chats_all_unavailable"))
+
+
 def collect_all_bot_chats(orca_bin: str, env: dict[str, str], cmd_runner: Callable[..., tuple[int, str, str]]) -> dict[str, Any]:
     res = parse_orca_json_output(*cmd_runner([orca_bin, "bot", "list", "--json"], timeout=30, env=env), "bot list"); bots = res.get("bots")
     if not isinstance(bots, list) or not bots or res.get("unreachable"): raise RuntimeError("bot list invalid or unreachable")
     chat_map: dict[str, dict[str, Any]] = {}; home_ids: set[str] = set(); closed_ids: set[str] = set()
+    bot_names: list[str] = []; chats_out: list[dict[str, Any]] = []; seen_chat_ids: set[str] = set()
     for bot in bots:
         name = str(bot.get("name") or "").strip() if isinstance(bot, dict) else ""
         if not name: continue
         chats = parse_orca_json_output(*cmd_runner([orca_bin, "bot", "chats", "--all", "--bot", name, "--json"], timeout=30, env=env), "bot chats --all:" + name).get("chats")
         if not isinstance(chats, list): raise RuntimeError("bot chats --all missing list: " + name)
+        bot_names.append(name)
         for chat in chats:
             if isinstance(chat, dict) and chat.get("id"):
-                cid = str(chat["id"]); chat_map[cid] = chat; home_ids.update([cid] if chat.get("home") is True else []); closed_ids.update([cid] if chat.get("home") is not True and chat.get("closed") is True else [])
-    return {"chat_map": chat_map, "home_ids": home_ids, "closed_ids": closed_ids}
+                cid = str(chat["id"]); chat_map[cid] = chat
+                if cid not in seen_chat_ids:
+                    seen_chat_ids.add(cid); chats_out.append(chat)
+                home_ids.update([cid] if chat.get("home") is True else []); closed_ids.update([cid] if chat.get("home") is not True and chat.get("closed") is True else [])
+    return {"chat_map": chat_map, "home_ids": home_ids, "closed_ids": closed_ids, "bots": bot_names, "chats": chats_out}
 CHAT_SCRATCH = os.path.realpath(os.path.join(ORCA_ROOT, "chat-scratch")); SCRATCH_NAME_RE = re.compile(r"^[0-9a-f]{32}$")
 def _scan_scratch_tree(path: str, root_dev: int) -> tuple[bool, int, int]:
     try:
@@ -2977,6 +3044,7 @@ def execute_cleanup(
             try: bot_chats_all = collect_all_bot_chats(orca_bin, worker_env, cmd_runner)
             except Exception as exc: bot_chats_err = "bot_chats_all: " + str(exc)
         else: bot_chats_err = "bot_chats_all_skipped: failed_bots or snapshot incomplete"
+        export_bot_chats_snapshot_once(live=live, bot_chats_all=bot_chats_all, bot_chats_err=bot_chats_err, summary=summary)
         enabled_auto_sessions = set(targeted_auto_chat_ids) | set(automation_ids) | {v.strip() for auto in (automations_for_cleanup or []) if isinstance(auto, dict) and auto.get("enabled") is True for v in re.findall(r'"sessionId"\s*:\s*"([^"]+)"', json.dumps(auto)) if v.strip()}
         summary["workerReap"] = cleanup_idle_workers_once(orca_bin, live=live, env=worker_env, snapshot=blocker_snapshot, bot_chat_ids=(set(bot_chats_all["chat_map"]) | set(bot_chats_all.get("home_ids") or [])) if isinstance(bot_chats_all, dict) else (set(chat_by_id) | {cid for cid, c in chat_by_id.items() if c.get("home") is True}), automation_ids=enabled_auto_sessions, now_ms=now_ts_ms, cmd_runner=cmd_runner)
         for werr in summary["workerReap"]["errors"]: summary["ok"] = False; summary["errors"].append(f"worker_reap: {werr}")

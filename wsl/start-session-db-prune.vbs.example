@@ -1,0 +1,5 @@
+' Hidden, non-blocking Windows Startup launcher for the WSL offline session DB prune.
+' Template only: replace <WSL_USER> and /path/to/win_boot_prune_session_db.sh before use.
+' Keep a single copy of the wrapper script in WSL; do not fork a second implementation here.
+Set sh = CreateObject("WScript.Shell")
+sh.Run "wsl.exe -u <WSL_USER> -- /path/to/win_boot_prune_session_db.sh", 0, False

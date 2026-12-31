@@ -143,6 +143,7 @@ orca_setups/
 │   ├── roles/                         # Planner / Lead / Utility role contracts
 │   └── shared-rules/                  # 8 canonical SSOT docs + INDEX.md versionless Pull-on-read pointer
 ├── relay/                             # Sanitized Session Relay hub/bridge/tunnel + tests + examples
+├── wsl/                               # Windows Startup hidden VBS template for the WSL offline DB prune hook
 └── ops-scripts/
     ├── collect_daily_facts.py         # Daily usage/cost Top 10/Item-MR attribution/SSOT drift fact pack
     ├── calibrate_canary.py            # Periodic health/cache calibration (silent when healthy, archive-aware)
@@ -214,6 +215,7 @@ Zero-token stdlib scripts following the A0-first pattern (deterministic gate fir
 - `collect_daily_facts.py`: parses Magpie `usage.jsonl`, aggregates calls/errors/tokens/cache/cost/TTFT/sessions/hourly breakdown, reconciles Item/MR primary attribution and unit cost, scans 3-Bot SSOT dumb-pointer drift, optionally reads Orca bot state/tags, writes a Markdown fact pack. Configure via CLI flags or env vars (`MAGPIE_USAGE_PATH`, `MAGPIE_CLI`, `ORCA_CLI`, `REVIEW_BOTS`, `--bot-dir`, etc.).
 - `calibrate_canary.py`: periodic read-only health check on observation-window end, overall cache hit rate and model error rate, with rotated archive support; prints `STATUS=OK` + `NO_REPLY` when healthy, details when alerting.
 - `cron_cleanup_chats.py`, `cron_canary_gate.py`, `cron_daily_stage1.py`: 0-Token cron gates with cron-safe env scrubbing, non-blocking `flock`, dry-run default, `--live` opt-in, stalled-loop alerting and dedupe.
+- `win_boot_prune_session_db.sh`: Windows-boot offline prune wrapper (default live, `--dry-run` smoke) for the session DB; fail-closed gates, non-blocking `flock`, reuses `offline_prune_session_db.py`, keeps the latest 2 cold backups only after a verified `integrityCheckAfterVacuum == "ok"` execute. See [`wsl/README.md`](wsl/README.md) for the hidden Startup VBS template and deployment steps.
 - `ci_watch.py`: generic CI/MR observer with built-in `github` and `cli` providers plus external plugin auto-loading (`~/.orca/local-providers/ci_watch_*.py`, override `ORCA_CI_WATCH_PROVIDERS_DIR`), replacing `--once` LLM polling; `add`/`remove`/`list`/`poll`.
 - `cron_sync_setups.py`: Layer-4 zero-token auto-sync watchdog; default `--dry-run`, cron `--live`, flock, clean-`main` guard, drift check, light tests + audit + git identity gate, rollback and utility-bot handoff on anomalies, optional `--notify-on-push` (default off).
 - `prep_review_pack.py`: read-only `BASE..HEAD` review evidence pack (`<=12 KB`) and pre-entry gate; `extract_handoff_card.py`: `<=40`-line handoff card from `.jsonl`; `repomap.py`: budgeted symbol map.
