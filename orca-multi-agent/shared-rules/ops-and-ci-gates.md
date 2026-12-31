@@ -32,7 +32,7 @@
 | **`org-a/project-a` 已拍板任务 Issue 建单/更新/关单** | **免逐次请示**（`fast-model:max`） | 仅限 Owner 已拍板实质任务：排期先行先建/挂 Issue 再提 MR（带 Agent 前缀、`!108` 协议头、`agent/in-progress`），提 MR 后回填链接，合入且验收勾齐后关单；不擅改他人负责的 Issue。 |
 | **IM外发（优先惊舟，兜底 `notify-cli`）** | **仅 `Planner`/惊舟** | `Lead`/`Utility`/Worker 严禁发IM；`notify-cli` 仅 `Planner` 兜底且必带 `[Agent: Planner（代Owner发送）]`。`org-a/torch` `inference/` 固定找**Reviewer A**、**Reviewer B**（禁按 `OWNERS` 自动外发）；CoWork 群与对端 Bot（Owner / 张萌 CLI / 奥雷里亚诺）对话免请示。 |
 | **公开仓 `yyyokata/orca_setups` 同步** | **免逐次请示**（仅 `Utility`） | 仅脱敏同步配置/策略；用 `yyyokata <maintainer@example.invalid>`，推前必过 `audit-public-safety.py`（`exit=0`），禁 force-push。 |
-| **平台/机器审查评论线程闭环（`review-bot`/`ai-reviewer`）** | **免逐次请示** | 适用全部仓库：源码核查后真缺陷归回修，已修/过时/误报/按设计不处理直接带 Agent 前缀简复并点 Resolve（禁调 `cli-tool review-bot` 改安全平台资产）。人类评论须人工对齐。 |
+| **平台/机器审查评论线程闭环（`review-bot`/`ai-reviewer`/`pipeline Analysis`）** | **免逐次请示** | 适用全部仓库：源码核查后真缺陷归回修，已修/过时/误报/按设计不处理直接带 Agent 前缀简复并点 Resolve（禁调 `cli-tool review-bot` 改安全平台资产）。**`[pipeline Analysis]` 仅作参考，严禁为迎合其风格提示（如函数参数数上限）硬造中转 struct 或强拆清晰函数**（除非实为硬阻断 CI 或真实缺陷）。人类评论须人工对齐。 |
 | **刘阳依健 `org-a/erdos` `pilotbench` 纯工具 MR 审批合入** | **免逐次请示**（`Planner` 经惊舟） | **严限 `inference/pilot/tools/` 与 `build_perf_tools_scm.sh`**：轻量过 diff 且无冲突/必过 CI 绿、无极大问题或极大优化点即直接 Approve & Merge 并经惊舟回复。**触及任何 Pilot 核心代码严禁一键审批/合入，必先转 Owner**。 |
 | **其余所有外部写操作** | **必须先经 Owner 授权** | 无例外。 |
 
