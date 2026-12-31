@@ -919,6 +919,141 @@ def _cpp_review_from_artifacts(out, base, head, patch_bytes, explicit):
         return _cpp_result('missing', None, summary='未发现 C++ 静态产物（未验证边界，不伪覆盖）；请通过 devbox_smoke --cpp-static-out 同窗口生成，或用 prep_review_pack --cpp-fact-card 显式提供')
     return _cpp_review(status_path, card_path, base, head, patch_bytes)
 
+BYTELINTER_FACTS_NAME = 'bytelinter-facts.json'
+BYTELINTER_SCOPE_PREFIX = 'vendor/org-a_torch/csrc/inference/'
+BYTELINTER_EXTS = {'.c', '.C', '.cc', '.cp', '.cpp', '.CPP', '.cxx', '.c++', '.h', '.H', '.hh', '.hp', '.hpp', '.HPP', '.hxx', '.h++'}
+BYTELINTER_STATUSES = ('complete', 'partial', 'missing', 'parse_error', 'timeout')
+BYTELINTER_RENDER_LIMIT = 900
+BYTELINTER_BUNDLE_LIMIT = 2400
+
+def _inference_cpp_rows(rows):
+    for r in rows or []:
+        for key in ('path', 'old_path'):
+            p = str(r.get(key) or '')
+            if p.startswith('./'): p = p[2:]
+            if p.startswith(BYTELINTER_SCOPE_PREFIX) and Path(p).suffix in BYTELINTER_EXTS and not is_test(p):
+                return True
+    return False
+
+def _find_bytelinter_facts(out, explicit):
+    cands = []
+    if explicit is not None:
+        raw = os.path.expanduser(str(explicit)); path = Path(raw)
+        if path.is_dir(): cands.append(path / BYTELINTER_FACTS_NAME)
+        elif path.name == BYTELINTER_FACTS_NAME and path.is_file(): cands.append(path)
+        elif path.is_file():
+            cands.append(path.parent / BYTELINTER_FACTS_NAME)
+            if path.name == 'fact-card.md' and path.parent.name == 'core-fact':
+                cands.append(path.parent.parent / BYTELINTER_FACTS_NAME)
+    cands.append(Path(out) / BYTELINTER_FACTS_NAME)
+    for cand in cands:
+        if cand.is_file(): return cand
+    return None
+
+def _bytelinter_line(summary, pointer):
+    status = str(summary.get('status') or 'missing')
+    reason = str(summary.get('reason') or 'none')
+    blocking, advisory = summary.get('blocking', 0), summary.get('advisory', 0)
+    cov = summary.get('coverage') if isinstance(summary.get('coverage'), dict) else {}
+    inc = summary.get('incomplete_reasons') or []
+    cov_text = ''
+    if 'targets_total' in cov or 'targets_scanned' in cov:
+        cov_text += f" coverage={cov.get('targets_scanned', 0)}/{cov.get('targets_total', 0)}"
+    if 'changed_files' in cov: cov_text += f" changed={cov.get('changed_files', 0)}"
+    if cov.get('uncovered_files'): cov_text += f" uncovered={cov.get('uncovered_files')}"
+    if cov.get('tu_cap_hit'): cov_text += f" tu_cap={cov.get('tu_cap', 8)}(candidates={cov.get('tu_candidates', 0)})"
+    inc_text = f" reasons={','.join(str(x) for x in inc)}" if inc else ''
+    boundary = {
+        'complete': '仅覆盖 MR 改动 inference C++ hunk，不证明全仓无告警。',
+        'partial': '覆盖不完整，blocking/advisory 仅限已扫描 hunk，不证明其余改动无告警。',
+        'missing': '未验证边界：本次 inference C++ 改动未完成 ByteLinter 扫描。',
+        'parse_error': '解析失败已 fail-open，结果不可消费，不证明无告警。',
+        'timeout': '超时已 fail-open，覆盖不完整，不证明无告警。',
+    }.get(status, '状态未知，不证明无告警。')
+    line = f"status={status} blocking={blocking} advisory={advisory} reason={reason}{cov_text}{inc_text}；{boundary}"
+    return _cap_text_with_pointer(line, pointer, BYTELINTER_RENDER_LIMIT)
+
+def _bytelinter_finish(summary, facts_path):
+    pointer = f" … [截断；完整信息：{facts_path or 'bytelinter-facts.json'}]"
+    summary['summary'] = _bytelinter_line(summary, pointer)
+    return summary
+
+def _bytelinter_summary(out, rows, explicit, base, head, patch_bytes):
+    facts_path = _find_bytelinter_facts(out, explicit)
+    if facts_path is None:
+        if not _inference_cpp_rows(rows): return None
+        return _bytelinter_finish({'status': 'missing', 'reason': 'bytelinter_facts_missing', 'blocking': 0, 'advisory': 0,
+                                   'coverage': {}, 'incomplete_reasons': ['bytelinter_facts_missing'], 'facts_path': None,
+                                   'findings_top': [], 'detail': None}, None)
+    try: facts = json.loads(facts_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError): facts = None
+    if not isinstance(facts, dict):
+        return _bytelinter_finish({'status': 'parse_error', 'reason': 'bytelinter_facts_invalid', 'blocking': 0, 'advisory': 0,
+                                   'coverage': {}, 'incomplete_reasons': ['bytelinter_facts_invalid'], 'facts_path': str(facts_path),
+                                   'findings_top': [], 'detail': None}, facts_path)
+    status = facts.get('status') if isinstance(facts.get('status'), str) else ''
+    b, a = facts.get('blocking'), facts.get('advisory')
+    counts_ok = (isinstance(b, int) and not isinstance(b, bool) and b >= 0 and
+                 isinstance(a, int) and not isinstance(a, bool) and a >= 0)
+    base_ok = not ('base_sha' in facts and facts.get('base_sha') not in (None, '') and str(facts.get('base_sha')) != str(base))
+    patch_hash = hashlib.sha256(patch_bytes or b'').hexdigest()
+    local_head = facts.get('local_head_sha')
+    head_ok = True
+    if 'local_head_sha' in facts:
+        if local_head in (None, ''):
+            if facts.get('patch_sha256') not in (None, '') and str(facts.get('patch_sha256')) != patch_hash:
+                head_ok = False
+        elif str(local_head) != str(head):
+            head_ok = False
+    elif facts.get('patch_sha256') not in (None, '') and str(facts.get('patch_sha256')) != patch_hash:
+        head_ok = False
+    reason = facts.get('reason') if isinstance(facts.get('reason'), str) else None
+    inc = [str(x) for x in facts.get('incomplete_reasons')] if isinstance(facts.get('incomplete_reasons'), list) else []
+    coverage = facts.get('coverage') if isinstance(facts.get('coverage'), dict) else {}
+    detail = str(facts.get('detail') or '')[:200] or None
+    if status not in BYTELINTER_STATUSES:
+        return _bytelinter_finish({'status': 'parse_error', 'reason': 'bytelinter_invalid_status', 'blocking': 0, 'advisory': 0,
+                                   'coverage': coverage, 'incomplete_reasons': inc or ['bytelinter_invalid_status'],
+                                   'facts_path': str(facts_path), 'findings_top': [], 'detail': detail}, facts_path)
+    if not counts_ok:
+        return _bytelinter_finish({'status': 'parse_error', 'reason': 'bytelinter_invalid_counts', 'blocking': 0, 'advisory': 0,
+                                   'coverage': coverage, 'incomplete_reasons': inc or ['bytelinter_invalid_counts'],
+                                   'facts_path': str(facts_path), 'findings_top': [], 'detail': detail}, facts_path)
+    if not base_ok or not head_ok:
+        return _bytelinter_finish({'status': 'parse_error', 'reason': 'bytelinter_identity_mismatch', 'blocking': 0, 'advisory': 0,
+                                   'coverage': coverage, 'incomplete_reasons': ['bytelinter_identity_mismatch'],
+                                   'facts_path': str(facts_path), 'findings_top': [], 'detail': detail}, facts_path)
+    findings = facts.get('findings') if isinstance(facts.get('findings'), list) else []
+    findings_top = []
+    for f in findings[:5]:
+        if not isinstance(f, dict): continue
+        findings_top.append({'file': str(f.get('file') or ''), 'line': f.get('line'), 'rule': str(f.get('rule') or ''),
+                             'level': str(f.get('level') or ''), 'message': str(f.get('message') or '')[:200]})
+    if status not in ('complete', 'partial'):
+        b, a, findings_top = 0, 0, []
+    return _bytelinter_finish({'status': status, 'reason': reason, 'blocking': int(b), 'advisory': int(a),
+                               'coverage': coverage, 'incomplete_reasons': inc, 'facts_path': str(facts_path),
+                               'findings_top': findings_top, 'detail': detail}, facts_path)
+
+def _bundle_bytelinter_section(out, summary):
+    if not isinstance(summary, dict): return ''
+    path = summary.get('facts_path') or ''
+    lines = [f"- status={summary.get('status')} blocking={summary.get('blocking', 0)} advisory={summary.get('advisory', 0)} reason={summary.get('reason') or 'none'}"]
+    if summary.get('incomplete_reasons'): lines.append('- incomplete_reasons=' + ','.join(str(x) for x in summary['incomplete_reasons']))
+    cov = summary.get('coverage') if isinstance(summary.get('coverage'), dict) else {}
+    if cov: lines.append('- coverage=' + json.dumps(cov, ensure_ascii=False, separators=(',', ':')))
+    if summary.get('detail'): lines.append('- detail=' + str(summary['detail']))
+    if path: lines.append(f'- 完整路径：{path}')
+    top = summary.get('findings_top') or []
+    if top:
+        lines.append('- 代表 findings（最多 5 条；完整见 bytelinter-facts.json）：')
+        for f in top:
+            lines.append(f"  - {f.get('file')}:{f.get('line')} [{f.get('level')}] {f.get('rule')}: {f.get('message')}")
+    body = '\n'.join(lines) + '\n'
+    if _utf8_len(body) > BYTELINTER_BUNDLE_LIMIT:
+        body = _utf8_prefix(body, BYTELINTER_BUNDLE_LIMIT) + f'\n[ByteLinter 摘要已按 {BYTELINTER_BUNDLE_LIMIT} B 预算截断；完整内容见：{path or "(unavailable)"}]\n'
+    return f'### 4.3 ByteLinter 增量扫描\n{body}'
+
 def _merge_static(py_res, cpp_res):
     worst = max((py_res.get('status') or '', cpp_res.get('status') or ''), key=lambda x: _STATIC_STATUS_RANK.get(x, 3))
     def unique(key):
@@ -1051,6 +1186,10 @@ def _core_header(manifest, out):
             lines.append('- Profile: none')
     lines.append(_scope_triage_line(manifest, out))
     lines.append(f"- Static: {static_display}")
+    bytelinter = manifest.get('bytelinter') if isinstance(manifest.get('bytelinter'), dict) else None
+    if bytelinter:
+        blt_text = str(bytelinter.get('summary') or _bytelinter_line(bytelinter, ''))
+        lines.append(f"- ByteLinter: {blt_text}")
     lines.append('- 恢复建议：空 diff 请重新选择 BASE/HEAD；冲突请先解决并提交；static exit 2 请修复身份/契约后重采。')
     unverified = '静态拓扑不是调用绑定证明；未运行目标代码/CI，不代替 A3/A4 语义审查。'
     static_meta = manifest.get('static_review') or {}
@@ -1063,9 +1202,13 @@ def _core_header(manifest, out):
         unverified += f'基线存在未改动 symlink/submodule（{sample}{extra}），已跳过 python-static-review，无 Python 静态事实卡。'
     cpp_note = _cpp_boundary_note(cpp_static)
     if cpp_note: unverified += ' ' + cpp_note
+    if bytelinter and bytelinter.get('status') != 'complete':
+        unverified += (f" ByteLinter 边界：status={bytelinter.get('status')}，blocking/advisory 仅限已扫描 hunk，"
+                       f"不证明未覆盖范围无告警。")
     lines.append(f'- 未验证边界：{unverified}')
-    lines.append(f"- 完整产物：{out / 'manifest.json'}；{out / 'diff.patch'}；{out / 'architecture.md'}；"
-                 f"{out / 'topology.md'}；{out / 'neighborhood.md'}")
+    artifacts = [str(out / n) for n in ('manifest.json', 'diff.patch', 'architecture.md', 'topology.md', 'neighborhood.md')]
+    if bytelinter and bytelinter.get('facts_path'): artifacts.append(str(bytelinter['facts_path']))
+    lines.append('- 完整产物：' + '；'.join(artifacts))
     return '\n'.join(lines) + '\n'
 
 
@@ -1391,6 +1534,8 @@ def build_review_bundle(source, out, rows, patch_bytes, meta):
     py_card = out / 'static-card' / 'fact-card.md'
     py_text = py_card.read_text(encoding='utf-8', errors='replace') if py_card.is_file() else '(static fact-card.md unavailable)'
     doc.append('\n## 4. 静态事实卡'); doc.append(_bundle_static_section('4.1 Python 静态事实卡', py_text, py_card)); doc.append(_bundle_cpp_section(out, cpp_res))
+    blt_meta = meta.get('bytelinter') if isinstance(meta, dict) else None
+    if isinstance(blt_meta, dict): doc.append(_bundle_bytelinter_section(out, blt_meta))
     body = '\n'.join(doc).rstrip('\n') + '\n'; max_raw = 4 * (BUNDLE_PART_LIMIT - 1024) - 2048
     if _utf8_len(body) > max_raw:
         keep = _utf8_prefix(body, max_raw - 8192); body = _utf8_prefix(keep + '\n## 省略文件清单（超 256KB 硬顶）\n' + '\n'.join('- ' + r['path'] for r in rows if r['path'] not in keep) + '\n', max_raw)
@@ -1536,9 +1681,10 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
     arch = topo = neighbors = ''
     static = {'status': 'skipped', 'reason': 'pre-entry gate rejected'}
     bundle = {}
+    bytelinter = None
 
     def static_hook(root, base_sha, head_sha, rows):
-        nonlocal arch, topo, neighbors, static, bundle
+        nonlocal arch, topo, neighbors, static, bundle, bytelinter
         out.mkdir(parents=True, exist_ok=True)
         patch = git(root, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '-M',
                     '--src-prefix=a/', '--dst-prefix=b/', base_sha, head_sha, '--')
@@ -1551,11 +1697,12 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
             neighbors = neighborhood(source, rows)
             static = static_review(root, source, out, base_sha, head_sha, rows, args.skip_static,
                                    unsupported, patch_bytes=patch, cpp_fact_card=args.cpp_fact_card)
+            bytelinter = _bytelinter_summary(out, rows, args.cpp_fact_card, base_sha, head_sha, patch)
             if static.get('exit_code') != 2:
                 try:
                     bundle = build_review_bundle(source, out, rows, patch, {
                         'base': base_sha, 'head': head_sha, 'stats': stats, 'commits': commits,
-                        'static_review': static})
+                        'static_review': static, 'bytelinter': bytelinter})
                 except Exception:
                     bundle = {}
         if static.get('exit_code') == 2:
@@ -1610,6 +1757,7 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         'stats': stats,
         'changed_files': rows,
         'static_review': static,
+        'bytelinter': bytelinter,
         'bundle_bytes': bundle.get('bundle_bytes', 0),
         'bundle_parts': bundle.get('bundle_parts', []),
         'protocol': _anchors_meta(protocol_full),
@@ -1632,6 +1780,8 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         'seat_plan': v2.SEAT_PLAN.get(final_level, '') if final_level else '',
         'level_reasons': level_reasons,
     }
+    if isinstance(bytelinter, dict) and bytelinter.get('facts_path'):
+        manifest['artifacts']['bytelinter_facts'] = bytelinter['facts_path']
     pack_text = render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full)
     (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     (out / 'review-pack.md').write_text(pack_text, encoding='utf-8')
@@ -1741,6 +1891,7 @@ def main(argv=None):
         arch = topo = neighbors = ''
         static = {'status': 'skipped', 'reason': 'pre-entry gate rejected'}
         bundle = {}
+        bytelinter = None
         if gate == 'PASS':
             with tempfile.TemporaryDirectory(prefix='review-head-', dir=out) as tmp:
                 source = Path(tmp)
@@ -1748,10 +1899,11 @@ def main(argv=None):
                 arch, topo, neighbors = architecture(source, rows), topology(source, rows), neighborhood(source, rows)
                 static = static_review(repo, source, out, base, head, rows, args.skip_static,
                                        unsupported, patch_bytes=patch, cpp_fact_card=args.cpp_fact_card)
+                bytelinter = _bytelinter_summary(out, rows, args.cpp_fact_card, base, head, patch)
                 if static.get('exit_code') != 2:
                     try: bundle = build_review_bundle(source, out, rows, patch, {
                         'base': base, 'head': head, 'stats': stats, 'commits': commits,
-                        'static_review': static})
+                        'static_review': static, 'bytelinter': bytelinter})
                     except Exception: bundle = {}
             if static.get('exit_code') == 2:
                 gate, reason = 'REJECT_STATIC_EXIT2', static['summary']
@@ -1800,6 +1952,7 @@ def main(argv=None):
             'stats': stats,
             'changed_files': rows,
             'static_review': static,
+            'bytelinter': bytelinter,
             'bundle_bytes': bundle.get('bundle_bytes', 0),
             'bundle_parts': bundle.get('bundle_parts', []),
             'protocol': _anchors_meta(protocol_full),
@@ -1809,6 +1962,8 @@ def main(argv=None):
             'routing_line': 'v1',
             'scenario': scenario,
         }
+        if isinstance(bytelinter, dict) and bytelinter.get('facts_path'):
+            manifest['artifacts']['bytelinter_facts'] = bytelinter['facts_path']
         pack_text = render_pack(manifest, out, arch, topo, neighbors, protocol_full, profile_full)
         (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         (out / 'review-pack.md').write_text(pack_text, encoding='utf-8')
