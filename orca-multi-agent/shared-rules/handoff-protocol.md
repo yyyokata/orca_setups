@@ -44,3 +44,15 @@ python3 ~/.orca/bots/shared-rules/extract_handoff_card.py \
 1. 脚本输出严格 `≤40` 行，可直接粘贴至 `--chat new` 或 `orca orchestration send --body-file`。
 2. 人工/Bot 仅需校对 **「关键决策 / 禁止回退点」** 与 **「精确下一步动作」** 两栏即可交割，不重读历史全文。
 3. 接棒方若需核查具体报错、参数或行号，一律按「原始上下文指针」用 `rg -n` 定点检索，禁止 `Read` 整读 `.jsonl`。
+
+## 4. 单次终态回信纪律
+
+1. **终态回信单次销账**：一律使用 `orca orchestration reply --id <msg_id>` 单次终态回信；不重复发送同一终态，确有新增事实或回答明确追问时按第 3 条据实回复。
+2. **禁止接单回执与阶段进展逐段 reply**：接单、编码中、CI 排队等中间进度只写 `orca bot item comment <n>` 或执行 Item 评论，不另发 `handoff` 或 `reply`。
+3. **真实阻塞与明确问答保留出口**：真正阻塞需拍板、终态交割、或回答明确问题（`question`）时，仍必须及时 `reply --id` 或按原场景 `handoff`，不得只写 Item comment 造成静默卡死；不按自然语言关键词猜测终态。
+
+## 5. 验收两级分层与 Fail 路由
+
+1. **Level 1（`fast-model:max` 可直接标 `Done`）**：仅限纯配置、语法、活体检查等二元验收的执行子 Item；通过后 `fast-model:max` 写台账并关闭对应 `Lead`/`Utility` 执行子 Item，不得自动关闭 `Planner` 端到端主 Item。
+2. **Level 2（`fast-model:max` 仅做 A1 取证并标 `待复核`）**：凡涉及三维度 A/B、`SHADOW → ENFORCE`、Hook/路由/状态机、审查协议/模型路由、定时播报格式改版及 `Planner` 端到端主 Item，均属此级；`fast-model:max` 只把成对 A vs B 客观指标与证据写入 Item comment / 台账并标 `待复核`（Item 保持 `Waiting`），不单独唤醒强模，搭次日 `09:30` 晨报或 `Planner` 既有审核强模签收；不得自动关闭主 Item，不得以单边 B 数据或调用次数冒充成对三维度 A/B 门禁。
+3. **Fail 路由**：未通过时先写客观报错/未达标证据到 Item comment（保持 `Waiting`）；确定性代码/测试/部署缺陷单跳打回 `Lead` 对应 `--item <n>` 子对话，方案/口径/A/B 回归问题单跳 `handoff` 唤醒 `Planner` `--chat new` 子对话。

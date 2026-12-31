@@ -1654,9 +1654,7 @@ def _resolve_bot_delivery_target(
     if explicit:
         if explicit in open_ids:
             return explicit, "explicit", home_id, ""
-        if home_id:
-            return home_id, "home_after_explicit_not_open", home_id, ""
-        return None, "", None, f"no active chat for bot:{bot_name} (Home Chat unavailable)"
+        return None, "new_chat_after_explicit_not_open", home_id, ""
     fallback = "home"
     item_num: int | None = None
     if item is not None:
@@ -1680,11 +1678,13 @@ def _resolve_bot_delivery_target(
                 )
                 if item_chat_id and item_chat_id in open_ids:
                     return item_chat_id, "item_chat", home_id, ""
-                fallback = "home_after_closed_item_chat"
+                fallback = "new_chat_after_closed_item_chat"
             else:
                 fallback = "home_after_item_owner_mismatch"
         else:
             fallback = "home_after_item_lookup_failed"
+    if fallback.startswith("new_chat"):
+        return None, fallback, home_id, ""
     if home_id:
         return home_id, fallback, home_id, ""
     return None, "", None, f"no active chat for bot:{bot_name} (Home Chat unavailable)"
@@ -1710,24 +1710,7 @@ def send_handoff(
         k: v for k, v in (env or {}).items() if not _is_caller_identity_env_key(k)
     }
 
-    def _send(target: str) -> tuple[bool, str, str]:
-        cmd = [
-            orca_bin,
-            "orchestration",
-            "send",
-            "--from",
-            "orca:background-tasks",
-            "--to",
-            f"orca_session_id:{target}",
-            "--type",
-            "status",
-            "--subject",
-            str(subject or ""),
-            "--body",
-            str(body or ""),
-            "--json",
-        ]
-        rc, out, err = cmd_runner(cmd, 30, delivery_env)
+    def _validate_send(rc: int, out: str, err: str) -> tuple[bool, str, str]:
         combined = f"{err or ''}\n{out or ''}".strip()
         if rc != 0:
             return False, f"rc={rc}: {(err or out).strip()[:300]}", combined
@@ -1749,9 +1732,56 @@ def send_handoff(
             return False, "missing result.messageId", combined
         return True, f"messageId={message_id.strip()}", combined
 
+    def _send(target: str) -> tuple[bool, str, str]:
+        cmd = [
+            orca_bin,
+            "orchestration",
+            "send",
+            "--from",
+            "orca:background-tasks",
+            "--to",
+            f"orca_session_id:{target}",
+            "--type",
+            "status",
+            "--subject",
+            str(subject or ""),
+            "--body",
+            str(body or ""),
+            "--json",
+        ]
+        rc, out, err = cmd_runner(cmd, 30, delivery_env)
+        return _validate_send(rc, out, err)
+
+    def _send_new_chat() -> tuple[bool, str, str]:
+        cmd = [
+            orca_bin,
+            "orchestration",
+            "send",
+            "--from",
+            "orca:background-tasks",
+            "--to",
+            f"bot:{bot}",
+            "--chat",
+            "new",
+            "--type",
+            "handoff",
+            "--subject",
+            str(subject or ""),
+            "--body",
+            str(body or ""),
+            "--json",
+        ]
+        rc, out, err = cmd_runner(cmd, 30, delivery_env)
+        return _validate_send(rc, out, err)
+
     target, source, home_id, resolve_err = _resolve_bot_delivery_target(
         orca_bin, bot, chat=chat, item=item, env=delivery_env, cmd_runner=cmd_runner
     )
+    if source.startswith("new_chat"):
+        ok_new, detail_new, _ = _send_new_chat()
+        if ok_new:
+            return True, f"chat=new ({source}): {detail_new}"
+        return False, f"chat=new ({source}): {detail_new[:300]}"
     if not target:
         return False, f"target resolution failed: {resolve_err}"
 
@@ -1764,12 +1794,12 @@ def send_handoff(
     if not _is_closed_or_missing_chat_error(combined, ""):
         return False, f"chat={target}: {detail[:300]}"
 
-    if home_id and home_id != target:
-        ok2, detail2, _ = _send(home_id)
+    if target != home_id:
+        ok2, detail2, _ = _send_new_chat()
         if ok2:
-            return True, f"chat={home_id} fallback from chat={target}: {detail2}"
+            return True, f"chat=new fallback from chat={target}: {detail2}"
         return False, (
-            f"chat={home_id} fallback failed: {detail2[:220]} "
+            f"chat=new fallback failed: {detail2[:220]} "
             f"(after chat={target}: {detail[:200]})"
         )
     return False, f"chat={target}: {detail[:300]}"

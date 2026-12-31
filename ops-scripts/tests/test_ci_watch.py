@@ -147,20 +147,41 @@ class FakeRunner:
             if res is not None:
                 return res
         if cmd[1:3] == ["orchestration", "send"]:
-            if len(cmd) != 14:
-                raise AssertionError(f"unexpected orchestration send argv: {cmd}")
             if cmd[3:6] != ["--from", "orca:background-tasks", "--to"]:
                 raise AssertionError(f"unexpected sender: {cmd}")
-            if cmd[7:9] != ["--type", "status"]:
-                raise AssertionError(f"unexpected type: {cmd}")
             to = cmd[6]
-            prefix = "orca_session_id:"
-            if not to.startswith(prefix) or to.count(prefix) != 1 or not to[len(prefix):].strip():
-                raise AssertionError(f"bad target address: {cmd}")
-            if cmd[9] != "--subject" or cmd[11] != "--body" or cmd[13] != "--json":
-                raise AssertionError(f"unexpected flags: {cmd}")
-            if any(flag in cmd for flag in ("--chat", "--item", "--body-file")):
-                raise AssertionError(f"forbidden orchestration flag: {cmd}")
+            if "--chat" in cmd:
+                # Closed-target fallback: --to bot:<name> --chat new --type handoff.
+                if len(cmd) != 16:
+                    raise AssertionError(f"unexpected new-chat send argv: {cmd}")
+                if cmd[7:11] != ["--chat", "new", "--type", "handoff"]:
+                    raise AssertionError(f"unexpected new-chat flags: {cmd}")
+                if not to.startswith("bot:") or to.count("bot:") != 1 or not to[len("bot:"):].strip():
+                    raise AssertionError(f"bad new-chat bot address: {cmd}")
+                if cmd[11] != "--subject" or cmd[13] != "--body" or cmd[15] != "--json":
+                    raise AssertionError(f"unexpected new-chat flags: {cmd}")
+                if "--item" in cmd or "--body-file" in cmd:
+                    raise AssertionError(f"forbidden orchestration flag: {cmd}")
+                chat_id = "new"
+                is_new_chat = True
+                subject = cmd[12]
+                body = cmd[14]
+            else:
+                if len(cmd) != 14:
+                    raise AssertionError(f"unexpected orchestration send argv: {cmd}")
+                if cmd[7:9] != ["--type", "status"]:
+                    raise AssertionError(f"unexpected type: {cmd}")
+                prefix = "orca_session_id:"
+                if not to.startswith(prefix) or to.count(prefix) != 1 or not to[len(prefix):].strip():
+                    raise AssertionError(f"bad target address: {cmd}")
+                if cmd[9] != "--subject" or cmd[11] != "--body" or cmd[13] != "--json":
+                    raise AssertionError(f"unexpected flags: {cmd}")
+                if "--item" in cmd or "--body-file" in cmd:
+                    raise AssertionError(f"forbidden orchestration flag: {cmd}")
+                chat_id = to[len(prefix):]
+                is_new_chat = False
+                subject = cmd[10]
+                body = cmd[12]
             leaked = [
                 key
                 for key in (env or {})
@@ -169,13 +190,13 @@ class FakeRunner:
             ]
             if leaked:
                 raise AssertionError(f"identity env leaked: {sorted(leaked)}")
-            chat_id = to[len(prefix):]
             self.sent_messages.append({
                 "cmd": list(cmd),
                 "chat_id": chat_id,
                 "to": to,
-                "subject": cmd[10],
-                "body": cmd[12],
+                "new_chat": is_new_chat,
+                "subject": subject,
+                "body": body,
                 "env": dict(env or {}),
             })
             if self.send_script:
@@ -215,7 +236,7 @@ class CiWatchTest(unittest.TestCase):
         self.state_file = os.path.join(self.tmp.name, "state", "ci-watch.json")
         self.env = {"ORCA_CLI_COMMAND": "orca", "HOME": self.tmp.name}
 
-    def add(self, *, sha=SHA, mr="7", max_wait=5.0, stale=45.0, now=T0):
+    def add(self, *, sha=SHA, mr="7", max_wait=5.0, stale=45.0, now=T0, chat=None):
         return cw.add_watch(
             self.state_file,
             repo=REPO,
@@ -223,6 +244,7 @@ class CiWatchTest(unittest.TestCase):
             sha=sha,
             item=12,
             bot="lead",
+            chat=chat,
             max_wait_hours=max_wait,
             stale_minutes=stale,
             now=now,
@@ -398,12 +420,12 @@ class CiWatchTest(unittest.TestCase):
         home = "home-sess-1"
         item_chat = "item-sess-12"
         cases = [
-            ("active_item_chat", self._open_chats(home, item_chat), self._item_show("lead", item_chat), item_chat),
-            ("closed_item_chat", self._open_chats(home, item_chat, closed=True), self._item_show("lead", item_chat), home),
-            ("owner_mismatch", self._open_chats(home, item_chat), self._item_show("other", item_chat), home),
-            ("item_lookup_missing", self._open_chats(home, item_chat), None, home),
+            ("active_item_chat", self._open_chats(home, item_chat), self._item_show("lead", item_chat), "item_chat", item_chat),
+            ("closed_item_chat", self._open_chats(home, item_chat, closed=True), self._item_show("lead", item_chat), "new_chat", "new"),
+            ("owner_mismatch", self._open_chats(home, item_chat), self._item_show("other", item_chat), "home", home),
+            ("item_lookup_missing", self._open_chats(home, item_chat), None, "home", home),
         ]
-        for name, chats, item_show, expected_chat in cases:
+        for name, chats, item_show, route, expected_chat in cases:
             with self.subTest(name=name):
                 self.add()
                 runner = FakeRunner()
@@ -419,12 +441,19 @@ class CiWatchTest(unittest.TestCase):
                 self.assertEqual(len(runner.sent_messages), 1)
                 sent = runner.sent_messages[0]
                 self.assertEqual(sent["chat_id"], expected_chat)
-                self.assertEqual(sent["to"], f"orca_session_id:{expected_chat}")
                 self.assertEqual(sent["cmd"][1:3], ["orchestration", "send"])
                 self.assertEqual(sent["cmd"][3:5], ["--from", "orca:background-tasks"])
-                self.assertNotIn("--chat", sent["cmd"])
                 self.assertNotIn("--item", sent["cmd"])
                 self.assertNotIn("--body-file", sent["cmd"])
+                if route == "new_chat":
+                    self.assertEqual(sent["to"], "bot:lead")
+                    self.assertTrue(sent["new_chat"])
+                    self.assertEqual(sent["cmd"][7:11], ["--chat", "new", "--type", "handoff"])
+                    self.assertNotIn(home, sent["cmd"])
+                else:
+                    self.assertEqual(sent["to"], f"orca_session_id:{expected_chat}")
+                    self.assertFalse(sent["new_chat"])
+                    self.assertNotIn("--chat", sent["cmd"])
                 self.assertEqual(
                     sum(1 for c in runner.calls if c[1:4] == ["bot", "chats", "--bot"]),
                     1,
@@ -434,7 +463,7 @@ class CiWatchTest(unittest.TestCase):
                     1,
                 )
 
-    def test_closed_or_missing_target_falls_back_once_to_home(self):
+    def test_closed_or_missing_target_falls_back_once_to_new_chat(self):
         home = "home-sess-1"
         item_chat = "item-sess-12"
         provider = FakeProvider()
@@ -461,7 +490,14 @@ class CiWatchTest(unittest.TestCase):
         self.assertTrue(r["woke_bot"])
         self.assertTrue(r["remove"])
         self.assertEqual(cw.list_watches(self.state_file), [])
-        self.assertEqual([m["chat_id"] for m in runner.sent_messages], [item_chat, home])
+        self.assertEqual([m["chat_id"] for m in runner.sent_messages], [item_chat, "new"])
+        self.assertEqual(runner.sent_messages[1]["to"], "bot:lead")
+        self.assertTrue(runner.sent_messages[1]["new_chat"])
+        self.assertEqual(
+            runner.sent_messages[1]["cmd"][7:11],
+            ["--chat", "new", "--type", "handoff"],
+        )
+        self.assertNotIn(home, runner.sent_messages[1]["cmd"])
         self.assertEqual(
             sum(1 for c in runner.calls if c[1:4] == ["bot", "chats", "--bot"]),
             1,
@@ -487,27 +523,67 @@ class CiWatchTest(unittest.TestCase):
         r2 = summary2["results"][0]
         self.assertFalse(r2["woke_bot"])
         self.assertFalse(r2["remove"])
-        self.assertIn("fallback failed", r2["error"])
+        self.assertIn("chat=new fallback failed", r2["error"])
         self.assertEqual(len(cw.list_watches(self.state_file)), 1)
-        self.assertEqual([m["chat_id"] for m in runner2.sent_messages], [item_chat, home])
+        self.assertEqual([m["chat_id"] for m in runner2.sent_messages], [item_chat, "new"])
+        self.assertEqual(runner2.sent_messages[1]["to"], "bot:lead")
+        self.assertTrue(runner2.sent_messages[1]["new_chat"])
+        self.assertNotIn(home, runner2.sent_messages[1]["cmd"])
         self.assertEqual(
             sum(1 for c in runner2.calls if c[1:4] == ["bot", "chats", "--bot"]),
             1,
         )
 
+        # Item chat is open in the list but the real send reports closed -> fallback to
+        # --chat new; if that fallback also fails, the watch is retained for retry.
         self.add()
         runner3 = FakeRunner()
         runner3.default_home_chat = home
         runner3.bot_chats_map["lead"] = self._open_chats(home, item_chat)
+        runner3.item_show_map["12"] = self._item_show("lead", item_chat)
         runner3.send_script = [
             (1, self._err_json("session_caller_not_live", "its chat was closed"), ""),
+            (0, json.dumps({"ok": True, "result": {"messageId": "msg-fallback"}}), ""),
         ]
         summary3 = self.poll(provider, live=True, runner=runner3)
         r3 = summary3["results"][0]
-        self.assertFalse(r3["woke_bot"])
-        self.assertFalse(r3["remove"])
-        self.assertEqual([m["chat_id"] for m in runner3.sent_messages], [home])
+        self.assertTrue(r3["woke_bot"])
+        self.assertTrue(r3["remove"])
+        self.assertEqual([m["chat_id"] for m in runner3.sent_messages], [item_chat, "new"])
+        self.assertEqual(runner3.sent_messages[1]["to"], "bot:lead")
+        self.assertTrue(runner3.sent_messages[1]["new_chat"])
+        self.assertEqual(cw.list_watches(self.state_file), [])
+
+        # Home itself closed -> no second fallback, watch retained.
+        self.add()
+        runner4 = FakeRunner()
+        runner4.default_home_chat = home
+        runner4.send_script = [
+            (1, self._err_json("session_caller_not_live", "its chat was closed"), ""),
+        ]
+        summary4 = self.poll(provider, live=True, runner=runner4)
+        r4 = summary4["results"][0]
+        self.assertFalse(r4["woke_bot"])
+        self.assertFalse(r4["remove"])
+        self.assertEqual([m["chat_id"] for m in runner4.sent_messages], [home])
         self.assertEqual(len(cw.list_watches(self.state_file)), 1)
+
+    def test_explicit_closed_chat_routes_new_chat_never_home(self):
+        home = "home-sess-1"
+        self.add(chat="sess-closed")
+        runner = FakeRunner()
+        runner.default_home_chat = home
+        runner.bot_chats_map["lead"] = self._open_chats(home, "sess-closed", closed=True)
+        summary = self.poll(FakeProvider(), live=True, runner=runner)
+        r = summary["results"][0]
+        self.assertTrue(r["woke_bot"])
+        self.assertTrue(r["remove"])
+        self.assertEqual([m["chat_id"] for m in runner.sent_messages], ["new"])
+        sent = runner.sent_messages[0]
+        self.assertEqual(sent["to"], "bot:lead")
+        self.assertTrue(sent["new_chat"])
+        self.assertEqual(sent["cmd"][7:11], ["--chat", "new", "--type", "handoff"])
+        self.assertNotIn(home, sent["cmd"])
 
     def test_identity_env_stripped_for_cron_and_delivery(self):
         injected = {

@@ -854,6 +854,18 @@ def _worktree_parent_dir_hit(seg: list[str]) -> str | None:
 def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     if _owner_override(cmd): return None
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
+    try:
+        _hsg_dir = os.path.dirname(os.path.abspath(__file__))
+        if _hsg_dir not in sys.path: sys.path.insert(0, _hsg_dir)
+        import home_shadow_gates as _hsg
+        _hsg.observe(
+            cmd, payload, sid,
+            tel=_tel, owner_override=_owner_override,
+            strip_heredocs=_strip_heredocs, exec_tokens=_exec_tokens,
+            lex_segments=_lex_segments,
+        )
+    except Exception:
+        pass
     hits: list[tuple[str, str]] = []
     if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
     if d := _check_py_json(cmd): hits.append(("bash_py_json_gate", d))

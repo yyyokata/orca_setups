@@ -1483,5 +1483,289 @@ class TestArgusWriteGate(unittest.TestCase):
                 self.assertEqual(kind, "rewrite", f"must allow: {cmd}: {val!r}")
 
 
+class TestHomeShadowGates(unittest.TestCase):
+    """Item 460 P1 SHADOW rules: bare bot --to, duplicate reply msg_id, direct prod edits."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="item460_shadow_")
+        self.addCleanup(self._td.cleanup)
+        self.dir = Path(self._td.name)
+        self.telemetry = self.dir / "telemetry.jsonl"
+        self.state = self.dir / "shadow_state.json"
+        self.mod = load_module("home_shadow_gates_ut", str(HOOK_DIR / "home_shadow_gates.py"))
+        self.pbg = load_module("pre_bash_guard_shadow_ut", BASH_HOOK)
+        self.sid = "sess_item460_shadow"
+
+    def _env(self, **extra):
+        return _isolated_env(
+            OPS_TELEMETRY_PATH=str(self.telemetry),
+            ORCA_HOME_SHADOW_STATE=str(self.state),
+            ORCA_AGENT_SESSION_ID=self.sid,
+            HOME=str(self.dir),
+            **extra,
+        )
+
+    def _run_raw(self, cmd, env=None):
+        data = json.dumps(bash_payload(cmd), ensure_ascii=False).encode("utf-8")
+        proc = subprocess.run(
+            [sys.executable, BASH_HOOK],
+            input=data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10.0,
+            env=env if env is not None else self._env(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        stdout = proc.stdout.decode("utf-8", "replace").strip()
+        return (json.loads(stdout) if stdout else {}), proc.stderr.decode("utf-8", "replace")
+
+    def _shadow_records(self):
+        if not self.telemetry.exists():
+            return []
+        out = []
+        for line in self.telemetry.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("action") == "shadow_hit":
+                out.append(rec)
+        return out
+
+    def _observe(self, cmd, *, sid=None, now=None, state_path=None):
+        calls = []
+        buf = io.StringIO()
+
+        def tel_fn(action, saved=0, code=0, **extra):
+            calls.append({"action": action, "saved": saved, "code": code, **extra})
+
+        hits = self.mod.observe(
+            cmd,
+            {"session_id": sid or self.sid},
+            sid or self.sid,
+            tel=tel_fn,
+            now=now,
+            state_path=str(state_path or self.state),
+            stream=buf,
+            owner_override=self.pbg._owner_override,
+            strip_heredocs=self.pbg._strip_heredocs,
+            exec_tokens=self.pbg._exec_tokens,
+            lex_segments=self.pbg._lex_segments,
+        )
+        return hits, calls, buf.getvalue()
+
+    def test_bare_bot_to_shadow_table(self):
+        positives = [
+            "orca orchestration send --to bot:Planner --type handoff --subject s --body b",
+            "orca orchestration send --to=bot:Utility --type question --subject s --body b",
+            "env FOO=1 orca orchestration send --json --to bot:Planner --type handoff --subject s --body b",
+            "orca orchestration send --to bot:Planner --type handoff --subject s --body b --json",
+        ]
+        for cmd in positives:
+            with self.subTest(cmd=cmd):
+                self.state.unlink(missing_ok=True)
+                hits, calls, stderr = self._observe(cmd)
+                self.assertEqual(hits, ["bare_bot_to_shadow"])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["rule"], "bare_bot_to_shadow")
+                self.assertEqual(calls[0]["mode"], "SHADOW")
+                self.assertEqual(len(stderr.splitlines()), 1)
+                self.assertIn("bare_bot_to_shadow", stderr)
+        negatives = [
+            "orca orchestration send --to bot:Planner --chat new --type handoff --subject s --body b",
+            "orca orchestration send --to bot:Utility --chat=abc --type question --subject s --body b",
+            "orca orchestration send --to bot:Planner --item 459 --type handoff --subject s --body b",
+            "orca orchestration send --to=bot:Utility --item=459 --type handoff --subject s --body b",
+            "orca orchestration send --to bot:测试员 --type handoff --subject s --body b",
+            "orca orchestration send --to bot:测试员 --type handoff --subject s --body 'orca orchestration send --to bot:Utility --type handoff'",
+            "orca orchestration send --to bot:测试员 --type handoff --subject s --body text orca orchestration send --to bot:Planner",
+            "echo \"orca orchestration send --to bot:Planner --type handoff --subject s --body b\"",
+            "orca orchestration send --to bot:Planner --type handoff --help --subject s --body b",
+            "orca orchestration reply --to bot:Planner --id msg_1 --body b",
+        ]
+        for cmd in negatives:
+            with self.subTest(cmd=cmd):
+                hits, calls, stderr = self._observe(cmd)
+                self.assertEqual(hits, [], f"unexpected hit for {cmd!r}")
+                self.assertEqual(calls, [])
+                self.assertEqual(stderr, "")
+
+    def test_direct_prod_edit_shadow_table(self):
+        positives = [
+            "cp /tmp/x.py ~/.claude/hooks/pre_bash_guard.py",
+            "cp /tmp/x.py ~/.claude/hooks/pre_bash_guard.py",
+            "mv /tmp/x.py ~/.orca/bots/bot-4/scripts/cron_canary_gate.py",
+            "install -m 644 /tmp/x.py ~/.orca/bots/bot-4/scripts/new_script.py",
+            "echo 'x=1' > ~/.claude/hooks/foo.py",
+            "printf x >> ~/.orca/bots/bot-4/scripts/foo.py",
+            "cat > ~/.claude/hooks/foo.py <<'EOF'\nprint(1)\nEOF",
+            "tee ~/.claude/hooks/foo.py < /tmp/input.txt",
+            "sed -i 's/a/b/' ~/.claude/hooks/foo.py",
+            "rm ~/.claude/hooks/foo.py",
+            "cp /tmp/x.py \"$HOME/.claude/hooks/foo.py\"",
+            "cp /tmp/x.py '${HOME}/.orca/bots/bot-4/scripts/foo.py'",
+            "echo 'x=1' >~/.claude/hooks/foo.py",
+            "echo 'x=1' >>~/.claude/hooks/foo.py",
+            "cat >~/.claude/hooks/foo.py <<'EOF'\nprint(1)\nEOF",
+            "printf x 1>~/.orca/bots/bot-4/scripts/foo.py",
+            "printf x 1>>~/.orca/bots/bot-4/scripts/foo.py",
+            "echo x &>~/.claude/hooks/foo.py",
+            "echo x &> ~/.claude/hooks/foo.py",
+            "cp /tmp/x.py ~/.claude/hooks/foo.py >/dev/null",
+            "cp /tmp/x.py ~/.claude/hooks/foo.py 2>/dev/null",
+            "cp /tmp/x.py ~/.claude/hooks/foo.py >/dev/null 2>&1",
+            "rm </dev/null ~/.claude/hooks/foo.py",
+        ]
+        for cmd in positives:
+            with self.subTest(cmd=cmd):
+                self.state.unlink(missing_ok=True)
+                hits, calls, stderr = self._observe(cmd)
+                self.assertEqual(hits, ["direct_prod_edit_shadow"], f"missed {cmd!r}")
+                self.assertEqual(calls[0]["rule"], "direct_prod_edit_shadow")
+                self.assertEqual(calls[0]["mode"], "SHADOW")
+                self.assertEqual(len(stderr.splitlines()), 1)
+        negatives = [
+            "python3 ~/.orca/bots/bot-4/scripts/deploy_script.py --tag item460 /tmp/x.py ~/.claude/hooks/foo.py",
+            "python3 ~/.orca/bots/bot-4/scripts/deploy_script.py --tag item460 /tmp/x.py ~/.claude/hooks/foo.py",
+            "~/.orca/bots/bot-4/scripts/deploy_script.py --tag item460 /tmp/x.py ~/.claude/hooks/foo.py",
+            "cat ~/.claude/hooks/pre_bash_guard.py",
+            "ls -la ~/.claude/hooks/",
+            "grep -n foo ~/.claude/hooks/pre_bash_guard.py",
+            "sha256sum ~/.orca/bots/bot-4/scripts/cron_canary_gate.py",
+            "sed -n '1,20p' ~/.claude/hooks/pre_bash_guard.py",
+            "cp ~/.claude/hooks/pre_bash_guard.py /tmp/backup.py",
+            "head -5 ~/.orca/bots/bot-4/scripts/deploy_script.py",
+            "git diff -- ~/.claude/hooks/pre_bash_guard.py",
+            "echo \"cp /tmp/x.py ~/.claude/hooks/foo.py\"",
+            "orca orchestration send --to bot:测试员 --body \"cp /tmp/x.py ~/.claude/hooks/foo.py\"",
+            "cp /tmp/x.py /tmp/foo.py",
+            "cp /tmp/x.py ~/.orca/bots/bot-4/scripts/foo.txt",
+            "cp /tmp/x.py ~/.orca/bots/bot-3/scripts/foo.py",
+            "python3 -c \"open('~/.claude/hooks/foo.py','w').write('x')\"",
+            "cat ~/.claude/hooks/foo.py 2>/dev/null",
+            "cat </dev/null ~/.claude/hooks/foo.py",
+            "cp /tmp/x.py /tmp/foo.py 2>/dev/null",
+        ]
+        for cmd in negatives:
+            with self.subTest(cmd=cmd):
+                hits, calls, stderr = self._observe(cmd)
+                self.assertEqual(hits, [], f"unexpected hit for {cmd!r}")
+                self.assertEqual(calls, [])
+                self.assertEqual(stderr, "")
+
+    def test_dup_reply_msgid_key_window_and_cross_session(self):
+        cmd = "orca orchestration reply --id msg_item460_dup --body 'done 终态'"
+        hits, calls, stderr = self._observe(cmd, sid="sid-A", now=1000.0)
+        self.assertEqual(hits, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(stderr, "")
+        # Same (session_id, msg_id) within 10 minutes -> 2nd hit.
+        hits, calls, stderr = self._observe(cmd, sid="sid-A", now=1000.0 + 599.0)
+        self.assertEqual(hits, ["dup_reply_msgid_shadow"])
+        self.assertEqual(calls[0]["rule"], "dup_reply_msgid_shadow")
+        self.assertEqual(len(stderr.splitlines()), 1)
+        # Different session with same msg_id is independent (first reply, no hit).
+        hits, _, _ = self._observe(cmd, sid="sid-B", now=1000.0 + 1.0)
+        self.assertEqual(hits, [])
+        # Different msg_id in same session is independent.
+        hits, _, _ = self._observe("orca orchestration reply --id msg_item460_other --body ok", sid="sid-A", now=1000.0 + 2.0)
+        self.assertEqual(hits, [])
+        # A never-hit session's first reply does not collide with A's state.
+        hits, _, _ = self._observe(cmd, sid="sid-B", now=1000.0 + 2.0)
+        self.assertEqual(hits, ["dup_reply_msgid_shadow"])
+        # Exact 10-minute boundary is expired (not a hit).
+        state2 = self.dir / "boundary.json"
+        hits, _, _ = self._observe(cmd, sid="sid-C", now=2000.0, state_path=state2)
+        self.assertEqual(hits, [])
+        hits, _, _ = self._observe(cmd, sid="sid-C", now=2600.0, state_path=state2)
+        self.assertEqual(hits, [])
+        # A second reply after the boundary resets the window and is tracked again.
+        hits, _, _ = self._observe(cmd, sid="sid-C", now=2600.0 + 599.0, state_path=state2)
+        self.assertEqual(hits, ["dup_reply_msgid_shadow"])
+        # State file is bounded and expired entries are pruned.
+        state3 = self.dir / "bounded.json"
+        for i in range(140):
+            hits, _, _ = self._observe(
+                f"orca orchestration reply --id msg_item460_bound_{i} --body ok",
+                sid=f"sid-bound-{i}", now=5000.0, state_path=state3,
+            )
+            self.assertEqual(hits, [])
+        data = json.loads(state3.read_text(encoding="utf-8"))
+        total = sum(len(v) for v in data["replies"].values())
+        self.assertLessEqual(total, 128)
+        self.assertGreater(total, 0)
+        # Corrupt state fail-open: first observe never raises and never false-hits.
+        corrupt = self.dir / "corrupt.json"
+        corrupt.write_text("{not json", encoding="utf-8")
+        hits, _, _ = self._observe(cmd, sid="sid-D", now=3000.0, state_path=corrupt)
+        self.assertEqual(hits, [])
+        # Unwritable state path fail-open.
+        hits, _, _ = self._observe(cmd, sid="sid-E", now=3000.0, state_path=str(self.dir))
+        self.assertEqual(hits, [])
+
+    def test_shadow_rules_emit_telemetry_stderr_without_changing_decision(self):
+        # bare_bot_to
+        obj, stderr = self._run_raw("orca orchestration send --to bot:Planner --type handoff --subject s --body b")
+        self.assertNotEqual(outcome(obj)[0], "deny")
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertIn("bare_bot_to_shadow", stderr)
+        recs = self._shadow_records()
+        self.assertEqual([r["rule"] for r in recs], ["bare_bot_to_shadow"])
+        self.assertEqual(recs[0]["mode"], "SHADOW")
+        self.assertEqual(recs[0]["component"], "pre_bash_guard")
+        # direct_prod_edit
+        direct_hits = [
+            "cp /tmp/x.py ~/.claude/hooks/probe_never_executed.py",
+            "echo 'x=1' >~/.claude/hooks/probe_never_executed.py",
+            "printf x 1>~/.orca/bots/bot-4/scripts/probe_never_executed.py",
+            "cp /tmp/x.py ~/.claude/hooks/probe_never_executed.py 2>/dev/null",
+            "rm </dev/null ~/.claude/hooks/probe_never_executed.py",
+        ]
+        for cmd in direct_hits:
+            self.telemetry.unlink(missing_ok=True)
+            obj, stderr = self._run_raw(cmd)
+            self.assertNotEqual(outcome(obj)[0], "deny", cmd)
+            self.assertEqual(len(stderr.splitlines()), 1, (cmd, stderr))
+            self.assertIn("direct_prod_edit_shadow", stderr)
+            recs = self._shadow_records()
+            self.assertEqual([r["rule"] for r in recs], ["direct_prod_edit_shadow"], cmd)
+        self.telemetry.unlink(missing_ok=True)
+        for cmd in (
+            "cat ~/.claude/hooks/probe_never_executed.py",
+            "cp /tmp/x.py /tmp/probe_never_executed.py",
+            "python3 ~/.orca/bots/bot-4/scripts/deploy_script.py --tag item460 /tmp/x.py ~/.claude/hooks/probe.py",
+        ):
+            obj, stderr = self._run_raw(cmd)
+            self.assertNotEqual(outcome(obj)[0], "deny", cmd)
+            self.assertEqual(stderr, "", cmd)
+        self.assertEqual(
+            [r["rule"] for r in self._shadow_records() if r.get("rule") == "direct_prod_edit_shadow"], [])
+        # dup_reply_msgid: first reply no hit, second reply hits.
+        self.telemetry.unlink(missing_ok=True)
+        reply = "orca orchestration reply --id msg_item460_hook --body ok"
+        obj1, stderr1 = self._run_raw(reply)
+        self.assertNotEqual(outcome(obj1)[0], "deny")
+        self.assertEqual(stderr1, "")
+        self.assertEqual(self._shadow_records(), [])
+        obj2, stderr2 = self._run_raw(reply)
+        self.assertNotEqual(outcome(obj2)[0], "deny")
+        self.assertEqual(len(stderr2.splitlines()), 1)
+        self.assertIn("dup_reply_msgid_shadow", stderr2)
+        recs = self._shadow_records()
+        self.assertEqual([r["rule"] for r in recs], ["dup_reply_msgid_shadow"])
+        # Existing hard-deny decision is unchanged.
+        objd, _ = self._run_raw("cli-tool review-bot native-security result update --id 501 --status confirmed")
+        self.assertEqual(outcome(objd)[0], "deny")
+        # Owner override suppresses new shadow hits (still never blocks).
+        self.telemetry.unlink(missing_ok=True)
+        for cmd in (
+            "ORCA_OWNER_OVERRIDE=1 orca orchestration send --to bot:Planner --type handoff --subject s --body b",
+            "ORCA_OWNER_OVERRIDE=1 cp /tmp/x.py ~/.claude/hooks/probe.py",
+        ):
+            obj, stderr = self._run_raw(cmd)
+            self.assertNotEqual(outcome(obj)[0], "deny")
+            self.assertEqual(stderr, "")
+        self.assertEqual(self._shadow_records(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

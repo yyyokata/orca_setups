@@ -693,7 +693,7 @@ def send_handoff(
     subject: str,
     body: str,
     *,
-    new_chat: bool = False,
+    new_chat: bool = True,
     env: dict[str, str],
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
 ) -> tuple[bool, str]:
@@ -843,7 +843,7 @@ def execute_canary_gate(
                 UTILITY_ADDR,
                 "4h 灰度校正 / A1 熔断命中红线告警",
                 alert_body,
-                new_chat=False,
+                new_chat=True,
                 env=run_env,
                 cmd_runner=cmd_runner,
             )
