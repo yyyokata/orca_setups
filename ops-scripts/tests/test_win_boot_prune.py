@@ -294,13 +294,15 @@ class WrapperGateTests(unittest.TestCase):
         self.assertEqual(self.sb.backup_names(), [])
 
     def test_snapshot_gate_cases_skip_harmlessly(self):
-        self.sb.db.write_bytes(b"x" * 8)
+        self.sb.db.write_bytes(b"x")
+        for name in ("orchestration.db", "bot-items.sqlite"):
+            (self.sb.orca / name).write_bytes(b"")
         cases = [
             ("missing", lambda: self.sb.snapshot.unlink(missing_ok=True), "snapshot_missing"),
             ("stale", lambda: (write_valid_snapshot(self.sb.snapshot, self.old_ms), os.utime(self.sb.snapshot, (time.time() - 49 * 3600, time.time() - 49 * 3600))), "snapshot_stale"),
-            ("bad_json", lambda: self.sb.snapshot.write_text("{broken", encoding="utf-8"), "snapshot_invalid_json"),
-            ("empty", lambda: self.sb.snapshot.write_text(json.dumps({"ok": True, "result": {"bots": ["b"], "chats": []}}), encoding="utf-8"), "snapshot_empty_chats"),
-            ("no_home", lambda: self.sb.snapshot.write_text(json.dumps({"ok": True, "result": {"bots": ["b"], "chats": [{"id": "x", "closed": True}]}}), encoding="utf-8"), "snapshot_no_home"),
+            ("bad_json", lambda: self.sb.snapshot.write_text("{broken", encoding="utf-8"), "bot_chats_unreadable"),
+            ("empty", lambda: self.sb.snapshot.write_text(json.dumps({"ok": True, "result": {"bots": ["b"], "chats": []}}), encoding="utf-8"), "bot_chats_empty"),
+            ("no_home", lambda: self.sb.snapshot.write_text(json.dumps({"ok": True, "result": {"bots": ["b"], "chats": [{"id": "x", "closed": True}]}}), encoding="utf-8"), "bot_chats_no_home"),
         ]
         for name, prep, expected in cases:
             with self.subTest(case=name):
@@ -443,6 +445,14 @@ class WrapperCoreContractTests(unittest.TestCase):
         self.assertNotIn("--dry-run", args)
         backup_arg = args[args.index("--backup-dir") + 1]
         self.assertTrue(backup_arg.startswith(str(self.sb.backups / "session-db-")))
+        space_stub = self._stub_core({"ok": False, "errors": [{"code": "insufficient_space", "message": "forced"}]}, exit_code=2)
+        self.sb.log.unlink(missing_ok=True)
+        proc = self.sb.run(self.sb.env(min_bytes="1", pgrep_rc=1, core=space_stub))
+        self.assertEqual(proc.returncode, 0)
+        log = self.sb.log_text()
+        self.assertIn("core_precheck_failed", log)
+        self.assertIn("insufficient_space", log)
+        self.assertEqual(self.sb.backup_names(), names)
 
     def test_integrity_not_ok_does_not_clean_backups(self):
         names = ["session-db-20260101-000001", "session-db-20260101-000002", "session-db-20260101-000003"]

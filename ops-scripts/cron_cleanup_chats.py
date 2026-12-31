@@ -2263,21 +2263,14 @@ def cleanup_idle_workers_once(orca_bin: str, *, live: bool, env: dict[str, str],
     out["ok"] = not out["errors"]; return out
 
 
-def validate_bot_chats_snapshot(bots: Any, chats: Any) -> list[dict[str, Any]]:
+def write_bot_chats_snapshot(path: str, bots: list[str], chats: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(bots, list) or not bots or not all(isinstance(b, str) and b.strip() for b in bots):
         raise ValueError("snapshot bots must be a non-empty string list")
-    if not isinstance(chats, list) or not chats:
-        raise ValueError("snapshot chats must be a non-empty list")
-    if not all(isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] for c in chats):
-        raise ValueError("snapshot chats must be objects with non-empty string id")
+    if not isinstance(chats, list) or not chats or not all(isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] for c in chats):
+        raise ValueError("snapshot chats must be non-empty objects with non-empty string id")
     if not any(c.get("home") is True for c in chats):
         raise ValueError("snapshot chats must include at least one home chat")
-    return chats
-
-
-def write_bot_chats_snapshot(path: str, bots: list[str], chats: list[dict[str, Any]]) -> dict[str, Any]:
-    bots = [b.strip() for b in bots] if isinstance(bots, list) and all(isinstance(b, str) for b in bots) else bots
-    validate_bot_chats_snapshot(bots, chats)
+    bots = [b.strip() for b in bots]
     payload = {"ok": True, "result": {"bots": bots, "chats": chats}}
     parent = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(parent, exist_ok=True)
@@ -2292,17 +2285,13 @@ def write_bot_chats_snapshot(path: str, bots: list[str], chats: list[dict[str, A
         os.replace(tmp_path, path)
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            try: os.fsync(dir_fd)
+            finally: os.close(dir_fd)
         except OSError:
             pass
     except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        try: os.unlink(tmp_path)
+        except OSError: pass
         raise
     return {"path": path, "bots": len(bots), "chats": len(chats), "homeChats": sum(1 for c in chats if c.get("home") is True)}
 
