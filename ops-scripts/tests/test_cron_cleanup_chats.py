@@ -200,6 +200,8 @@ class HelperRulesTests(unittest.TestCase):
     def test_zombie_constants_and_time_scale_gate(self):
         self.assertEqual(cc.MAIL_SETTLE_GRACE_H, 2.0)
         self.assertEqual(cc.MAIL_FENCED_CLOSED_NOTE, "目标已关受 Orca `consumer_fenced` 锁定，需 UI 手动关闭")
+        self.assertIn("源发送方会话已关闭", cc.INBOUND_FENCED_CLOSED_NOTE)
+        self.assertIn("session_caller_not_live", cc.INBOUND_FENCED_CLOSED_NOTE)
         self.assertEqual(cc.ORPHAN_WAKE_GRACE_H, 2.0)
         cases = [
             (["测试员"], ["c1"], None, 0.5, True),
@@ -358,11 +360,11 @@ class ClassifyRulesTests(unittest.TestCase):
             ("active_worker", {"openTasks": [task], "activeDc": [{"c": "c-1", "n": 1}]}, "active_worker"),
             ("virtual", {"openReqs": [{"mf": "orca_session_id:sid-missing", "mt": "orca_session_id:c-1", "mid": "msg-v", "mread": 1, "tbi": ""}]}, "virtual_handle_terminal_not_found"),
             ("orphan", {"openTasks": [task]}, "orphan_blocked_task_fenced"),
-            ("inbound_mread1", {"liveSessions": {"sid-from": 1}, "sessions": {"SID-FROM": {"conv": "源标题"}}, "openReqs": [inbound_req]}, "inbound_open_request_unreplied"),
+            ("inbound_mread1", {"liveSessions": {"sid-from": 1}, "globalOpenSessions": {"sid-from": 1}, "sessions": {"SID-FROM": {"conv": "源标题"}}, "openReqs": [inbound_req]}, "inbound_open_request_unreplied"),
             ("outbound", {"openReqs": [outbound_req]}, "outbound_waiting_open_recipient"),
             ("fenced_closed", {"liveSessions": {"sid-closed": 1}, "globalOpenSessions": {}, "openReqs": [fenced_req]}, "outbound_closed_recipient_fenced"),
             ("task_outbound", {"openTasks": [task], "openReqs": [outbound_req]}, "outbound_waiting_open_recipient"),
-            ("task_inbound", {"openTasks": [task], "liveSessions": {"sid-from": 1}, "openReqs": [inbound_req]}, "inbound_open_request_unreplied"),
+            ("task_inbound", {"openTasks": [task], "liveSessions": {"sid-from": 1}, "globalOpenSessions": {"sid-from": 1}, "openReqs": [inbound_req]}, "inbound_open_request_unreplied"),
             ("decomm", {"openReqs": [{"mf": "orca_session_id:sid-from", "mt": "orca_session_id:c-1", "mid": "msg-d", "mread": 0, "tbi": "bot-gone"}]}, "decommissioned_bot_recipient"),
             ("clear", {}, "clear"),
         ]
@@ -370,7 +372,7 @@ class ClassifyRulesTests(unittest.TestCase):
             with self.subTest(name=name):
                 snap = base_snapshot(**dict(base, **extra))
                 self.assertEqual(cc.classify_zombie_blocker("c-1", snap)["category"], expected)
-        snap_in = base_snapshot(**dict(base, liveSessions={"sid-from": 1}, sessions={"SID-FROM": {"conv": "源标题"}}, openReqs=[inbound_req]))
+        snap_in = base_snapshot(**dict(base, liveSessions={"sid-from": 1}, globalOpenSessions={"sid-from": 1}, sessions={"SID-FROM": {"conv": "源标题"}}, openReqs=[inbound_req]))
         blk_in = cc.classify_zombie_blocker("c-1", snap_in)
         self.assertEqual(blk_in["inboundOpenReqs"][0]["fromTitle"], "源标题")
         self.assertEqual(blk_in["inboundOpenReqs"][0]["toBotId"], "bot-a")
@@ -379,6 +381,67 @@ class ClassifyRulesTests(unittest.TestCase):
                          {"messageId": "msg-out", "toSessionId": "sid-other", "toBotId": "bot-other", "toBotName": "other"})
         blk_f = cc.classify_zombie_blocker("c-1", base_snapshot(**dict(base, liveSessions={"sid-closed": 1}, globalOpenSessions={}, openReqs=[fenced_req])))
         self.assertEqual(blk_f["fencedClosedReqs"][0]["messageId"], "msg-fenced")
+
+    def test_inbound_closed_sender_fence_table(self):
+        closed_sid, live_sid = "sid-closed", "sid-live"
+        closed_req = mk_req("orca_session_id:" + closed_sid, "orca_session_id:c-1", "msg-closed")
+        live_req = mk_req("orca_session_id:" + live_sid, "orca_session_id:c-1", "msg-live")
+        out_req = mk_req("orca_session_id:c-1", "orca_session_id:sid-out", "msg-out", tbi="bot-other", name="other", mread=0)
+        out_fenced_req = mk_req("orca_session_id:c-1", "orca_session_id:" + closed_sid, "msg-out-fenced", tbi="bot-other", name="other", mread=0)
+        run_closed = mk_req("run:run-detached", "orca_session_id:c-1", "msg-run-detached")
+        run_coord_closed = mk_req("run:run-closed", "orca_session_id:c-1", "msg-run-closed")
+        run_coord_live = mk_req("run:run-live", "orca_session_id:c-1", "msg-run-live")
+        run_unknown = mk_req("run:run-unknown", "orca_session_id:c-1", "msg-run-unknown")
+        unknown_req = mk_req("orca_session_id:sid-unknown", "orca_session_id:c-1", "msg-unknown")
+        base = {
+            "activeBotIds": {"bot-util": "测试员", "bot-other": "other"},
+            "pausedBotIds": [],
+            "liveSessions": {closed_sid: 1, live_sid: 1},
+            "globalOpenSessions": {live_sid: 1},
+            "sessions": {closed_sid: {"conv": "已关源会话"}, live_sid: {"conv": "活源会话"}},
+            "runToCoord": {"run-closed": closed_sid, "run-live": live_sid},
+            "detachedRuns": {"run-detached": 1},
+        }
+
+        def snap_for(extra):
+            data = dict(base)
+            data.update(extra)
+            drop = data.pop("_drop", ())
+            snap = base_snapshot(**data)
+            for key in drop:
+                snap.pop(key, None)
+            return snap
+
+        cases = [
+            ("closed_sender", {"openReqs": [closed_req]}, "inbound_closed_sender_fenced", ["msg-closed"], [], []),
+            ("live_global_open", {"openReqs": [live_req]}, "inbound_open_request_unreplied", [], ["msg-live"], []),
+            ("live_global_open_only", {"liveSessions": {}, "openReqs": [live_req]}, "inbound_open_request_unreplied", [], ["msg-live"], []),
+            ("closed_plus_live", {"openReqs": [closed_req, live_req]}, "inbound_open_request_unreplied", ["msg-closed"], ["msg-live"], []),
+            ("closed_plus_outbound_open", {"openReqs": [closed_req, out_req]}, "outbound_waiting_open_recipient", ["msg-closed"], [], []),
+            ("closed_plus_outbound_fenced", {"openReqs": [closed_req, out_fenced_req]}, "outbound_closed_recipient_fenced", ["msg-closed"], [], []),
+            ("closed_plus_virtual", {"openReqs": [closed_req, unknown_req]}, "virtual_handle_terminal_not_found", ["msg-closed"], [], ["msg-unknown"]),
+            ("global_open_missing", {"_drop": ["globalOpenSessions"], "openReqs": [closed_req]}, "inbound_open_request_unreplied", [], ["msg-closed"], []),
+            ("global_open_none", {"globalOpenSessions": None, "openReqs": [closed_req]}, "inbound_open_request_unreplied", [], ["msg-closed"], []),
+            ("global_open_abnormal", {"globalOpenSessions": [live_sid], "openReqs": [closed_req]}, "inbound_open_request_unreplied", [], ["msg-closed"], []),
+            ("unknown_sender", {"openReqs": [unknown_req]}, "virtual_handle_terminal_not_found", [], [], ["msg-unknown"]),
+            ("detached_run_closed", {"openReqs": [run_closed]}, "inbound_closed_sender_fenced", ["msg-run-detached"], [], []),
+            ("detached_run_global_open_missing", {"_drop": ["globalOpenSessions"], "openReqs": [run_closed]}, "inbound_open_request_unreplied", [], ["msg-run-detached"], []),
+            ("run_coord_closed", {"openReqs": [run_coord_closed]}, "inbound_closed_sender_fenced", ["msg-run-closed"], [], []),
+            ("run_coord_live", {"openReqs": [run_coord_live]}, "inbound_open_request_unreplied", [], ["msg-run-live"], []),
+            ("run_unknown", {"openReqs": [run_unknown]}, "virtual_handle_terminal_not_found", [], [], ["msg-run-unknown"]),
+        ]
+        for name, extra, expected_cat, closed_mids, open_mids, virtual_mids in cases:
+            with self.subTest(name=name):
+                blk = cc.classify_zombie_blocker("c-1", snap_for(extra))
+                self.assertEqual(blk["category"], expected_cat)
+                self.assertEqual([r["messageId"] for r in blk["inboundClosedSenderReqs"]], closed_mids)
+                self.assertEqual([r["messageId"] for r in blk["inboundOpenReqs"]], open_mids)
+                self.assertEqual(blk["replyableMsgIds"], open_mids)
+                self.assertEqual([r["messageId"] for r in blk["virtualReqs"]], virtual_mids)
+        blk_closed = cc.classify_zombie_blocker("c-1", snap_for({"openReqs": [closed_req]}))
+        self.assertEqual(blk_closed["inboundClosedSenderReqs"][0]["fromTitle"], "已关源会话")
+        self.assertEqual(blk_closed["replyableOwners"], [])
+        self.assertEqual(blk_closed["fencedClosedReqs"], [])
 
 
 class JournalLoaderTests(unittest.TestCase):
@@ -844,7 +907,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         snapshot = base_snapshot(
             activeBotIds={"bot-util": "测试员", "bot-plan": "Planner"},
             liveSessions={"sid-live": 1, "sid-closed": 1},
-            globalOpenSessions={},
+            globalOpenSessions={"sid-live": 1},
             sessions={"sid-live": {"conv": "源会话标题"}},
             openReqs=[
                 {"mf": "orca_session_id:sid-live", "mt": "orca_session_id:" + c_in, "mid": "msg-in", "mread": 1, "tbi": "bot-util", "brec": json.dumps({"toBotName": "测试员"})},
@@ -884,13 +947,107 @@ class ExecuteCleanupHarness(unittest.TestCase):
         self.assertIn("target=" + c_target, log)
         self.assertIn("msgIds=msg-out", log)
 
+    def test_live_inbound_closed_sender_fenced_no_wake_no_close(self):
+        c_closed, c_mixed = "c-in-closed", "c-in-mixed"
+        chats = [
+            mk_chat(c_closed, "orca:background-tasks: closed", 3 * HOUR),
+            mk_chat(c_mixed, "orca:background-tasks: mixed", 3 * HOUR),
+        ]
+        snapshot = base_snapshot(
+            activeBotIds={"bot-util": "测试员"},
+            liveSessions={"sid-closed": 1, "sid-live": 1},
+            globalOpenSessions={"sid-live": 1},
+            sessions={"sid-closed": {"conv": "已关源会话"}, "sid-live": {"conv": "活源会话"}},
+            openReqs=[
+                mk_req("orca_session_id:sid-closed", "orca_session_id:" + c_closed, "msg-closed-only"),
+                mk_req("orca_session_id:sid-closed", "orca_session_id:" + c_mixed, "msg-mixed-closed"),
+                mk_req("orca_session_id:sid-live", "orca_session_id:" + c_mixed, "msg-mixed-live"),
+            ],
+        )
+        summary = self.run_cleanup(
+            chats, live=True, snapshot=snapshot,
+            wake_responses={c_mixed: ok_payload({"messageId": "msg-wake-mixed"})},
+        )
+        self.assertTrue(summary["ok"], summary["errors"])
+        diags = self.diag_by_id(summary)
+        d_closed = diags[c_closed]
+        self.assertEqual((d_closed["category"], d_closed["action"]), ("inbound_closed_sender_fenced", "skip_fenced_closed_sender"))
+        self.assertEqual([r["messageId"] for r in d_closed["inboundClosedSenderReqs"]], ["msg-closed-only"])
+        self.assertEqual(d_closed["inboundClosedSenderReqs"][0]["fromTitle"], "已关源会话")
+        self.assertEqual((d_closed.get("replyableMsgIds", []), d_closed["fencedClosedReqs"], d_closed["note"]), ([], [], cc.INBOUND_FENCED_CLOSED_NOTE))
+        d_mixed = diags[c_mixed]
+        self.assertEqual((d_mixed["category"], d_mixed["action"], d_mixed["msgIds"]),
+                         ("inbound_open_request_unreplied", "woken", ["msg-mixed-live"]))
+        self.assertEqual([r["messageId"] for r in d_mixed["inboundClosedSenderReqs"]], ["msg-mixed-closed"])
+        self.assertEqual((d_mixed["replyableMsgIds"], d_mixed["note"]), (["msg-mixed-live"], cc.INBOUND_FENCED_CLOSED_NOTE))
+        sends = [cmd for cmd, _, _ in self.calls if cmd[1:3] == ["orchestration", "send"]]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0][sends[0].index("--chat") + 1], c_mixed)
+        body = sends[0][sends[0].index("--body") + 1]
+        self.assertIn("msg-mixed-live", body)
+        self.assertNotIn("msg-mixed-closed", body)
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+        self.assertFalse(any(cmd[1:3] == ["orchestration", "reply"] for cmd, _, _ in self.calls))
+        self.assertEqual(summary["zombieWakesSent"], 1)
+        state = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        self.assertEqual(list(state["mail_settle_wakes"]), [c_mixed])
+        log = cc.format_log_entry(summary)
+        self.assertIn("ZOMBIE [inbound_closed_sender_fenced:skip_fenced_closed_sender]", log)
+        self.assertIn("inboundClosed=msg-closed-only->sid-closed", log)
+        self.assertIn(cc.INBOUND_FENCED_CLOSED_NOTE, log)
+
+        self.calls.clear()
+        refused_cid = "c-in-closed-refused"
+        recent_chat = mk_chat(refused_cid, "普通项目会话", 1 * HOUR)
+        state_obj = {
+            "version": 1,
+            "refused_chats": {refused_cid: {
+                "bot": "测试员", "first_refused_at": NOW - 25 * HOUR,
+                "last_refused_at": NOW - HOUR, "reason": "open_bot_request", "title": "普通项目会话",
+            }},
+            "owner_participated_chats": {}, "orphan_task_wakes": {}, "mail_settle_wakes": {},
+        }
+        snap_refused = base_snapshot(
+            activeBotIds={"bot-util": "测试员"}, liveSessions={"sid-closed": 1},
+            sessions={"sid-closed": {"conv": "已关"}},
+            openReqs=[mk_req("orca_session_id:sid-closed", "orca_session_id:" + refused_cid, "msg-refused-closed")],
+        )
+        s2 = self.run_cleanup([recent_chat], live=True, snapshot=snap_refused, state_obj=state_obj)
+        self.assertTrue(s2["ok"], s2["errors"])
+        d2 = self.diag_by_id(s2)[refused_cid]
+        self.assertEqual((d2["category"], d2["action"]), ("inbound_closed_sender_fenced", "skip_fenced_closed_sender"))
+        self.assertEqual([r["messageId"] for r in d2["inboundClosedSenderReqs"]], ["msg-refused-closed"])
+        self.assertEqual(d2["note"], cc.INBOUND_FENCED_CLOSED_NOTE)
+        self.assertFalse(any(cmd[1:3] == ["orchestration", "send"] for cmd, _, _ in self.calls))
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+
+        self.calls.clear()
+        c_virtual = "c-in-closed-virtual"
+        v_chat = mk_chat(c_virtual, "orca:background-tasks: virtual", 3 * HOUR)
+        snap_virtual = base_snapshot(
+            activeBotIds={"bot-util": "测试员"}, liveSessions={"sid-closed": 1},
+            sessions={"sid-closed": {"conv": "已关"}},
+            openReqs=[
+                mk_req("orca_session_id:sid-closed", "orca_session_id:" + c_virtual, "msg-v-closed"),
+                mk_req("orca_session_id:sid-unknown", "orca_session_id:" + c_virtual, "msg-v-virtual"),
+            ],
+        )
+        s3 = self.run_cleanup([v_chat], live=True, snapshot=snap_virtual)
+        self.assertTrue(s3["ok"], s3["errors"])
+        d3 = self.diag_by_id(s3)[c_virtual]
+        self.assertEqual((d3["category"], d3["action"]), ("virtual_handle_terminal_not_found", "skip_retry"))
+        self.assertEqual([r["messageId"] for r in d3["inboundClosedSenderReqs"]], ["msg-v-closed"])
+        self.assertEqual(d3["note"], cc.INBOUND_FENCED_CLOSED_NOTE)
+        self.assertFalse(any(cmd[1:3] == ["orchestration", "send"] for cmd, _, _ in self.calls))
+        self.assertFalse(any(cmd[1:4] == ["bot", "chats", "close"] for cmd, _, _ in self.calls))
+
     def test_live_mail_wake_disk_write_dedup_and_auto_recycle(self):
         cid = "c-in-live"
         chats = [mk_chat(cid, "orca:background-tasks: in", 3 * HOUR)]
         snapshot = base_snapshot(
             activeBotIds={"bot-util": "测试员"},
             liveSessions={"sid-live": 1},
-            globalOpenSessions={},
+            globalOpenSessions={"sid-live": 1},
             sessions={"sid-live": {"conv": "源会话标题"}},
             openReqs=[{"mf": "orca_session_id:sid-live", "mt": "orca_session_id:" + cid, "mid": "msg-in-live", "mread": 1, "tbi": "bot-util", "brec": json.dumps({"toBotName": "测试员"})}],
         )
@@ -948,6 +1105,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         chats = [mk_chat(cid, "orca:background-tasks: fail", 3 * HOUR)]
         snapshot = base_snapshot(
             activeBotIds={"bot-util": "测试员"}, liveSessions={"sid-live": 1},
+            globalOpenSessions={"sid-live": 1},
             openReqs=[{"mf": "orca_session_id:sid-live", "mt": "orca_session_id:" + cid, "mid": "msg-fail", "mread": 0, "tbi": "bot-util", "brec": json.dumps({"toBotName": "测试员"})}],
         )
         summary = self.run_cleanup(chats, live=True, snapshot=snapshot, wake_responses={cid: (1, "", "send denied")})
@@ -1040,6 +1198,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
             with self.subTest(boundary=label):
                 self.calls.clear()
                 snap = base_snapshot(activeBotIds={"bot-util": "测试员"}, liveSessions={"sender-home": 1},
+                                     globalOpenSessions={"sender-home": 1},
                                      openReqs=[wake_req], openTasks=open_tasks)
                 s2 = self.run_cleanup(chats, live=True, snapshot=snap)
                 self.assertTrue(s2["ok"], s2["errors"])
@@ -1055,6 +1214,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         new_req = mk_req("orca_session_id:sid-new", "orca_session_id:" + cid, "msg-new-biz")
         snap_mix = base_snapshot(activeBotIds={"bot-util": "测试员"},
                                  liveSessions={"sender-home": 1, "sid-new": 1},
+                                 globalOpenSessions={"sender-home": 1, "sid-new": 1},
                                  sessions={"sid-new": {"conv": "新业务会话"}},
                                  openReqs=[wake_req, new_req])
         self.calls.clear()
@@ -1078,6 +1238,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         mail_wake_req = mk_req("orca_session_id:sender-home", "orca_session_id:" + cid, "msg-mail-wake-2")
         snap_next = base_snapshot(activeBotIds={"bot-util": "测试员"},
                                   liveSessions={"sender-home": 1, "sid-new": 1},
+                                  globalOpenSessions={"sender-home": 1, "sid-new": 1},
                                   sessions={"sid-new": {"conv": "新业务会话"}},
                                   openReqs=[wake_req, new_req, mail_wake_req])
         self.calls.clear()
@@ -1100,6 +1261,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         chats = [mk_chat(cid, "orca:background-tasks: in-chain", 3 * HOUR)]
         Path(self.state_file).write_text(json.dumps(empty), encoding="utf-8")
         snap1 = base_snapshot(activeBotIds={"bot-util": "测试员"}, liveSessions={"sid-live": 1},
+                              globalOpenSessions={"sid-live": 1},
                               openReqs=[mk_req("orca_session_id:sid-live", "orca_session_id:" + cid, "msg-orig-in")])
         self.calls.clear()
         s1 = self.run_cleanup(chats, live=True, snapshot=snap1,
@@ -1110,6 +1272,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
                          ("msg-in-wake-1", ["msg-orig-in"]))
         wake_req = mk_req("orca_session_id:sender-home", "orca_session_id:" + cid, "msg-in-wake-1")
         snap_wake = base_snapshot(activeBotIds={"bot-util": "测试员"}, liveSessions={"sender-home": 1},
+                                  globalOpenSessions={"sender-home": 1},
                                   openReqs=[wake_req])
         for phase in ("keep_round_2", "no_remail_round_3"):
             with self.subTest(phase=phase):
@@ -1155,7 +1318,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
         closed_src = mk_chat(src, "orca:background-tasks: src-chain", 3 * HOUR, closed=True)
         snap_src_closed = base_snapshot(
             activeBotIds={"bot-util": "测试员", "bot-plan": "Planner"},
-            liveSessions={"sender-home": 1}, sessions={src: {"conv": "源链"}},
+            liveSessions={"sender-home": 1}, globalOpenSessions={"sender-home": 1}, sessions={src: {"conv": "源链"}},
             openReqs=[out_req, out_wake_req],
         )
         self.calls.clear()
@@ -1172,7 +1335,7 @@ class ExecuteCleanupHarness(unittest.TestCase):
 
         snap_orig_gone = base_snapshot(
             activeBotIds={"bot-util": "测试员", "bot-plan": "Planner"},
-            liveSessions={"sender-home": 1}, openReqs=[out_wake_req],
+            liveSessions={"sender-home": 1}, globalOpenSessions={"sender-home": 1}, openReqs=[out_wake_req],
         )
         self.calls.clear()
         s3 = self.run_cleanup([closed_src, target_chat], live=True, snapshot=snap_orig_gone,
@@ -1205,7 +1368,8 @@ class ExecuteCleanupHarness(unittest.TestCase):
         self.calls.clear()
         sC = self.run_cleanup([closed_chat], live=True, state_obj=state_c,
                               snapshot=base_snapshot(activeBotIds={"bot-util": "测试员"},
-                                                     liveSessions={"sender-home": 1}, openReqs=[closed_req]))
+                                                     liveSessions={"sender-home": 1}, globalOpenSessions={"sender-home": 1},
+                                                     openReqs=[closed_req]))
         self.assertTrue(sC["ok"], sC["errors"])
         self.assertFalse(any(cmd[1:3] == ["orchestration", "send"] for cmd, _, _ in self.calls))
         self.assertEqual(json.loads(Path(self.state_file).read_text(encoding="utf-8"))["mail_settle_wakes"], {})

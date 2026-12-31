@@ -126,6 +126,7 @@ REFUSED_ZOMBIE_MS = 24 * 60 * 60 * 1000  # refused > 24h -> zombie classificatio
 ORPHAN_WAKE_GRACE_H = 2.0                # orphan blocked task self-clean wake grace (hours, idle)
 MAIL_SETTLE_GRACE_H = 2.0                # mail self-clean wake target idle/grace (hours, scaled)
 MAIL_FENCED_CLOSED_NOTE = "目标已关受 Orca `consumer_fenced` 锁定，需 UI 手动关闭"
+INBOUND_FENCED_CLOSED_NOTE = "源发送方会话已关闭，`reply` 必返 `session_caller_not_live`，跳过无效重试"
 LONG_SESSION_REMINDER_PREFIX = "[长会话轻提醒]"
 HOME_AUTO_RESET_BYTES = 4 * 1024 * 1024
 HOME_AUTO_RESET_COMPACTS = 1
@@ -1680,18 +1681,25 @@ def _handle_to_sid(handle: str, run_to_coord: dict[str, str]) -> str:
     return ""
 
 
-def _recipient_confirmed_closed(to_handle: str, tsid: str, snapshot: dict[str, Any]) -> bool:
-    """Positive DB evidence only: recipient session is known in agent_session_records AND absent from global tabs+background, OR target run has NULL coordinator."""
+def _session_confirmed_closed(handle: str, sid: str, snapshot: dict[str, Any]) -> bool:
+    """Positive DB evidence only: session is known in agent_session_records AND absent from global tabs+background, OR handle is a detached run with NULL coordinator."""
     g_open = snapshot.get("globalOpenSessions")
     if not isinstance(g_open, dict):
         return False
-    live = snapshot.get("liveSessions") or {}
-    if tsid:
-        return (tsid in live) and (tsid not in g_open)
-    h = str(to_handle or "").strip().lower()
+    live = snapshot.get("liveSessions")
+    if not isinstance(live, dict):
+        return False
+    if sid:
+        return (sid in live) and (sid not in g_open)
+    h = str(handle or "").strip().lower()
     if h.startswith("run:"):
-        return h[4:] in (snapshot.get("detachedRuns") or {})
+        detached = snapshot.get("detachedRuns")
+        return isinstance(detached, dict) and h[4:] in detached
     return False
+
+
+def _recipient_confirmed_closed(to_handle: str, tsid: str, snapshot: dict[str, Any]) -> bool:
+    return _session_confirmed_closed(to_handle, tsid, snapshot)
 
 
 def _snapshot_session_title(snapshot: dict[str, Any], sid: str) -> str:
@@ -1704,7 +1712,7 @@ def _snapshot_session_title(snapshot: dict[str, Any], sid: str) -> str:
 
 def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """Classify a chat's close blockers into canonical categories using global DB positive evidence."""
-    empty = {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "inboundOpenReqs": [], "outboundOpenReqs": [], "fencedClosedReqs": [], "taskIds": [], "taskRuns": []}
+    empty = {"category": "unknown", "activeDc": 0, "replyableMsgIds": [], "replyableOwners": [], "decommissionedReqs": [], "virtualReqs": [], "inboundOpenReqs": [], "outboundOpenReqs": [], "fencedClosedReqs": [], "inboundClosedSenderReqs": [], "taskIds": [], "taskRuns": []}
     if not isinstance(snapshot, dict):
         return empty
     cid, live, r2c = str(chat_id or "").strip().lower(), snapshot.get("liveSessions") or {}, snapshot.get("runToCoord") or {}
@@ -1723,7 +1731,7 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
         })
     tasks = [row["id"] for row in task_runs if row["id"]]
     replyable_msgs, replyable_owners, decomm_reqs, virtual_reqs = [], [], [], []
-    inbound_reqs, outbound_open, fenced_closed = [], [], []
+    inbound_reqs, outbound_open, fenced_closed, inbound_fenced_closed = [], [], [], []
     sessions = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), dict) else {}
     session_ids = {str(k or "").strip().lower() for k in sessions}
     for q in snapshot.get("openReqs") or []:
@@ -1743,12 +1751,15 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
             hlow = fh.strip().lower()
             rid = hlow[4:] if hlow.startswith("run:") else ""
             sender_known = bool(fsid and (fsid in live or fsid in session_ids)) or bool(rid and (rid in r2c or rid in (snapshot.get("detachedRuns") or {})))
-            if sender_known:
-                inbound_reqs.append({
-                    "messageId": mid, "fromHandle": fh, "fromSessionId": fsid,
-                    "fromTitle": _snapshot_session_title(snapshot, fsid),
-                    "toHandle": th, "toBotId": tbi, "toBotName": to_bot_name,
-                })
+            req_info = {
+                "messageId": mid, "fromHandle": fh, "fromSessionId": fsid,
+                "fromTitle": _snapshot_session_title(snapshot, fsid),
+                "toHandle": th, "toBotId": tbi, "toBotName": to_bot_name,
+            }
+            if sender_known and _session_confirmed_closed(fh, fsid, snapshot):
+                inbound_fenced_closed.append(req_info)
+            elif sender_known:
+                inbound_reqs.append(req_info)
                 replyable_msgs.append(mid)
                 if tbi: replyable_owners.append({"messageId": mid, "toBotId": tbi, "toBotName": to_bot_name})
             else:
@@ -1765,9 +1776,10 @@ def classify_zombie_blocker(chat_id: str, snapshot: dict[str, Any] | None) -> di
     elif inbound_reqs: cat = "inbound_open_request_unreplied"
     elif outbound_open: cat = "outbound_waiting_open_recipient"
     elif fenced_closed: cat = "outbound_closed_recipient_fenced"
+    elif inbound_fenced_closed: cat = "inbound_closed_sender_fenced"
     elif tasks: cat = "orphan_blocked_task_fenced"
     else: cat = "clear"
-    return {"category": cat, "activeDc": active_dc, "replyableMsgIds": replyable_msgs, "replyableOwners": replyable_owners, "decommissionedReqs": decomm_reqs, "virtualReqs": virtual_reqs, "inboundOpenReqs": inbound_reqs, "outboundOpenReqs": outbound_open, "fencedClosedReqs": fenced_closed, "taskIds": tasks, "taskRuns": task_runs}
+    return {"category": cat, "activeDc": active_dc, "replyableMsgIds": replyable_msgs, "replyableOwners": replyable_owners, "decommissionedReqs": decomm_reqs, "virtualReqs": virtual_reqs, "inboundOpenReqs": inbound_reqs, "outboundOpenReqs": outbound_open, "fencedClosedReqs": fenced_closed, "inboundClosedSenderReqs": inbound_fenced_closed, "taskIds": tasks, "taskRuns": task_runs}
 
 
 def validate_time_scale(
@@ -2758,19 +2770,23 @@ def execute_cleanup(
                         summary["errors"].append(f"zombie_wake({b}:{cid[:8]}): {err_msg}")
                 zombie_diagnostics.append(diag)
                 continue
-            if cat == "outbound_closed_recipient_fenced":
+            if cat in ("outbound_closed_recipient_fenced", "inbound_closed_sender_fenced"):
                 seen_diag_ids.add(cid)
-                zombie_diagnostics.append({"bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""), "category": cat, "action": "skip_fenced_closed_recipient", "fencedClosedReqs": blk.get("fencedClosedReqs") or [], "outboundOpenReqs": blk.get("outboundOpenReqs") or [], "taskIds": blk.get("taskIds") or [], "note": MAIL_FENCED_CLOSED_NOTE})
+                fenced_closed = blk.get("fencedClosedReqs") or []
+                inbound_closed = blk.get("inboundClosedSenderReqs") or []
+                notes = ([MAIL_FENCED_CLOSED_NOTE] if fenced_closed else []) + ([INBOUND_FENCED_CLOSED_NOTE] if inbound_closed else [])
+                zombie_diagnostics.append({"bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""), "category": cat, "action": "skip_fenced_closed_sender" if cat == "inbound_closed_sender_fenced" else "skip_fenced_closed_recipient", "fencedClosedReqs": fenced_closed, "inboundClosedSenderReqs": inbound_closed, "outboundOpenReqs": blk.get("outboundOpenReqs") or [], "taskIds": blk.get("taskIds") or [], "note": "；".join(notes)})
                 continue
             if cat in ("inbound_open_request_unreplied", "outbound_waiting_open_recipient"):
                 seen_diag_ids.add(cid)
-                diag = {"bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""), "category": cat, "activeDc": blk["activeDc"], "inboundOpenReqs": blk.get("inboundOpenReqs") or [], "outboundOpenReqs": blk.get("outboundOpenReqs") or [], "fencedClosedReqs": blk.get("fencedClosedReqs") or [], "replyableMsgIds": blk.get("replyableMsgIds") or [], "taskIds": blk.get("taskIds") or []}
-                if diag["fencedClosedReqs"]: diag["note"] = MAIL_FENCED_CLOSED_NOTE
+                diag = {"bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""), "category": cat, "activeDc": blk["activeDc"], "inboundOpenReqs": blk.get("inboundOpenReqs") or [], "outboundOpenReqs": blk.get("outboundOpenReqs") or [], "fencedClosedReqs": blk.get("fencedClosedReqs") or [], "inboundClosedSenderReqs": blk.get("inboundClosedSenderReqs") or [], "replyableMsgIds": blk.get("replyableMsgIds") or [], "taskIds": blk.get("taskIds") or []}
+                notes = ([MAIL_FENCED_CLOSED_NOTE] if diag["fencedClosedReqs"] else []) + ([INBOUND_FENCED_CLOSED_NOTE] if diag["inboundClosedSenderReqs"] else [])
+                if notes: diag["note"] = "；".join(notes)
                 pending_mail.append({"bot": b, "id": cid, "blk": blk, "age_h": age_h, "diag": diag})
                 continue
             if cat in ("virtual_handle_terminal_not_found", "decommissioned_bot_recipient"):
                 seen_diag_ids.add(cid)
-                zombie_diagnostics.append({
+                vd = {
                     "bot": b, "id": cid, "ageHours": age_h, "title": cand.get("title", ""),
                     "category": cat, "action": "skip_retry",
                     "virtualReqs": blk["virtualReqs"], "taskIds": blk["taskIds"],
@@ -2778,7 +2794,11 @@ def execute_cleanup(
                     "outboundOpenReqs": blk["outboundOpenReqs"], "replyableMsgIds": blk["replyableMsgIds"],
                     "inboundOpenReqs": blk.get("inboundOpenReqs") or [],
                     "fencedClosedReqs": blk.get("fencedClosedReqs") or [],
-                })
+                    "inboundClosedSenderReqs": blk.get("inboundClosedSenderReqs") or [],
+                }
+                notes = ([MAIL_FENCED_CLOSED_NOTE] if vd["fencedClosedReqs"] else []) + ([INBOUND_FENCED_CLOSED_NOTE] if vd["inboundClosedSenderReqs"] else [])
+                if notes: vd["note"] = "；".join(notes)
+                zombie_diagnostics.append(vd)
                 continue
             if cat == "active_worker":
                 seen_diag_ids.add(cid)
@@ -2970,11 +2990,13 @@ def execute_cleanup(
                 "inboundOpenReqs": blk.get("inboundOpenReqs") or [],
                 "outboundOpenReqs": blk["outboundOpenReqs"],
                 "fencedClosedReqs": blk.get("fencedClosedReqs") or [],
+                "inboundClosedSenderReqs": blk.get("inboundClosedSenderReqs") or [],
                 "replyableMsgIds": blk["replyableMsgIds"],
             }
-            if blk["category"] == "outbound_closed_recipient_fenced":
-                tracked_diag["action"] = "skip_fenced_closed_recipient"
-                tracked_diag["note"] = MAIL_FENCED_CLOSED_NOTE
+            if blk["category"] in ("outbound_closed_recipient_fenced", "inbound_closed_sender_fenced"):
+                tracked_diag["action"] = "skip_fenced_closed_sender" if blk["category"] == "inbound_closed_sender_fenced" else "skip_fenced_closed_recipient"
+            notes = ([MAIL_FENCED_CLOSED_NOTE] if tracked_diag["fencedClosedReqs"] else []) + ([INBOUND_FENCED_CLOSED_NOTE] if tracked_diag["inboundClosedSenderReqs"] else [])
+            if notes: tracked_diag["note"] = "；".join(notes)
             zombie_diagnostics.append(tracked_diag)
     summary["zombieDiagnostics"] = zombie_diagnostics
 
@@ -3173,6 +3195,8 @@ def format_log_entry(summary: dict[str, Any], verbose: bool = False) -> str:
                 extra_bits.append("sender=" + str(zd["sender"]))
             if zd.get("fencedClosedReqs"):
                 extra_bits.append("fenced=" + ",".join(f"{x.get('messageId')}->{x.get('toSessionId') or x.get('toHandle') or ''}" for x in zd["fencedClosedReqs"] if isinstance(x, dict)))
+            if zd.get("inboundClosedSenderReqs"):
+                extra_bits.append("inboundClosed=" + ",".join(f"{x.get('messageId')}->{x.get('fromSessionId') or x.get('fromHandle') or ''}" for x in zd["inboundClosedSenderReqs"] if isinstance(x, dict)))
             if zd.get("replyableMsgIds"):
                 extra_bits.append("msgs=" + ",".join(zd["replyableMsgIds"]))
             if zd.get("virtualReqs"):
