@@ -1393,10 +1393,36 @@ def _assistant_hard_gate(cmd: str) -> str | None:
     return None
 
 
+_DENY_DEVBOX = "禁止直连 DevBox <devbox-ip> 执行 git clone/worktree/本地分支或在 Workspace 新建目录；请统一走唯一入口 shared-rules/devbox_smoke.py（固定单槽 flock+自动复原）；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1！"; _DEVBOX_WS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/data00/home/[^/]+)/Workspace(?:/|$)")
+def _devbox_git_bad(ex, j=1):
+    while j < len(ex) and ex[j].startswith("-"): j += 1 + (ex[j] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"))
+    sub, ga = (ex[j], ex[j + 1:]) if j < len(ex) else ("", [])
+    return sub == "clone" or (sub == "worktree" and "add" in ga) or (sub == "checkout" and any(a in ("-b", "-B") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("bB")) for a in ga)) or (sub == "switch" and any(a in ("-c", "-C", "--create") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("cC")) for a in ga))
+def _devbox_scan(text, depth=0, ws=False):
+    if depth > 2: return False
+    for seg in _lex_segments(text) or []:
+        if not (ex := _exec_tokens(seg)): continue
+        p, args = os.path.basename(ex[0]), ex[1:]
+        if p == "cd": ws = bool(args and _DEVBOX_WS.match(args[-1]))
+        if (p == "git" and _devbox_git_bad(ex)) or (p == "mkdir" and any(_DEVBOX_WS.match(a) or (ws and not a.startswith(("-", "/", "~", "$HOME", "${HOME}"))) for a in args)): return True
+        if p in ("bash", "sh", "zsh", "dash") and any(_devbox_scan(args[k + 1], depth + 1, ws) for k, a in enumerate(args[:-1]) if a.startswith("-") and not a.startswith("--") and "c" in a[1:]): return True
+    return False
+def _devbox_ssh_remote(ex, i=1):
+    while i < len(ex) and ex[i].startswith("-") and ex[i] != "-": i += 2 if len(ex[i]) == 2 and ex[i][1] in "BbcDEeFIiJLlmOopQRSWw" else 1
+    return " ".join(ex[i + 1:]) if i + 1 < len(ex) and any(h in ex[i] for h in ("<devbox-ip>", "<devbox-host>")) else None
+def _devbox_hard_gate(cmd):
+    if "<devbox-ip>" not in cmd and "<devbox-host>" not in cmd: return None
+    for seg in _lex_segments(cmd) or []:
+        ex = _exec_tokens(seg); r = _devbox_ssh_remote(ex) if ex and os.path.basename(ex[0]) == "ssh" else None
+        if r and _devbox_scan(r): return _DENY_DEVBOX
+    return None
+
+
 def _hard_gate(cmd: str) -> str | None:
     if _owner_override(cmd): return None
     if reason := _assistant_hard_gate(cmd): return reason
     if "cli-tool" in cmd and _argus_write_hit(cmd): return _DENY_ARGUS
+    if reason := _devbox_hard_gate(cmd): return reason
     if "orchestration" not in cmd or "send" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
     for seg in _invocations(toks, "send"):
