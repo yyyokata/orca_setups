@@ -31,7 +31,7 @@
 | **A2 · 按 Spec 编码与 CI** | 业务实现、已裁决缺陷整改、单测/脚本、无 rebase 对齐重放、推分支跑原生 CI | **`fast-model:max`** | 严格按 Spec/裁决改，**写完不自审放行**；返工原地续跑原编码 Worker 保缓存 |
 | **A3 · 深度推理与发现** | 方案/架构设计、前置调研、疑难根因诊断、**同 Subject 独立审查 Find** | **强模型（`frontier-model` / `reasoning-model`）** | 涉及设计、架构精简、语义/性能判断一律由强模型承担 |
 | **A4 · 对抗验证与裁决** | 三态源码反证（`CONFIRMED/PLAUSIBLE/REFUTED`）、核对线上画像概率、Gap Sweep、硬分歧终裁 | **异构强模型（`frontier-model:high/max` / `reasoning-model:high/xhigh`）** | **严禁 `fast-model` 参与审查/裁决/架构精简或单人放行**；缺线上画像禁以“概率未知”抹除 |
-| **A5 · 汇总同步** | 合并多方结论、格式化报告/评论、写回 Item/归档、常规巡检播报 | **`fast-model:max` / 协调者** | 只做整理与转译，不改写 A4 裁决口径 |
+| **A5 · 汇总同步** | 合并多方结论、格式化报告/评论、写回 Item/归档、播报、定时验活、SLA巡检、机械上线收口 | **`fast-model:max`** | 只做整理与转译，不改写 A4 裁决口径；**禁止 `reasoning-model:high` 与 `--runs-in chat`**；纯 Bot 后台机械收口一律 A5 automation/Worker |
 
 ## 四、全队 Bot 边界与最小跳数（核心 3 业务/运维 Bot + 惊舟 + 测试员，已撤编 `Coder`）
 
@@ -47,12 +47,13 @@
 
 > **写席位与盲审隔离**：写任务一律独立 `new-child` worktree，同仓每批 3～4 写席位；只读审查不占写席位，且绝不复用实现者上下文。
 > **实机压测与环境准备拆档**：装包、清盘、下模型、启停服务、轮询等待与矩阵采集等机械步骤一律走 `fast-model:max` + `local-debug-helper`/`serving-performance`/`jump-remote-session` 既有脚本（禁止用 `reasoning-model`/`frontier-model` 手敲百轮 SSH/`sleep`）；强模型仅在采集落盘后用 1–5 轮做指标归因与裁决。
-> **A2 两段打包交卷与机械自动化原生降档（全队复用）**：① `Lead` / `Utility` 的 A2（`fast-model:max`）在单轮内打包完成「编码 + 语法/单测/最小烟测 + commit 回报 `BASE..HEAD`」；过审后交付段同样单轮打包完成（Utility侧：`deploy_script.py` + `cron_sync_setups.py` + 线上只读烟测；Lead侧：推分支 + 建/更 Draft MR + 挂 0-Token `ci_watch.py`），禁止协调者拆多轮手跑；② 所有 `+2h` 验活、台账核对、CI 终态回查类自动化创建时一律显式传 `--model`/`--effort` 为 `fast-model:max`（纯机械）或 `reasoning-model:medium`（轻判断），不得默认继承 `reasoning-model:high`。
+> **模型路由边界**：A5 与纯 Bot 后台机械收口（播报/定时验活/SLA 巡检/机械上线收口）仅用 `fast-model:max`，禁 `reasoning-model:high` 与 `--runs-in chat`；协调层仅 Owner 直接对话、跨项目方案决策、每日复盘可用 `reasoning-model:high`。Automation/Worker 的 M1/M2 已由 `pre_bash_guard.py` 物理硬门禁，不靠口头督促：automations create 及 edit 传 `--agent`/`--model`/`--effort` 任一路由参数即须成对显式传非空 `--model` 与 `--effort`（纯改 `--trigger`/`--disabled`/`--prompt` 等不受限；拒空值、拒 `--runs-in chat`）；Worker 派发须带 `[action:A0..A5]` 或 `[tier:...|action:A*|...]` 并显式传 model/effort（A1/A2/A5 仅 `fast-model:max`，A3/A4 仅 `review_launch.py`）。
+> **A2 两段打包交卷**：`Lead` / `Utility` 的 A2（`fast-model:max`）在单轮内打包完成「编码 + 语法/单测/最小烟测 + commit 回报 `BASE..HEAD`」；过审后交付段同样单轮打包完成（Utility侧：`deploy_script.py` + `cron_sync_setups.py` + 线上只读烟测；Lead侧：推分支 + 建/更 Draft MR + 挂 0-Token `ci_watch.py`），禁止协调者拆多轮手跑。
 
 ## 五、任务分级（T0–T4）与灰度实验矩阵（G1–G4）
 
 - **T0（机械触发/清理）**：`--precheck` 优先 → `fast-model:max`（严禁强模型）。
-- **T1（信息收集/轻核验）**：收集统一 `fast-model:max`；看板/讨论单 Stage 2 轻判断（原 **G1**，2026-12-28 Owner 拍板晋级固化）统一用 **`reasoning-model:medium`**（漏检真实 P1 ≥ 1 次立即回升）；L1 轻审进 **G2**（`reasoning-model:high` vs `frontier-model:high`）。
+- **T1（信息收集/轻核验）**：收集统一 `fast-model:max`；看板/讨论单等后台机械收口纳入 A5 automation/Worker（**`fast-model:max`**），不得以“轻判断”为由继承 `reasoning-model:high` 或 `reasoning-model:medium`；L1 轻审进 **G2**（`reasoning-model:high` vs `frontier-model:high`）。
 - **T2（标准编码/常规复盘/L2 审阅）**：编码固定 `fast-model:max`；每日复盘 Stage 2 用 `reasoning-model:high`；L2 常规审按 `shared-rules/code-review-protocol.md` 执行（G3 对照 `frontier-model:max` vs `frontier-model:high` vs `reasoning-model:high`）。
 - **T3（复杂规划/诊断/L3 高危审阅）**：规划与多文件诊断进 **G4**（`frontier-model:high/max` vs `reasoning-model:high/xhigh`）；L3 审阅按 `code-review-protocol.md` 执行。
 - **T4（P0 终裁/高危变更）**：`frontier-model:max` 或 `reasoning-model:xhigh`（不参与降档灰度）。

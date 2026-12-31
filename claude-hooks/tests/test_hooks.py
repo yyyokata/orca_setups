@@ -1801,5 +1801,257 @@ class TestHomeShadowGates(unittest.TestCase):
         self.assertEqual(self._shadow_records(), [])
 
 
+class TestItem456PolicyGates(unittest.TestCase):
+    FAST = "provider-primary/fast-model[1m]"
+    REASON = "provider-secondary/reasoning-model[1m]"
+    HINT = "进度只写 Item comment，不发 status 邮件唤醒对方高档位对话"
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="item456_policy_")
+        self.addCleanup(self._td.cleanup)
+        self.dir = Path(self._td.name)
+        (self.dir / "home").mkdir()
+        (self.dir / "help").mkdir()
+        self._n = 0
+
+    def _run(self, cmd, *, guard=None, env_extra=None, db=None):
+        self._n += 1
+        guard_path = self.dir / f"guard_{self._n}.json"
+        guard_path.write_text(json.dumps(guard or {}), encoding="utf-8")
+        tel = self.dir / f"tel_{self._n}.jsonl"
+        env = {k: v for k, v in _isolated_env().items() if not k.startswith("ORCA_")}
+        env.update({
+            "HOME": str(self.dir / "home"),
+            "OPS_TELEMETRY_PATH": str(tel),
+            "ORCA_GUARD_ENFORCE_CONFIG": str(guard_path),
+            "ORCA_AGENT_SESSION_ID": "item456_test",
+            "CLI_HELP_CACHE_DIR": str(self.dir / "help"),
+        })
+        if db is not None:
+            env["ORCA_ORCHESTRATION_DB"] = str(db)
+        if env_extra:
+            env.update(env_extra)
+        payload = {"session_id": "item456_test", "tool_name": "Bash", "tool_input": {"command": cmd}}
+        proc = subprocess.run(
+            [sys.executable, BASH_HOOK],
+            input=json.dumps(payload, ensure_ascii=False),
+            text=True, capture_output=True, env=env, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        obj = json.loads(proc.stdout.strip() or "{}")
+        kind, val = outcome(obj) if obj else ("allow", None)
+        if kind == "rewrite":
+            kind, val = "allow", None
+        records = []
+        if tel.exists():
+            records = [json.loads(line) for line in tel.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return kind, val, proc.stderr, records
+
+    @staticmethod
+    def _has(records, rule, **fields):
+        return any(all(r.get(k) == v for k, v in fields.items()) for r in records if r.get("rule") == rule)
+
+    @staticmethod
+    def _record(records, rule, **fields):
+        return next((r for r in records if r.get("rule") == rule and all(r.get(k) == v for k, v in fields.items())), None)
+
+    def _make_real_schema_db(self):
+        node = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/bin/node")
+        if not node or not os.path.exists(node):
+            self.skipTest("node:sqlite unavailable")
+        db = self.dir / "orchestration.sqlite"
+        sql = """
+CREATE TABLE messages (id TEXT PRIMARY KEY, payload TEXT, subject TEXT, type TEXT);
+CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT);
+CREATE TRIGGER bot_groups_keep_remoteMembers AFTER UPDATE ON bot_groups
+BEGIN SELECT OLD.record -> '$.remoteMembers'; END;
+INSERT INTO messages(id,payload,subject,type) VALUES
+ ('m_bot','{"botRequest":{"from":"bot:Lead"}}','进度同步','handoff'),
+ ('m_bot_formal','{"botAnswer":{"status":"blocked"}}','Item 2','question'),
+ ('m_nonbot','{"taskId":"task_1"}','worker_done','worker_done');
+"""
+        js = ("const{DatabaseSync}=require('node:sqlite');const d=JSON.parse(require('fs').readFileSync(0,'utf8'));"
+              "const db=new DatabaseSync(d.p);db.exec(d.sql);db.close();")
+        proc = subprocess.run(
+            [node, "-e", js], input=json.dumps({"p": str(db), "sql": sql}),
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+        if sqlite3.sqlite_version_info < (3, 38, 0):
+            with self.assertRaises(sqlite3.DatabaseError):
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    con.execute("SELECT 1 FROM messages").fetchone()
+                finally:
+                    con.close()
+        return db
+
+    def test_m1_create_edit_and_fast_pair_contract(self):
+        ft = self.FAST
+        cases = [
+            ("create_ok", f"orca automations create --name a --model {ft} --effort max", "allow", None),
+            ("create_missing_model", "orca automations create --name a --effort max", "deny", "--model"),
+            ("create_empty_effort", f"orca automations create --name a --model={ft} --effort=", "deny", "非空"),
+            ("create_runs_chat", f"orca automations create --name a --runs-in=chat --model {ft} --effort max", "deny", "--runs-in new"),
+            ("create_fast_high", f"orca automations create --name a --model {ft} --effort high", "deny", "max"),
+            ("edit_model_only", f"orca automations edit id1 --model {ft}", "deny", "非空"),
+            ("edit_effort_only", "orca automations edit id1 --effort high", "deny", "非空"),
+            ("edit_agent_missing_pair", "orca automations edit id1 --agent bot", "deny", "非空"),
+            ("edit_agent_pair_ok", f"orca automations edit id1 --agent bot --model {ft} --effort max", "allow", None),
+            ("edit_pure_disabled", "orca automations edit id1 --disabled", "allow", None),
+            ("edit_fast_high", f"orca automations edit id1 --model {ft} --effort high", "deny", "max"),
+            ("generic_fast_missing_effort", f"orca bot set --model {ft}", "deny", "max"),
+        ]
+        for name, cmd, expected, needle in cases:
+            with self.subTest(name=name):
+                kind, val, _, recs = self._run(cmd)
+                self.assertEqual(kind, expected, val)
+                if needle:
+                    self.assertIn(needle, val)
+                self.assertTrue(self._has(recs, "automations_model_gate", decision=expected))
+                self.assertFalse(self._has(recs, "worker_action_model_gate"))
+
+    def test_m2_worker_contract(self):
+        ft, rt = self.FAST, self.REASON
+        cases = [
+            ("a0_fast_max", f"orca orchestration worker-start --task-title '[action:A0] script' --model {ft} --effort max", "allow", None),
+            ("a0_fast_high", f"orca orchestration worker-start --task-title '[action:A0] script' --model {ft} --effort high", "deny", "max"),
+            ("a0_reason_high", f"orca orchestration worker-start --task-title '[action:A0] script' --model {rt} --effort high", "allow", None),
+            ("a1_fast_max", f"orca orchestration worker-start --task-title '[action:A1] collect' --model {ft} --effort max", "allow", None),
+            ("a2_fast_max", f"orca orchestration worker-start --task-title '[scope:small][action:A2] work' --model {ft} --effort max", "allow", None),
+            ("a2_high", f"orca orchestration worker-start --task-title '[action:A2] work' --model {ft} --effort high", "deny", "A1/A2 Worker"),
+            ("a2_missing_model", "orca orchestration worker-start --task-title '[action:A2] work' --effort max", "deny", "A1/A2 Worker"),
+            ("a5_fast_max", f"orca orchestration worker-start --task-title '[action:A5] summarize' --model {ft} --effort max", "allow", None),
+            ("a5_reason_high", f"orca orchestration worker-start --task-title '[action:A5] summarize' --model {rt} --effort high", "deny", "max"),
+            ("a3_direct", f"orca orchestration worker-start --task-title '[action:A3] review' --model {ft} --effort max", "deny", "禁止手写"),
+            ("a4_direct", f"orca orchestration worker-start --task-title '[action:A4] verify' --model {rt} --effort high", "deny", "禁止手写"),
+            ("tier_tag", f"orca orchestration worker-start --task-title '[tier:T2|action:A2|m:fast-model-max] work' --model {ft} --effort max", "allow", None),
+            ("missing_tag", f"orca orchestration worker-start --task-title 'no tag' --model {ft} --effort max", "deny", "action"),
+            ("review_intent_no_tag", f"orca orchestration worker-start --task-title '审阅包' --model {ft} --effort max", "deny", "禁止手写"),
+            ("a0_review_word_preserved", f"orca orchestration worker-start --task-title '[action:A0] 采集审阅包' --model {ft} --effort max", "deny", "禁止手写"),
+        ]
+        for name, cmd, expected, needle in cases:
+            with self.subTest(name=name):
+                kind, val, _, recs = self._run(cmd)
+                self.assertEqual(kind, expected, val)
+                if needle:
+                    self.assertIn(needle, val)
+                self.assertTrue(self._has(recs, "worker_action_model_gate", decision=expected))
+                self.assertFalse(self._has(recs, "automations_model_gate"))
+
+    def test_worker_mode_compatibility_and_single_entry(self):
+        wrong = f"orca orchestration worker-start --task-title '[action:A2] work' --model {self.REASON} --effort high"
+        kind, val, _, recs = self._run(wrong, guard={"worker_action_model_gate": "SHADOW"})
+        self.assertEqual(kind, "allow", val)
+        self.assertTrue(self._has(recs, "worker_action_model_gate", action="shadow_hit", mode="SHADOW", decision="allow", would_block=True))
+        self.assertFalse(self._has(recs, "a1_a2_model_route"))
+        self.assertFalse(self._has(recs, "worker_action_model_gate", action="enforce_block"))
+
+        kind, val, _, recs = self._run(wrong, guard={"a1_a2_model_route": "SHADOW"})
+        self.assertEqual(kind, "allow", val)
+        self.assertTrue(self._has(recs, "worker_action_model_gate", action="shadow_hit", mode="SHADOW", would_block=True))
+
+        kind, val, _, recs = self._run(
+            wrong,
+            guard={"a1_a2_model_route": "ENFORCE", "worker_action_model_gate": "ENFORCE"},
+            env_extra={"ORCA_A1A2_GUARD_MODE": "shadow"},
+        )
+        self.assertEqual(kind, "allow", val)
+        self.assertTrue(self._has(recs, "worker_action_model_gate", action="shadow_hit", mode="SHADOW", would_block=True))
+        self.assertFalse(self._has(recs, "a1_a2_model_route"))
+
+        fast_wrong = f"orca orchestration worker-start --task-title '[action:A2] work' --model {self.FAST} --effort high"
+        kind, val, _, recs = self._run(
+            fast_wrong,
+            guard={"worker_action_model_gate": "SHADOW", "a1_a2_model_route": "SHADOW", "automations_model_gate": "ENFORCE"},
+        )
+        self.assertEqual(kind, "allow", val)
+        self.assertTrue(self._has(recs, "worker_action_model_gate", action="shadow_hit", mode="SHADOW", would_block=True))
+        self.assertFalse(self._has(recs, "automations_model_gate"))
+
+        kind, val, _, recs = self._run(
+            f"orca orchestration worker-start --task-title '[action:A3] review' --model {self.FAST} --effort max",
+            guard={"worker_action_model_gate": "SHADOW"},
+        )
+        self.assertEqual(kind, "deny", val)
+        self.assertIn("禁止手写", val)
+        self.assertTrue(self._has(recs, "worker_action_model_gate", action="enforce_block", mode="ENFORCE", decision="deny"))
+
+    def test_legacy_deny_a_b_d_f_preserved(self):
+        reg = self.dir / "review_dispatches.json"
+        reg.write_text(json.dumps({"abc": {"role": "a4", "round": 3}}), encoding="utf-8")
+        cases = [
+            ("deny_a", "orca orchestration send --to bot:Lead --type handoff --subject '[review:auto] x' --body 'x'", "开发派单已废弃", None),
+            ("deny_b", "orca orchestration send --to bot:Lead --type handoff --subject 'Item 1' --body 'no scope'", "必须携带", None),
+            ("deny_d", "orca orchestration send --to dispatch:abc --type handoff --subject '[scope:small] x' --body 'x'", "3 轮上限", {"ORCA_REVIEW_DISPATCHES": str(reg)}),
+            ("deny_f", "orca orchestration send --to bot:Utility --subject '每日复盘已出' --body '每日复盘正文'", "禁止绕过 cron_daily_stage1.py", None),
+        ]
+        for name, cmd, needle, env_extra in cases:
+            with self.subTest(name=name):
+                kind, val, _, _ = self._run(cmd, env_extra=env_extra)
+                self.assertEqual(kind, "deny", val)
+                self.assertIn(needle, val)
+
+    def test_m3_mail_modes_and_real_schema_reply(self):
+        db = self._make_real_schema_db()
+        hint = self.HINT
+        status_send = "orca orchestration send --to bot:Lead --type status --subject '[status] progress' --body 'step 1'"
+        kind, val, err, recs = self._run(status_send)
+        self.assertEqual(kind, "allow", val)
+        self.assertEqual(err.count(hint), 1)
+        self.assertTrue(self._has(recs, "mail_status_flood_gate", action="shadow_hit", mode="SHADOW", decision="allow", would_block=True))
+
+        kind, val, err, recs = self._run("orca orchestration send --to bot:Lead --type status --subject '已接单，遇阻塞待决策' --body 'blocked'")
+        self.assertEqual(kind, "allow", val)
+        self.assertNotIn(hint, err)
+        self.assertTrue(self._has(recs, "mail_status_flood_gate", action="allow", decision="allow"))
+        self.assertFalse(self._has(recs, "mail_status_flood_gate", action="shadow_hit"))
+
+        kind, val, _, recs = self._run(status_send, guard={"mail_status_flood_gate": "ENFORCE"})
+        self.assertEqual(kind, "deny", val)
+        self.assertIn(hint, val)
+        self.assertTrue(self._has(recs, "mail_status_flood_gate", action="enforce_block", mode="ENFORCE", decision="deny"))
+
+        reply = "orca orchestration reply --id m_bot --body '已收到，处理中'"
+        kind, val, err, recs = self._run(reply, db=db)
+        self.assertEqual(kind, "allow", val)
+        self.assertEqual(err.count(hint), 1)
+        rec = self._record(recs, "mail_status_flood_gate", action="shadow_hit", mode="SHADOW", decision="allow", would_block=True)
+        self.assertIsNotNone(rec)
+        self.assertIn("reply_bot=m_bot", rec.get("detail", ""))
+
+        kind, val, _, recs = self._run(reply, guard={"mail_status_flood_gate": "ENFORCE"}, db=db)
+        self.assertEqual(kind, "deny", val)
+        self.assertIn(hint, val)
+        self.assertTrue(self._has(recs, "mail_status_flood_gate", action="enforce_block", mode="ENFORCE", decision="deny"))
+
+        kind, val, err, recs = self._run(
+            "orca orchestration reply --id m_bot_formal --body '已接单，遇阻塞待决策'",
+            guard={"mail_status_flood_gate": "ENFORCE"}, db=db,
+        )
+        self.assertEqual(kind, "allow", val)
+        self.assertNotIn(hint, err)
+        self.assertTrue(self._has(recs, "mail_status_flood_gate", action="allow", decision="allow"))
+
+        kind, val, err, recs = self._run("orca orchestration reply --id m_nonbot --body '收到'", db=db)
+        self.assertEqual(kind, "allow", val)
+        self.assertNotIn(hint, err)
+        self.assertFalse(self._has(recs, "mail_status_flood_gate"))
+
+    def test_owner_override_m1_m2_m3(self):
+        cases = [
+            ("m1", "ORCA_OWNER_OVERRIDE=1 orca automations create --name a --effort max", "automations_model_gate"),
+            ("m2", "ORCA_OWNER_OVERRIDE=1 orca orchestration worker-start --task-title 'no tag'", "worker_action_model_gate"),
+            ("m3", "ORCA_OWNER_OVERRIDE=1 orca orchestration send --to bot:Lead --type status --subject '[status] x' --body 'ok'", "mail_status_flood_gate"),
+        ]
+        for name, cmd, rule in cases:
+            with self.subTest(name=name):
+                kind, val, err, recs = self._run(cmd, guard={"mail_status_flood_gate": "ENFORCE"})
+                self.assertEqual(kind, "allow", val)
+                self.assertTrue(self._has(recs, rule, action="allow", decision="allow", reason="owner_override", override=True))
+                self.assertFalse(self._has(recs, rule, action="enforce_block"))
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

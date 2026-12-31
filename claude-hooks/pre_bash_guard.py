@@ -193,7 +193,7 @@ _G2_EXEMPT = re.compile(r"action:a[125]\b|\[review:(?:none|design)\]", re.I)
 _G2_REVIEW = re.compile(r"action:a3\b|\[review:l[0-3]\]|action:a4\b|盲审|终裁|独立[^\n]*审|审阅|gap sweep", re.I)
 _OWNER = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b"); _SEP_CHARS = set(";&|()\n")
 def _owner_override(cmd: str = "") -> bool: return os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or bool(_OWNER.search(cmd))
-_A12_RE = re.compile(r"\baction:(?:a0[+/])?a[12](?:[+/]a[12])?\b", re.I); _A34_RE = re.compile(r"action:a[34]\b", re.I); DEFAULT_A12_MODE = "enforce"; _A12_EXPECTED_MODEL = "provider-primary/fast-model[1m]"
+_A12_EXPECTED_MODEL = "provider-primary/fast-model[1m]"
 _SED_RANGE_RE = re.compile(r"^\d+(?:,(?:\d+|\$))?p(?:;\d+(?:,(?:\d+|\$))?p)*$")
 _READONLY_PROGS = {"cd", "pwd", "echo", "printf", "ls", "wc", "stat", "true", "cat", "nl", "head", "tail", "sed"}
 _HEAD_TAIL = {"head", "tail"}
@@ -202,7 +202,6 @@ _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SHADOW_REASONS = {
     "bash_pure_read_gate": "纯文件读取（sed -n 区间 / 单文件 cat）请改用原生 Read(file_path, offset, limit)，避免走 Bash 包装开销！",
     "bash_py_json_gate": "纯 JSON 提取请改用 jq，避免用 python3 -c 解析 JSON！",
-    "a1_a2_model_route": _DENY_E,
 }
 
 def _deny(reason: str, extra: dict | None = None, tel: bool = True) -> int:
@@ -690,6 +689,272 @@ def _first_line(s: str) -> str: return s.split("\n", 1)[0]
 
 def _head(seg: list[str]) -> str: return "\n".join(_flags(seg, "--task-title") + [_first_line(v) for v in _flags(seg, "--spec")] + [_first_line(_read_head(p, 2048)) for p in _flags(seg, "--spec-file")])
 
+# Item456 M1 automations_model_gate / M2 worker_action_model_gate / M3 mail_status_flood_gate
+_DENY_M1_EMPTY = "automations create 必须显式传非空 --model 与 --effort；edit 切换 --agent/--model/--effort 路由时同样必须显式传非空 --model 与 --effort（纯 edit 不改模型路由不受限）！"
+_DENY_M1_CHAT = "禁止 automations create/edit 使用 --runs-in chat（会污染当前对话）；请改用 --runs-in new --results-to chat --model provider-primary/fast-model[1m] --effort max！"
+_DENY_FAST_EFFORT = "fast-model 仅允许搭配 --effort max（low/medium/high/缺省均非法）！"
+_DENY_M2 = "Worker 派发必须带合法 [action:A0..A5] 或 [tier:...|action:A*|...] 标签并显式传非空 --model/--effort；A1/A2/A5 仅允许 --model provider-primary/fast-model[1m] --effort max；A0 仍须显式 model/effort；A3/A4 仅允许 review_launch.py 既有合法强模型派发，禁止手写直拉或审查豁免；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1！"
+_MAIL_STATUS_HINT = "进度只写 Item comment，不发 status 邮件唤醒对方高档位对话"
+_DENY_M3 = _MAIL_STATUS_HINT + "（mail_status_flood_gate；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1）"
+_ACTION_TAG_RE = re.compile(r"\[action:\s*(a[0-5])\s*\]", re.I)
+_TIER_ACTION_RE = re.compile(r"\[tier:[^\]\n]*\baction:\s*(a[0-5])\b[^\]\n]*\]", re.I)
+_TAG_BRACKET_RE = re.compile(r"\[[^\]\n]+\]")
+_MAIL_PURE_RE = re.compile(r"\[status\]|\[进度\]|已收到|收到|已接单|接单|进度同步|进度更新|进展同步|进展更新|处理中|进行中|开始处理|正在处理|已开始|已启动|\back\b|in[\s-]?progress", re.I)
+_MAIL_PURE_HEAD_RE = re.compile(r"^\s*(?:\[status\]|\[进度\]|已收到|收到|已接单|接单|进度同步|进度更新|进展同步|进展更新|处理中|进行中|开始处理|正在处理|已开始|已启动|ack\b|in[\s-]?progress)", re.I)
+_MAIL_FORMAL_RE = re.compile(r"\[(?:question|handoff|decision(?:_gate)?|blocked|escalation|worker_done|merge_ready)\]|\b(?:question|handoff|decision_gate|escalation|worker_done|merge_ready|blocked|blocker|blocking)\b|阻塞|待决策|请决策|决策|裁决|请裁决|交接|转交|请转交|交付|失败|报错|异常|已交卷|已交付|已闭环|终态|已结案|结案|验收通过|复核通过|已通过|已通过验收|已放行|放行|收尾|收口|已推送|已上线|已合入|已修复|已恢复|已回退|已关闭|已解决|已完结|完结|销账|已接手|已确认|裁定|已批准|已同意|已完成(?!\s*(?:\d|%|进度|阶段|一半|部分|第|中))|结论|回执", re.I)
+
+def _opt_values(args: list[str], name: str, dash_missing: bool = True) -> list[str]:
+    vals = []
+    for i, t in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if t == name:
+            vals.append("" if dash_missing and nxt.startswith("-") and nxt != "-" else nxt)
+        elif t.startswith(name + "="):
+            vals.append(t.split("=", 1)[1])
+    return vals
+
+def _has_flag(args: list[str], name: str) -> bool: return any(t == name or t.startswith(name + "=") for t in args)
+
+def _fast_pair_hit(args: list[str]) -> str | None:
+    models = [m.strip() for m in _opt_values(args, "--model")]
+    if not any("fast-model" in m.lower() or "deepseek" in m.lower() for m in models): return None
+    efforts = [e.strip() for e in _opt_values(args, "--effort")]
+    if not efforts or any(e.lower() != "max" for e in efforts):
+        return f"fast-model 搭配非法 --effort={','.join(efforts) or '<empty>'}"
+    return None
+
+def _leading_action_tags(line: str) -> list[str]:
+    s, tags = re.sub(r"^[#>*\-]+\s*", "", line.lstrip(" \t\r\n")), []
+    while True:
+        s = s.lstrip()
+        tm = _TAG_BRACKET_RE.match(s)
+        if not tm: return tags
+        tags += [x.group(1).lower() for rx in (_ACTION_TAG_RE, _TIER_ACTION_RE) for x in rx.finditer(tm.group(0))]
+        s = s[tm.end():]
+
+def _spec_text_actions(text: str) -> list[str]:
+    ne = [x for x in text.splitlines()[:8] if x.strip()]
+    acts = _leading_action_tags(ne[0]) if ne else []
+    if not acts and ne and ne[0].lstrip().startswith("#"):
+        for line in ne[1:5]:
+            acts = _leading_action_tags(line)
+            if acts: break
+    return acts
+
+def _head_actions(seg: list[str]) -> list[str]:
+    acts = []
+    for v in _opt_values(seg, "--task-title", False):
+        acts += _leading_action_tags(_first_line(v))
+    for v in _opt_values(seg, "--spec", False):
+        acts += _spec_text_actions(v)
+    for p in _opt_values(seg, "--spec-file", False):
+        if p.strip() and p.strip() != "-":
+            acts += _spec_text_actions(_read_head(os.path.expanduser(p), 4096))
+    return acts
+
+def _orca_invocations(cmd: str) -> list[tuple[str, str, list[str]]]:
+    try:
+        segs, env, out = _lex_segments(_strip_heredocs(cmd)), {}, []
+        for seg in segs or []:
+            _assistant_update_env(seg, env)
+            argv = _assistant_command_head(seg, {k: v for k, v in env.items() if k != "ORCA_CLI_COMMAND"})
+            if len(argv) < 3: continue
+            t = argv[0].strip()
+            if not t or not ("ORCA_CLI_COMMAND" in t or os.path.basename(t.rstrip("/")).lower() == "orca"): continue
+            j = 1
+            while j < len(argv) and argv[j] in ("--json", "-j", "--debug", "-d"): j += 1
+            if j < len(argv):
+                out.append((argv[j], argv[j + 1] if j + 1 < len(argv) else "", argv[j + 2:] if j + 2 < len(argv) else []))
+        return out
+    except Exception:
+        return []
+
+def _m1_eval(inv: tuple[str, str, list[str]]) -> dict | None:
+    group, sub, args = inv
+    if group != "automations" or sub not in ("create", "edit") or "--help" in args or "-h" in args: return None
+    models = [m.strip() for m in _opt_values(args, "--model")]
+    efforts = [e.strip() for e in _opt_values(args, "--effort")]
+    runs = [r.strip().lower() for r in _opt_values(args, "--runs-in")]
+    has_m, has_e, has_a = _has_flag(args, "--model"), _has_flag(args, "--effort"), _has_flag(args, "--agent")
+    empty = not models or not efforts or any(not m for m in models) or any(not e for e in efforts)
+    ms, es = ",".join(models) or "<missing>", ",".join(efforts) or "<missing>"
+    base = {"rule": "automations_model_gate", "violation": True}
+    if any(r == "chat" or r.startswith("chat:") for r in runs):
+        return {**base, "reason": _DENY_M1_CHAT, "detail": f"automations {sub} --runs-in chat"}
+    if sub == "create" and (not has_m or not has_e or empty):
+        return {**base, "reason": _DENY_M1_EMPTY, "detail": f"automations {sub} missing/empty model={ms} effort={es}"}
+    if sub == "edit":
+        if (has_a or has_m or has_e) and (not has_m or not has_e or empty):
+            return {**base, "reason": _DENY_M1_EMPTY, "detail": f"automations edit routing-change missing/empty model={ms} effort={es}"}
+    if fp := _fast_pair_hit(args):
+        return {**base, "reason": _DENY_FAST_EFFORT, "detail": f"automations {sub} {fp}"}
+    return {"rule": "automations_model_gate", "violation": False, "detail": f"automations {sub} model={','.join(models) or '-'} effort={','.join(efforts) or '-'}"}
+
+def _m2_eval(inv: tuple[str, str, list[str]]) -> dict | None:
+    group, sub, args = inv
+    if group != "orchestration" or sub != "worker-start" or "--help" in args or "-h" in args: return None
+    acts, text = _head_actions(args), _head(args)
+    base = {"rule": "worker_action_model_gate", "violation": True}
+    if not acts:
+        if _G2_REVIEW.search(text):
+            return {**base, "reason": _DENY_C, "detail": "worker-start review-intent without structured action tag", "hard": True}
+        return {**base, "reason": _DENY_M2, "detail": "worker-start missing legal action tag"}
+    if len(set(acts)) > 1:
+        return {**base, "reason": _DENY_M2, "detail": f"worker-start conflicting action tags={','.join(sorted(set(acts)))}"}
+    action = acts[0]
+    if action in ("a3", "a4"):
+        return {**base, "reason": _DENY_C, "detail": f"worker-start direct action={action.upper()} forbidden", "hard": True}
+    if _G2_REVIEW.search(text) and not _G2_EXEMPT.search(text):
+        return {**base, "reason": _DENY_C, "detail": "worker-start review-intent bypass", "hard": True}
+    models = [m.strip() for m in _opt_values(args, "--model")]
+    efforts = [e.strip() for e in _opt_values(args, "--effort")]
+    empty = not models or not efforts or any(not m for m in models) or any(not e for e in efforts)
+    detail = f"action={action.upper()} model={','.join(models) or '<missing>'} effort={','.join(efforts) or '<missing>'}"
+    if action in ("a1", "a2", "a5"):
+        if empty or models != [_A12_EXPECTED_MODEL] or [e.lower() for e in efforts] != ["max"]:
+            return {**base, "reason": _DENY_E if action in ("a1", "a2") else _DENY_M2, "detail": detail}
+    elif action == "a0":
+        if empty:
+            return {**base, "reason": _DENY_M2, "detail": detail}
+        if fp := _fast_pair_hit(args):
+            return {**base, "reason": _DENY_FAST_EFFORT, "detail": f"{detail}; {fp}"}
+    return {"rule": "worker_action_model_gate", "violation": False, "detail": detail}
+
+def _reply_bot_lookup(args: list[str]) -> dict | None:
+    ids = [x.strip() for x in _opt_values(args, "--id") if x.strip()]
+    path = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.expanduser("~/.orca/orchestration.db")
+    if not ids or not path or not os.path.isfile(path): return None
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=0.05)
+        try:
+            con.execute("PRAGMA query_only=ON")
+            row = con.execute("SELECT payload, subject, type FROM messages WHERE id = ?", (ids[0],)).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        try:
+            import shutil, subprocess
+            node = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/bin/node")
+            code = ("const{DatabaseSync}=require('node:sqlite');const fs=require('fs');"
+                    "const d=JSON.parse(fs.readFileSync(0,'utf8'));"
+                    "const db=new DatabaseSync(d.p,{readOnly:true});"
+                    "try{db.exec('PRAGMA busy_timeout=2000');}catch(e){}"
+                    "const rows=db.prepare(d.q).all(...d.a);db.close();"
+                    "process.stdout.write(JSON.stringify(rows.map(r=>Object.values(r))));")
+            proc = subprocess.run([node, "-e", code], input=json.dumps({"p": path, "q": "SELECT payload, subject, type FROM messages WHERE id = ?", "a": [ids[0]]}), capture_output=True, text=True, timeout=5)
+            if proc.returncode != 0:
+                return None
+            rows = json.loads(proc.stdout or "[]")
+            if not rows:
+                return None
+            row = tuple(rows[0])
+        except Exception:
+            return None
+    if not row: return None
+    payload = row[0]
+    if isinstance(payload, (bytes, bytearray)): payload = payload.decode("utf-8", errors="replace")
+    s = payload if isinstance(payload, str) else ""
+    if not s: return None
+    keys = ("botRequest", "botAnswer", "botRequestNotice")
+    try: data = json.loads(s)
+    except Exception: data = None
+    if not (isinstance(data, dict) and any(k in data for k in keys)) and not any(k in s for k in keys): return None
+    return {"id": ids[0], "subject": row[1] or "", "type": row[2] or ""}
+
+def _m3_eval(inv: tuple[str, str, list[str]]) -> dict | None:
+    group, sub, args = inv
+    if group != "orchestration" or sub not in ("send", "reply") or "--help" in args or "-h" in args: return None
+    is_reply = sub == "reply"
+    tos = [t.strip().lower() for t in _opt_values(args, "--to") if t.strip()]
+    orig = None
+    if any(t.startswith("bot:") for t in tos):
+        target = "to=bot"
+    elif is_reply and not tos:
+        orig = _reply_bot_lookup(args)
+        if not orig: return None
+        target = "reply_bot=" + str(orig.get("id") or "")
+    else:
+        return None
+    types = [t.strip().lower() for t in _opt_values(args, "--type") if t.strip()]
+    subs = _opt_values(args, "--subject", False) + _opt_values(args, "--title", False)
+    bodies = _opt_values(args, "--body", False)
+    for p in _opt_values(args, "--body-file", False):
+        if p.strip() and p.strip() != "-": bodies.append(_read_head(os.path.expanduser(p), 8192))
+    subj, body = "\n".join(subs), "\n".join(bodies)
+    if is_reply:
+        formal = bool(_MAIL_FORMAL_RE.search(body))
+        pure = bool(_MAIL_PURE_HEAD_RE.search(body)) or bool(_MAIL_PURE_RE.search(str((orig or {}).get("subject") or "")))
+    else:
+        formal = any(t != "status" for t in types) or bool(_MAIL_FORMAL_RE.search(subj)) or bool(_MAIL_FORMAL_RE.search(body))
+        pure = bool(_MAIL_PURE_RE.search(subj))
+    is_status = "status" in types and not is_reply
+    hit = not formal and (is_status or pure)
+    kind = "formal" if formal else ("pure_progress" if hit else "neutral")
+    detail = f"{sub} {target} kind={kind}"
+    if tos: detail += " type=" + (",".join(_opt_values(args, "--type")) or "<default>")
+    return {"rule": "mail_status_flood_gate", "violation": hit, "hit": hit, "reason": _DENY_M3, "detail": detail}
+
+def _policy_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
+    try:
+        low = cmd.lower()
+        if "orca" not in low or not ("automations" in low or "orchestration" in low or ("--model" in low and ("--effort" in low or "fast-model" in low or "deepseek" in low))): return None
+        invs = _orca_invocations(cmd)
+        if not invs: return None
+        ev = {"automations_model_gate": [], "worker_action_model_gate": [], "mail_status_flood_gate": []}
+        worktrees = []
+        for inv in invs:
+            group, sub, args = inv
+            helpish = "--help" in args or "-h" in args
+            if group == "orchestration" and sub == "worker-start":
+                if not helpish and "--terminal" not in args and not worktrees and (wd := _worktree_parent_dir_hit(args)):
+                    worktrees.append(wd)
+                if e := _m2_eval(inv):
+                    ev["worker_action_model_gate"].append(e)
+            elif group == "automations" and sub in ("create", "edit"):
+                if not helpish and (e := _m1_eval(inv)): ev["automations_model_gate"].append(e)
+            elif not helpish and (fp := _fast_pair_hit(args)):
+                ev["automations_model_gate"].append({"rule": "automations_model_gate", "violation": True, "reason": _DENY_FAST_EFFORT, "detail": fp})
+            if group == "orchestration" and sub in ("send", "reply") and (e := _m3_eval(inv)):
+                ev["mail_status_flood_gate"].append(e)
+        if not any(ev.values()) and not worktrees: return None
+        m3_env = os.environ.get("ORCA_MAIL_STATUS_FLOOD_GATE", "").strip().upper()
+        m3_mode = m3_env if m3_env in ("SHADOW", "ENFORCE") else _gate_mode("mail_status_flood_gate", "SHADOW").upper()
+        legacy = os.environ.get("ORCA_A1A2_GUARD_MODE", "").strip().lower()
+        worker_mode = ("ENFORCE" if legacy == "enforce" else "SHADOW") if legacy in ("shadow", "enforce") else _gate_mode("worker_action_model_gate", _gate_mode("a1_a2_model_route", "ENFORCE")).upper()
+        modes = {
+            "worker_action_model_gate": worker_mode,
+            "automations_model_gate": _gate_mode("automations_model_gate", "ENFORCE").upper(),
+            "mail_status_flood_gate": m3_mode,
+        }
+        rules = (("worker_action_model_gate", _DENY_M2), ("automations_model_gate", _DENY_M1_EMPTY), ("mail_status_flood_gate", _DENY_M3))
+        sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or payload.get("session_id") or "")
+        if _owner_override(cmd):
+            for rule, _ in rules:
+                if ev[rule]:
+                    detail = "; ".join(str(e.get("detail") or "") for e in ev[rule])[:160]
+                    _tel("allow", 0, 0, rule=rule, mode=modes[rule], decision="allow", reason="owner_override", override=True, session_id=sid, detail=detail)
+            return None
+        for rule, default_reason in rules:
+            for e in ev[rule]:
+                if e.get("violation") and (e.get("hard") or modes[rule] == "ENFORCE"):
+                    return e.get("reason") or default_reason, {"rule": rule, "mode": "ENFORCE", "decision": "deny", "session_id": sid, "detail": str(e.get("detail") or "")[:160]}
+        notice = False
+        for rule, _ in rules:
+            for e in ev[rule]:
+                detail = str(e.get("detail") or "")[:160]
+                if e.get("violation"):
+                    _tel("shadow_hit", 0, 0, rule=rule, mode=modes[rule], decision="allow", would_block=True, session_id=sid, detail=detail)
+                    notice = notice or rule == "mail_status_flood_gate"
+                else:
+                    _tel("allow", 0, 0, rule=rule, mode=modes[rule], decision="allow", session_id=sid, detail=detail)
+        if notice: print(_MAIL_STATUS_HINT, file=sys.stderr)
+        for detail in worktrees:
+            _tel("shadow_hit", 0, 0, rule="worktree_parent_dir_gate", mode="SHADOW", would_block=False, advisory=True, session_id=sid, detail=detail[:160])
+        return None
+    except Exception:
+        return None
+
 def _preclean_cmd(cmd: str) -> str | None:
     if "<<" in cmd or "$(" in cmd or "`" in cmd or "\x00" in cmd: return None
     out, i, n, q = [], 0, len(cmd), ""
@@ -760,20 +1025,6 @@ def _check_pure_read(cmd: str) -> str | None:
         return next((d for k, d in kinds if k == "pure_sed_read"), None) if all(k in ("pure_sed_read", "pure_cat_read", "readonly") for k, _ in kinds) and any(k == "pure_sed_read" for k, _ in kinds) else None
     except Exception:
         return None
-
-def _a12_mode() -> str:
-    m = os.environ.get("ORCA_A1A2_GUARD_MODE", "").strip().lower()
-    if m in ("shadow", "enforce"): return "ENFORCE" if m == "enforce" else "SHADOW"
-    return _gate_mode("a1_a2_model_route", DEFAULT_A12_MODE).upper()
-
-def _a12_hit(seg: list[str]) -> str | None:
-    models, efforts, head = _flags(seg, "--model"), _flags(seg, "--effort"), _head(seg)
-    if _A12_RE.search(head) and not _A34_RE.search(head) and not ("--retry-of" in seg and not models and not efforts):
-        if models != [_A12_EXPECTED_MODEL] or [e.lower() for e in efforts] != ["max"]:
-            return f"A1/A2 model={','.join(models) or '<missing>'} effort={','.join(efforts) or '<missing>'}"
-    if any("deepseek" in m.lower() for m in models) and [e.lower() for e in efforts] != ["max"]:
-        return f"deepseek_without_max model={','.join(models)} effort={','.join(efforts) or '<missing>'}"
-    return None
 
 _PY_PATH_OK = {"Path","read_text","read_bytes","expanduser","load","loads","dumps","print","open","len","list","dict","tuple","set","str","int","float","bool","type","isinstance","any","all","sorted","min","max","enumerate","range","zip","map","filter","next","iter","repr","hasattr","getattr","get","keys","values","items","split","splitlines","strip","lstrip","rstrip","startswith","endswith","lower","upper","join","append","extend","insert","pop","sort","count","index","format"}
 def _check_py_json(cmd: str) -> str | None:
@@ -884,20 +1135,8 @@ def _shadow_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
     hits: list[tuple[str, str]] = []
     if d := _check_pure_read(cmd): hits.append(("bash_pure_read_gate", d))
     if d := _check_py_json(cmd): hits.append(("bash_py_json_gate", d))
-    worktree_detail = None
-    if "orchestration" in cmd and "worker-start" in cmd:
-        try:
-            nlex = shlex.shlex(re.sub(r"\\\r?\n", " ", cmd), posix=True, punctuation_chars="();<>|&\n"); nlex.whitespace = " \t\r"; nlex.whitespace_split = True; nlex.commenters = ""
-            for seg in _invocations(list(nlex), "worker-start"):
-                if "--help" in seg or "-h" in seg or "--terminal" in seg: continue
-                if worktree_detail is None:
-                    worktree_detail = _worktree_parent_dir_hit(seg)
-                if d := _a12_hit(seg): hits.append(("a1_a2_model_route", d)); break
-        except Exception: pass
-    if worktree_detail:
-        _tel("shadow_hit", 0, 0, rule="worktree_parent_dir_gate", mode="SHADOW", would_block=False, advisory=True, session_id=sid, detail=worktree_detail[:160])
     for rule, detail in hits:
-        mode = _a12_mode() if rule == "a1_a2_model_route" else _gate_mode(rule)
+        mode = _gate_mode(rule)
         extra = {"rule": rule, "mode": mode, "would_block": True, "session_id": sid, "detail": detail[:160]}
         if mode == "ENFORCE": return _SHADOW_REASONS[rule], extra
         _tel("shadow_hit", 0, 0, **extra)
@@ -1158,13 +1397,8 @@ def _hard_gate(cmd: str) -> str | None:
     if _owner_override(cmd): return None
     if reason := _assistant_hard_gate(cmd): return reason
     if "cli-tool" in cmd and _argus_write_hit(cmd): return _DENY_ARGUS
-    if "orchestration" not in cmd: return None
+    if "orchestration" not in cmd or "send" not in cmd: return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n"); lex.whitespace = " \t\r"; lex.whitespace_split = True; lex.commenters = ""; toks = list(lex)
-    for seg in _invocations(toks, "worker-start"):
-        if "--help" in seg or "-h" in seg: continue
-        text = _head(seg)
-        if _G2_EXEMPT.search(text): continue
-        if _G2_REVIEW.search(text): return _DENY_C
     for seg in _invocations(toks, "send"):
         if _daily_review_home_bypass(seg):
             return _DENY_F
@@ -1290,6 +1524,9 @@ def main() -> int:
             return 0
         cmd = tool_input.get("command")
         if isinstance(cmd, str):
+            if hit := _policy_gates(cmd, payload):
+                tel_done = True
+                return _deny(hit[0], hit[1])
             if reason := _hard_gate(cmd):
                 tel_done = True
                 extra = {"rule": "assistant_hard_gate", "mode": "ENFORCE"} if reason == _DENY_ASSISTANT else None
