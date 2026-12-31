@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -17,6 +18,19 @@ import sys
 import tempfile
 import time
 from typing import Any
+
+SSOT_LIMITS: dict[str, int] = {
+    'soul_max_bytes': 8192,
+    'memory_md_max_bytes': 8192,
+    'memory_dir_max_files': 10,
+    'memory_file_max_bytes': 8192,
+    'memory_dir_max_bytes': 51200,
+    'empty_stub_max_bytes': 512,
+    'shared_rules_file_warn_bytes': 12288,
+    'shared_rules_file_max_bytes': 16384,
+    'shared_rules_total_max_bytes': 92160,
+    'dup_paragraph_min_chars': 120,
+}
 
 def _load_local_profile() -> dict[str, Any]:
     path = os.environ.get('ORCA_LOCAL_PROFILE') or os.path.expanduser('~/.orca/local-profile.json')
@@ -124,6 +138,199 @@ def format_relay_appendix(relay: dict[str, Any], generated_at: str) -> str:
         lines.append('- 状态：disabled（已按标记停用中继，保留配置便于重启）')
     else:
         lines += [f"- 状态：**{str(relay.get('status')).upper()}**（{relay.get('path')}）；{relay.get('detail') or 'unavailable'}", '- 注意：中继健康状态缺失或损坏，请人工核查。']
+    return '\n'.join(lines + [''])
+
+
+_SSOT_TABLE_SEP_LINE_RE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$')
+_SSOT_FENCE_LINE_RE = re.compile(r'^\s*`{3,}[A-Za-z0-9_+-]*\s*$')
+
+def _ssot_red_item(key: str, scope: str, kind: str, path: str, actual: int, limit: int, summary: str) -> dict[str, Any]:
+    return {'key': key, 'scope': scope, 'kind': kind, 'path': path, 'actual': int(actual), 'limit': int(limit), 'summary': summary}
+
+def _ssot_bot_name(bot_dir: str, fallback: str) -> str:
+    try:
+        with open(os.path.join(bot_dir, 'bot.json'), 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        name = data.get('name') if isinstance(data, dict) else None
+        return name.strip() if isinstance(name, str) and name.strip() else fallback
+    except Exception:
+        return fallback
+
+def _ssot_dup_paragraphs(md_texts: dict[str, str]) -> list[dict[str, Any]]:
+    min_chars = SSOT_LIMITS['dup_paragraph_min_chars']
+    seen: dict[str, dict[str, Any]] = {}
+    for rel_path in sorted(md_texts):
+        text = md_texts[rel_path] or ''
+        for block in re.split(r'\n\s*\n', text):
+            kept = [ln for ln in block.splitlines() if not _SSOT_TABLE_SEP_LINE_RE.match(ln) and not _SSOT_FENCE_LINE_RE.match(ln)]
+            norm = re.sub(r'\s+', ' ', ' '.join(kept)).strip()
+            if len(norm) < min_chars:
+                continue
+            h = hashlib.sha256(norm.encode('utf-8')).hexdigest()[:8]
+            rec = seen.setdefault(h, {'hash8': h, 'files': set(), 'chars': len(norm), 'preview': norm[:80]})
+            rec['files'].add(rel_path)
+    out = []
+    for rec in seen.values():
+        if len(rec['files']) >= 2:
+            out.append({'hash8': rec['hash8'], 'files': sorted(rec['files']), 'chars': rec['chars'], 'preview': rec['preview']})
+    out.sort(key=lambda r: r['hash8'])
+    return out
+
+def scan_ssot_disk(env: dict[str, str] | None=None) -> dict[str, Any]:
+    e = env if env is not None else os.environ
+    bots_root = os.path.join(e.get('ORCA_ROOT') or ORCA_ROOT, 'bots')
+    L = SSOT_LIMITS
+    red_items: list[dict[str, Any]] = []
+    soft_warns: list[dict[str, Any]] = []
+    file_bytes: dict[str, int] = {}
+    md_texts: dict[str, str] = {}
+    bots: list[dict[str, Any]] = []
+    (soul_memory_files, soul_memory_bytes, memory_root_files, memory_root_bytes) = (0, 0, 0, 0)
+
+    def read_md(rel: str, path: str) -> None:
+        try:
+            with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+                md_texts[rel] = fh.read()
+        except OSError:
+            pass
+
+    try:
+        bot_entries = sorted(os.scandir(bots_root), key=lambda ent: ent.name)
+    except OSError:
+        bot_entries = []
+    for entry in bot_entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if not os.path.isfile(os.path.join(entry.path, 'bot.json')):
+            continue
+        scope = entry.name
+        bot: dict[str, Any] = {'dir': scope, 'name': _ssot_bot_name(entry.path, scope), 'soul': None, 'memoryMd': None, 'memoryFiles': [], 'memoryRootFiles': 0, 'memoryRootBytes': 0, 'redKeys': []}
+        for (fname, kind, limit_key) in (('SOUL.md', 'soul_size', 'soul_max_bytes'), ('MEMORY.md', 'memory_md_size', 'memory_md_max_bytes')):
+            path = os.path.join(entry.path, fname)
+            if not os.path.isfile(path):
+                continue
+            try:
+                sz = os.stat(path).st_size
+            except OSError:
+                continue
+            rel = f'{scope}/{fname}'
+            file_bytes[rel] = sz
+            soul_memory_files += 1
+            soul_memory_bytes += sz
+            if fname == 'SOUL.md':
+                bot['soul'] = sz
+            else:
+                bot['memoryMd'] = sz
+            read_md(rel, path)
+            lim = L[limit_key]
+            if sz > lim:
+                red_items.append(_ssot_red_item(f'{scope}:{fname}', scope, kind, path, sz, lim, f'{fname} {sz}B > {lim}B'))
+        mem_dir = os.path.join(entry.path, 'memory')
+        mem_files: list[dict[str, Any]] = []
+        mem_total = 0
+        try:
+            mem_entries = sorted(os.scandir(mem_dir), key=lambda ent: ent.name)
+        except OSError:
+            mem_entries = []
+        for me in mem_entries:
+            name = me.name
+            if name.startswith('.') or re.match(r'^last-home-tail.*\.md$', name):
+                continue
+            try:
+                if not me.is_file(follow_symlinks=False):
+                    continue
+                sz = me.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            mem_files.append({'name': name, 'bytes': sz})
+            mem_total += sz
+            rel = f'{scope}/memory/{name}'
+            file_bytes[rel] = sz
+            if name.endswith('.md'):
+                read_md(rel, me.path)
+                if sz <= L['empty_stub_max_bytes']:
+                    red_items.append(_ssot_red_item(f'{scope}:memory/{name}:empty_stub', scope, 'empty_stub', me.path, sz, L['empty_stub_max_bytes'], f'memory/{name} {sz}B <= {L["empty_stub_max_bytes"]}B'))
+            if sz > L['memory_file_max_bytes']:
+                red_items.append(_ssot_red_item(f'{scope}:memory/{name}:size', scope, 'memory_file_size', me.path, sz, L['memory_file_max_bytes'], f'memory/{name} {sz}B > {L["memory_file_max_bytes"]}B'))
+        bot['memoryFiles'] = mem_files
+        bot['memoryRootFiles'] = len(mem_files)
+        bot['memoryRootBytes'] = mem_total
+        memory_root_files += len(mem_files)
+        memory_root_bytes += mem_total
+        if len(mem_files) > L['memory_dir_max_files']:
+            red_items.append(_ssot_red_item(f'{scope}:memory:file_count', scope, 'memory_file_count', mem_dir, len(mem_files), L['memory_dir_max_files'], f'memory/ 根目录 {len(mem_files)} 文件 > {L["memory_dir_max_files"]}'))
+        if mem_total > L['memory_dir_max_bytes']:
+            red_items.append(_ssot_red_item(f'{scope}:memory:total_bytes', scope, 'memory_total_bytes', mem_dir, mem_total, L['memory_dir_max_bytes'], f'memory/ 根目录 {mem_total}B > {L["memory_dir_max_bytes"]}B'))
+        bots.append(bot)
+    sr_dir = os.path.join(bots_root, 'shared-rules')
+    sr_files: list[dict[str, Any]] = []
+    sr_total = 0
+    try:
+        sr_entries = sorted(os.scandir(sr_dir), key=lambda ent: ent.name)
+    except OSError:
+        sr_entries = []
+    for se in sr_entries:
+        name = se.name
+        if name.startswith('.') or not name.endswith('.md'):
+            continue
+        try:
+            if not se.is_file(follow_symlinks=False):
+                continue
+            sz = se.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
+        sr_files.append({'name': name, 'bytes': sz})
+        sr_total += sz
+        rel = f'shared-rules/{name}'
+        file_bytes[rel] = sz
+        read_md(rel, se.path)
+        if sz > L['shared_rules_file_max_bytes']:
+            red_items.append(_ssot_red_item(f'shared-rules:{name}:size', 'shared-rules', 'shared_rules_file_size', se.path, sz, L['shared_rules_file_max_bytes'], f'shared-rules/{name} {sz}B > {L["shared_rules_file_max_bytes"]}B'))
+        elif sz > L['shared_rules_file_warn_bytes']:
+            soft_warns.append(_ssot_red_item(f'shared-rules:{name}:size', 'shared-rules', 'shared_rules_file_size', se.path, sz, L['shared_rules_file_warn_bytes'], f'shared-rules/{name} {sz}B > {L["shared_rules_file_warn_bytes"]}B (soft; hard {L["shared_rules_file_max_bytes"]}B)'))
+        if sz <= L['empty_stub_max_bytes']:
+            red_items.append(_ssot_red_item(f'shared-rules:{name}:empty_stub', 'shared-rules', 'empty_stub', se.path, sz, L['empty_stub_max_bytes'], f'shared-rules/{name} {sz}B <= {L["empty_stub_max_bytes"]}B'))
+    if sr_total > L['shared_rules_total_max_bytes']:
+        red_items.append(_ssot_red_item('shared-rules:total_bytes', 'shared-rules', 'shared_rules_total_bytes', sr_dir, sr_total, L['shared_rules_total_max_bytes'], f'shared-rules/ 总字节 {sr_total}B > {L["shared_rules_total_max_bytes"]}B'))
+    red_items.sort(key=lambda r: r['key'])
+    soft_warns.sort(key=lambda r: r['key'])
+    for bot in bots:
+        bot['redKeys'] = [r['key'] for r in red_items if r['scope'] == bot['dir']]
+    dup_paragraphs = _ssot_dup_paragraphs(md_texts)
+    totals = {'botCount': len(bots), 'soulMemoryFiles': soul_memory_files, 'soulMemoryBytes': soul_memory_bytes, 'memoryRootFiles': memory_root_files, 'memoryRootBytes': memory_root_bytes, 'sharedRulesFiles': len(sr_files), 'sharedRulesBytes': sr_total, 'totalBytes': soul_memory_bytes + memory_root_bytes + sr_total, 'redCount': len(red_items), 'softWarnCount': len(soft_warns), 'dupCount': len(dup_paragraphs), 'fileBytesMap': dict(sorted(file_bytes.items()))}
+    return {'bots': bots, 'sharedRules': {'files': sr_files, 'fileCount': len(sr_files), 'totalBytes': sr_total}, 'redItems': red_items, 'softWarns': soft_warns, 'dupParagraphs': dup_paragraphs, 'totals': totals}
+
+def _ssot_summary_line(t: dict[str, Any]) -> str:
+    return f"- 汇总：活跃 Bot {t.get('botCount', 0)} 个；SOUL+MEMORY {t.get('soulMemoryFiles', 0)} 文件 {t.get('soulMemoryBytes', 0)}B；memory/ 根目录 {t.get('memoryRootFiles', 0)} 文件 {t.get('memoryRootBytes', 0)}B；shared-rules/ {t.get('sharedRulesFiles', 0)} 文件 {t.get('sharedRulesBytes', 0)}B；合计 {t.get('totalBytes', 0)}B；超限项 {t.get('redCount', 0)} 项；软警 {t.get('softWarnCount', 0)} 项；跨文件重复段 {t.get('dupCount', 0)} 段。"
+
+def _ssot_detail_lines(scan: dict[str, Any], *, include_files: bool=False) -> list[str]:
+    t = scan.get('totals') or {}
+    bots = scan.get('bots') or []
+    sr = scan.get('sharedRules') or {}
+    lines = ['', '### 逐 Bot', '']
+    if bots:
+        lines.append(_table(['目录', '名称', 'SOUL', 'MEMORY', 'memory/文件数', 'memory/字节', '超限键'], [[b.get('dir'), b.get('name'), '-' if b.get('soul') is None else f"{b.get('soul')}B", '-' if b.get('memoryMd') is None else f"{b.get('memoryMd')}B", b.get('memoryRootFiles', 0), b.get('memoryRootBytes', 0), '、'.join(b.get('redKeys') or []) or '-'] for b in bots]))
+    else:
+        lines.append('- 无活跃 Bot')
+    if include_files:
+        fmap = t.get('fileBytesMap') or {}
+        lines += ['', '### 逐文件（fileBytesMap）', ''] + ([_table(['rel_path', 'bytes'], [[k, v] for (k, v) in sorted(fmap.items())])] if fmap else ['- 无文件'])
+    lines += ['', '### shared-rules 统计', ''] + ([_table(['文件', '字节'], [[f.get('name'), f.get('bytes')] for f in sr.get('files')])] if sr.get('files') else ['- 无 shared-rules/*.md 文件'])
+    keys = ('key', 'scope', 'kind', 'actual', 'limit', 'path', 'summary')
+    for (title, items, headers, rows, empty) in (
+        ('### 超限项（redItems）', scan.get('redItems') or [], list(keys), lambda xs: [[r.get(k) for k in keys] for r in xs], '- 无超限项'),
+        ('### 软警（softWarns）', scan.get('softWarns') or [], list(keys), lambda xs: [[r.get(k) for k in keys] for r in xs], '- 无软警'),
+        ('### 跨文件重复段（dupParagraphs）', scan.get('dupParagraphs') or [], ['hash8', 'chars', 'files', 'preview'], lambda xs: [[d.get('hash8'), d.get('chars'), ', '.join(d.get('files') or []), d.get('preview')] for d in xs], '- 无跨文件重复段'),
+    ):
+        lines += ['', title, ''] + ([_table(headers, rows(items))] if items else [empty])
+    return lines
+
+def format_ssot_appendix(ssot_scan: dict[str, Any], timestamp: str) -> str:
+    lines = ['', '---', '', '## 附录：SSOT 磁盘客观扫描（cron_daily_stage1.py）', '', f'- 生成时间：{timestamp} (Asia/Shanghai)', _ssot_summary_line(ssot_scan.get('totals') or {})]
+    lines += _ssot_detail_lines(ssot_scan)
     return '\n'.join(lines + [''])
 
 def append_text(path: str, text: str) -> None:
@@ -773,8 +980,41 @@ def _ledger_yesterday_section(selected: list[dict[str, Any]], all_count: int, da
         rows.append([f"#{it['_iid']}", it.get('title') or '', f"`{stage}`（{STAGE_LABELS.get(stage, '未知状态')}）", cell])
     lines += [_table(['台账 #', '标题', '状态', '成对 A→B（改前→改后）/ 下一步'], rows), '', '{{TODO:事后回溯结论：逐项说明未闭环项下一步与成对 A→B 是否达标/反效果（完整成对 A→B 原文与全量静态台账见同日 -full.md；严禁以调用次数或倍数冒充结果）。}}']; return '\n'.join(lines) + '\n'
 
-def _ssot_section(all_count: int, n: int) -> str:
-    rows = [['扫描', f'只读扫描唯一改进台账 {all_count} 条（昨日提交及未闭环活跃项 {n} 条）与报告/事实包；{{{{TODO:补充 SOUL/MEMORY/shared-rules 扫描数量与字节精确数字}}}}'], ['代码优先过筛', '{{TODO:填代码/Hook 优先过筛结果（精确数字与去向；可代码解决禁止写入 .md）}}'], ['反向减法字节', '{{TODO:填真实反向减法字节数；若真实为 0 必须写 0（原因）}}'], ['清理动作', '{{TODO:填当场闭环/清理动作与结果（没做不得编非零）}}']]; return '## 五、SSOT 4 步回执\n\n' + _table(['步骤', '回执'], rows) + '\n'
+def _ssot_reds_compact(red_items: list[dict[str, Any]], limit: int=5) -> str:
+    keys = [str(r.get('key')) for r in red_items[:limit]]
+    if not keys:
+        return '无'
+    return '、'.join(keys) + (f' 等 {len(red_items)} 项' if len(red_items) > limit else '')
+
+def _ssot_scan_facts(ssot_scan: dict[str, Any] | None) -> str:
+    scan = ssot_scan or {}
+    t = scan.get('totals') or {}
+    reds = scan.get('redItems') or []
+    return f"活跃 Bot {t.get('botCount', 0)} 个：SOUL+MEMORY {t.get('soulMemoryFiles', 0)}文件{t.get('soulMemoryBytes', 0)}B，memory/ 根目录{t.get('memoryRootFiles', 0)}文件{t.get('memoryRootBytes', 0)}B；shared-rules/ {t.get('sharedRulesFiles', 0)}文件{t.get('sharedRulesBytes', 0)}B；超限项{t.get('redCount', 0)}项（{_ssot_reds_compact(reds)}）"
+
+def _ssot_section(all_count: int, n: int, ssot_scan: dict[str, Any]) -> str:
+    scan = ssot_scan or {}
+    t = scan.get('totals') or {}
+    reds = scan.get('redItems') or []
+    scopes = sorted({str(r.get('scope')) for r in reds if r.get('scope')})
+    scan_text = f'只读扫描唯一改进台账 {all_count} 条（昨日提交及未闭环活跃项 {n} 条）与报告/事实包；SSOT 磁盘：{_ssot_scan_facts(scan)}'
+    if int(t.get('redCount', 0) or 0) > 0:
+        cleanup = f"{{{{TODO:超限 scope：{'、'.join(scopes) or '见 redItems'}（共 {t.get('redCount', 0)} 项）；当轮清零或显著下降，或绑定真实活跃 Item #n 后收口（不得伪造清理）。}}}}"
+    else:
+        cleanup = '{{TODO:本轮磁盘超限项 0 项；填写当场复核/清理动作与结果（没做不得编非零）}}'
+    rows = [['扫描', scan_text], ['代码优先过筛', '{{TODO:填代码/Hook 优先过筛结果（精确数字与去向；可代码解决禁止写入 .md）}}'], ['反向减法字节', '{{TODO:填真实反向减法字节数；若真实为 0 必须写 0（原因）}}'], ['清理动作', cleanup]]
+    return '## 五、SSOT 4 步回执\n\n' + _table(['步骤', '回执'], rows) + '\n'
+
+def _format_ssot_full_section(ssot_scan: dict[str, Any] | None, ssot_baseline: dict[str, Any] | None=None) -> str:
+    scan = ssot_scan or {}
+    lines = ['## SSOT 磁盘客观扫描明细（0-Token）', '', _ssot_summary_line(scan.get('totals') or {})]
+    if isinstance(ssot_baseline, dict) and ssot_baseline:
+        bt = ssot_baseline.get('totals') or {}
+        lines.append(f"- 同日 Stage1 基线：scannedAt={ssot_baseline.get('scannedAt') or '-'}；合计 {bt.get('totalBytes', '-')}B；超限项 {bt.get('redCount', '-')} 项。")
+    else:
+        lines.append('- 同日 Stage1 基线：无（sidecar 未含 ssotScanBaseline）。')
+    lines += _ssot_detail_lines(scan, include_files=True)
+    return '\n'.join(lines) + '\n'
 
 def _b_clean_text(text: Any, limit: int=220) -> str:
     s = _md_cell(text).replace(RED, '').replace('⚠️', '').strip(' :：|-—*')
@@ -845,19 +1085,19 @@ def _draft_header(date_str: str, degraded: bool, degraded_reason: str, report_at
         return [f'# {date_str} 每日复盘（精简主报骨架 · 0-Token 预填）', '', '> 09:20 晨间数据采集成功（已复用当日 Stage1 事实包与原始 JSON，本次未重复采集）；本稿为 0-Token 骨架，填充后必须过 `--publish` 六门禁。', '']
     return [f'# {date_str} 每日复盘（精简主报骨架 · 0-Token 预填）', '', f'> 晨间数据采集成功（本次 draft 补采，报告调用 {len(report_attempts)} 次，上限 {REPORT_ATTEMPTS}）；本稿为 0-Token 骨架，填充后必须过 `--publish` 六门禁。', '']
 
-def build_brief_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str], reused_stage1: bool=False) -> tuple[str, int, list[str]]:
-    (lines, warnings) = (_draft_header(date_str, degraded, degraded_reason, report_attempts, reused_stage1=reused_stage1), []); lines += list(_render_brief_report_sections(report_data)); items: list[Any]; (all_count, ledger_path, field_errors) = (0, _resolve_cfg_path('ledger_json', env), [])
+def build_brief_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str], reused_stage1: bool=False, ssot_scan: dict[str, Any] | None=None) -> tuple[str, int, list[str]]:
+    scan = ssot_scan if ssot_scan is not None else scan_ssot_disk(env); (lines, warnings) = (_draft_header(date_str, degraded, degraded_reason, report_attempts, reused_stage1=reused_stage1), []); lines += list(_render_brief_report_sections(report_data)); items: list[Any]; (all_count, ledger_path, field_errors) = (0, _resolve_cfg_path('ledger_json', env), [])
     if ledger_data is None:
         field_errors.append(ledger_err or 'ledger_unavailable')
     else:
         items = ledger_data.get('items') or []; (all_count, ledger_path, field_errors) = (len(items), ledger_data.get('path') or ledger_path, ledger_field_errors(items))
-    (ledger_mod, _) = load_ledger_module(env); (selected, sel_errs) = select_ledger_items_for_date(items, date_str); lines += [_ledger_yesterday_section(selected, all_count, date_str, ledger_path, field_errors + sel_errs, mod=ledger_mod), _ssot_section(all_count, len(selected)), _section6_section()]; text = '\n'.join(lines); text = text if text.endswith('\n') else text + '\n'; size = len(text.encode('utf-8'))
+    (ledger_mod, _) = load_ledger_module(env); (selected, sel_errs) = select_ledger_items_for_date(items, date_str); lines += [_ledger_yesterday_section(selected, all_count, date_str, ledger_path, field_errors + sel_errs, mod=ledger_mod), _ssot_section(all_count, len(selected), scan), _section6_section()]; text = '\n'.join(lines); text = text if text.endswith('\n') else text + '\n'; size = len(text.encode('utf-8'))
     if size > BRIEF_TARGET_BYTES:
         warnings.append(f'brief_over_target: {size}B > {BRIEF_TARGET_BYTES}B (hard limit {BRIEF_MAX_BYTES}B)')
     return (text, size, warnings)
 
-def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str], archive_dir: str=ARCHIVE_DIR, report_json_path: str | None=None, reused_stage1: bool=False) -> str:
-    lines = [f'# {date_str} 每日复盘 Full 原始证据稿（0-Token）', '']
+def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_md: str, report_attempts: list[dict[str, Any]], ledger_data: dict[str, Any] | None, ledger_err: str | None, degraded: bool, degraded_reason: str, env: dict[str, str], archive_dir: str=ARCHIVE_DIR, report_json_path: str | None=None, reused_stage1: bool=False, ssot_scan: dict[str, Any] | None=None, ssot_baseline: dict[str, Any] | None=None) -> str:
+    scan = ssot_scan if ssot_scan is not None else scan_ssot_disk(env); lines = [f'# {date_str} 每日复盘 Full 原始证据稿（0-Token）', '']
     if degraded:
         lines += [_degraded_banner(degraded_reason), '']
     elif reused_stage1:
@@ -887,6 +1127,7 @@ def build_full_draft(date_str: str, report_data: dict[str, Any] | None, report_m
     else:
         items = ledger_data.get('items') or []; lines += [f"- path: `{ledger_data.get('path')}`; total={len(items)}", '']; rows = [[json.dumps(it, ensure_ascii=False)] if not isinstance(it, dict) else [it.get(k) for k in ('id', 'item_id', 'stage', 'updated_at', 'title', 'plan_note', 'code_note', 'apply_note', 'ab_metrics', 'next_check', 'reviewed_by')] for it in items]
         lines.append(_table(['id', 'item_id', 'stage', 'updated_at', 'title', 'plan_note', 'code_note', 'apply_note', 'ab_metrics', 'next_check', 'reviewed_by'], rows))
+    lines += ['', _format_ssot_full_section(scan, ssot_baseline).rstrip('\n')]
     lines += ['', '## 原始事实包（daily_topdown_report.mjs 输出）', '', report_md.strip() if report_md.strip() else '（无 markdown 输出；见上方 report JSON 摘要）', '']; return '\n'.join(lines)
 
 def _is_json_dict(path: str) -> bool:
@@ -983,8 +1224,9 @@ def execute_draft(*, env: dict[str, str], date_str: str | None=None, now_cst: dt
                 report_error = 'report json missing or invalid'
     (existing_sidecar_deg, sidecar_reason) = _status_sidecar_degraded(date_str, archive_dir); (facts_deg, facts_reason) = _facts_degraded(date_str, archive_dir)
     reasons = ([report_error or 'report failed after bounded retries'] if not report_ok else []) + ([sidecar_reason] if existing_sidecar_deg else []) + ([facts_reason] if facts_deg else []); (degraded, degraded_reason) = (bool(reasons), '; '.join(reasons)); (ledger_data, ledger_err) = load_ledger_data(ledger_json, env)
-    (brief_text, brief_bytes, warnings) = build_brief_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env, reused_stage1=reused_stage1)
-    full_text = build_full_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env, archive_dir=archive_dir, report_json_path=report_json_path or os.path.join(archive_dir, f'daily-report-{date_str}.json'), reused_stage1=reused_stage1); pair_error = ''
+    draft_sidecar = read_status_sidecar(date_str, archive_dir); ssot_baseline = draft_sidecar.get('ssotScanBaseline') if isinstance(draft_sidecar.get('ssotScanBaseline'), dict) else {}; ssot_scan = scan_ssot_disk(env)
+    (brief_text, brief_bytes, warnings) = build_brief_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env, reused_stage1=reused_stage1, ssot_scan=ssot_scan)
+    full_text = build_full_draft(date_str, report_data, report_md, attempts, ledger_data, ledger_err, degraded, degraded_reason, env, archive_dir=archive_dir, report_json_path=report_json_path or os.path.join(archive_dir, f'daily-report-{date_str}.json'), reused_stage1=reused_stage1, ssot_scan=ssot_scan, ssot_baseline=ssot_baseline); pair_error = ''
     try:
         write_pair_atomic(full_path, full_text, brief_path, brief_text)
     except Exception as exc:
@@ -1328,15 +1570,254 @@ def _extract_ssot_value(label: str, sel_lines: list[str]) -> tuple[bool, str]:
                 return (False, 'ssot_zero_subtraction_needs_explanation')
     return (True, value)
 
-def gate_g5(brief_text: str) -> dict[str, Any]:
-    errors: list[str] = []; values: dict[str, str] = {}; sel_lines = section_lines(brief_text, BRIEF_SECTIONS[4])
+_SSOT_SCAN_COUNT_RE = r'(\d[\d,]*(?:\s*(?:→|->)\s*\d[\d,]*)?)'
+_SSOT_SCAN_BYTES_RE = r'(\d[\d,]*(?:\s*(?:B|字节))?(?:\s*(?:→|->)\s*\d[\d,]*(?:\s*(?:B|字节))?)?)'
+_SSOT_SCAN_FIELD_SPECS = (
+    ('soul_memory', re.compile(r'SOUL\s*\+\s*MEMORY\s*[:：]?\s*' + _SSOT_SCAN_COUNT_RE + r'\s*文件\s*' + _SSOT_SCAN_BYTES_RE, re.I), ('soul_memory_files', 'soul_memory_bytes')),
+    ('memory_root', re.compile(r'memory/\s*根目录\s*[:：]?\s*' + _SSOT_SCAN_COUNT_RE + r'\s*文件\s*' + _SSOT_SCAN_BYTES_RE, re.I), ('memory_root_files', 'memory_root_bytes')),
+    ('shared_rules', re.compile(r'shared-rules/\s*[:：]?\s*' + _SSOT_SCAN_COUNT_RE + r'\s*文件\s*' + _SSOT_SCAN_BYTES_RE, re.I), ('shared_rules_files', 'shared_rules_bytes')),
+)
+_SSOT_SCAN_RED_RE = re.compile(r'超限项\s*[:：]?\s*' + _SSOT_SCAN_COUNT_RE + r'\s*项', re.I)
+_SSOT_BYTE_KINDS = frozenset({'soul_size', 'memory_md_size', 'memory_total_bytes', 'memory_file_size', 'shared_rules_total_bytes', 'shared_rules_file_size'})
+_SSOT_COUNT_KINDS = frozenset({'memory_file_count'})
+_SSOT_ACTIVE_STATUSES = frozenset({'planned', 'working', 'waiting', 'needs_you'})
+
+def _parse_ssot_int(raw: str) -> int | None:
+    s = str(raw or '').strip()
+    if not s:
+        return None
+    s = re.split(r'\s*(?:→|->)\s*', s)[-1].strip()
+    m = re.search(r'\d[\d,]*', s)
+    if not m:
+        return None
+    try:
+        return int(m.group(0).replace(',', ''))
+    except ValueError:
+        return None
+
+def _ssot_claimed_bytes(value: str) -> int:
+    s = str(value or '')
+    if re.search(r'(?:→|->)', s):
+        s = re.split(r'\s*(?:→|->)\s*', s)[-1]
+    m = re.search(r'(\d[\d,]*)\s*(KB|MB|B|字节)?', s, re.I)
+    if not m:
+        return 0
+    n = int(m.group(1).replace(',', ''))
+    unit = (m.group(2) or '').upper()
+    return n * 1024 if unit == 'KB' else n * 1024 * 1024 if unit == 'MB' else n
+
+def _ssot_red_map(red_items: Any) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(red_items, dict):
+        for (k, v) in red_items.items():
+            if isinstance(v, dict):
+                out[str(k)] = v
+    elif isinstance(red_items, list):
+        for v in red_items:
+            if isinstance(v, dict) and v.get('key') is not None:
+                out[str(v['key'])] = v
+    return out
+
+def _ssot_item_status(num: int, env: dict[str, str] | None) -> str:
+    db = _resolve_cfg_path('items_db', env)
+    try:
+        rows = _sqlite_rows_readonly(db, 'SELECT number, status FROM items WHERE number=? LIMIT 1', (int(num),))
+    except Exception:
+        return 'db_unavailable'
+    if not rows:
+        return 'not_found'
+    return str(rows[0][1] or '').strip().lower() or 'unknown'
+
+def _ssot_scope_aliases(live_scan: dict[str, Any]) -> dict[str, list[str]]:
+    aliases: dict[str, list[str]] = {'shared-rules': ['shared-rules', '共享规范']}
+    for b in live_scan.get('bots') or []:
+        scope = str(b.get('dir') or '')
+        if not scope:
+            continue
+        names = [scope]
+        name = str(b.get('name') or '').strip()
+        if name and name != scope:
+            names.append(name)
+        aliases[scope] = names
+    return aliases
+
+def _ssot_alias_hit(alias: str, text: str) -> bool:
+    if re.fullmatch(r'[A-Za-z0-9_-]+', alias):
+        return re.search(r'(?<![A-Za-z0-9_-])' + re.escape(alias) + r'(?![A-Za-z0-9_-])', text) is not None
+    return alias in text
+
+def gate_g5(brief_text: str, *, date_str: str | None=None, env: dict[str, str] | None=None, archive_dir: str=ARCHIVE_DIR) -> dict[str, Any]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    values: dict[str, str] = {}
+    sel_lines = section_lines(brief_text, BRIEF_SECTIONS[4])
     for label in SSOT_STEPS:
         (ok, value) = _extract_ssot_value(label, sel_lines)
         if ok:
             values[label] = value
         else:
             errors.append(value)
-    return {'gate': 'G5', 'ok': not errors, 'errors': errors, 'steps': values}
+    live_scan = scan_ssot_disk(env)
+    totals = live_scan.get('totals') or {}
+    claimed_bytes = _ssot_claimed_bytes(values.get('反向减法字节', ''))
+    baseline: dict[str, Any] = {}
+    if date_str:
+        sidecar = read_status_sidecar(date_str, archive_dir)
+        if isinstance(sidecar.get('ssotScanBaseline'), dict):
+            baseline = sidecar['ssotScanBaseline']
+    actual_gross_deleted: int | None = None
+    if '扫描' in values:
+        scan_cell = values['扫描']
+        parsed: dict[str, int] = {}
+        for (base, rx, (k_files, k_bytes)) in _SSOT_SCAN_FIELD_SPECS:
+            m = rx.search(scan_cell)
+            if not m:
+                errors.append(f'ssot_scan_field_missing:{base}')
+                continue
+            v_files = _parse_ssot_int(m.group(1))
+            v_bytes = _parse_ssot_int(m.group(2))
+            if v_files is None:
+                errors.append(f'ssot_scan_field_missing:{base}_files')
+            else:
+                parsed[k_files] = v_files
+            if v_bytes is None:
+                errors.append(f'ssot_scan_field_missing:{base}_bytes')
+            else:
+                parsed[k_bytes] = v_bytes
+        m_red = _SSOT_SCAN_RED_RE.search(scan_cell)
+        v_red = _parse_ssot_int(m_red.group(1)) if m_red else None
+        if v_red is None:
+            errors.append('ssot_scan_field_missing:red_count')
+        else:
+            parsed['red_count'] = v_red
+        actual_map = {'soul_memory_files': totals.get('soulMemoryFiles', 0), 'soul_memory_bytes': totals.get('soulMemoryBytes', 0), 'memory_root_files': totals.get('memoryRootFiles', 0), 'memory_root_bytes': totals.get('memoryRootBytes', 0), 'shared_rules_files': totals.get('sharedRulesFiles', 0), 'shared_rules_bytes': totals.get('sharedRulesBytes', 0), 'red_count': totals.get('redCount', 0)}
+        for (field, reported) in parsed.items():
+            actual = int(actual_map.get(field, 0) or 0)
+            if reported != actual:
+                errors.append(f'ssot_disk_mismatch:{field}:reported={reported}:actual={actual}')
+    base_files = baseline.get('fileBytesMap') if isinstance(baseline, dict) else None
+    if isinstance(base_files, dict):
+        live_files = totals.get('fileBytesMap') or {}
+        gross = 0
+        for (path, base_sz) in base_files.items():
+            try:
+                bsz = int(base_sz)
+            except Exception:
+                continue
+            try:
+                lsz = int(live_files.get(path, 0))
+            except Exception:
+                lsz = 0
+            gross += max(0, bsz - lsz)
+        actual_gross_deleted = gross
+        if claimed_bytes > 0 and gross == 0:
+            errors.append(f'ssot_fake_subtraction:claimed={claimed_bytes}:actual_deleted=0')
+    cleanup_val = values.get('清理动作', '')
+    cleanup_has_clean = bool(cleanup_val) and (not TODO_RE.search(cleanup_val)) and re.search('归档|清理', cleanup_val) is not None
+    base_reds = _ssot_red_map(baseline.get('redItems')) if isinstance(baseline, dict) else {}
+    unresolved: list[dict[str, Any]] = []
+    for red in live_scan.get('redItems') or []:
+        key = str(red.get('key'))
+        kind = str(red.get('kind') or '')
+        cur_actual = int(red.get('actual') or 0)
+        cleared = False
+        if kind != 'empty_stub' and key in base_reds:
+            try:
+                base_actual = int(base_reds[key].get('actual'))
+            except Exception:
+                base_actual = None
+            if base_actual is not None and cur_actual < base_actual:
+                decline = base_actual - cur_actual
+                if kind in _SSOT_COUNT_KINDS:
+                    significant = decline >= 2
+                elif kind in _SSOT_BYTE_KINDS:
+                    significant = decline >= max(2048, int(base_actual * 0.15))
+                else:
+                    significant = False
+                if significant and (claimed_bytes > 0 or (actual_gross_deleted or 0) > 0 or cleanup_has_clean):
+                    cleared = True
+        if not cleared:
+            unresolved.append(red)
+    if unresolved:
+        aliases = _ssot_scope_aliases(live_scan)
+        sec5_text = '\n'.join(sel_lines)
+        bound_nums: dict[str, list[int]] = {}
+        for sent in re.split(r'[。；;\n|]', sec5_text):
+            segs = [c.strip() for c in re.split(r'[，,]', sent) if c.strip()]
+            if not segs:
+                continue
+            sent_hits = {s for (s, al) in aliases.items() if any(_ssot_alias_hit(a, sent) for a in al)}
+            if len(sent_hits) == 1:
+                bound_nums.setdefault(next(iter(sent_hits)), []).extend(int(m.group(1)) for m in ITEM_CRED_RE.finditer(sent))
+                continue
+            recent: list[str] = []
+            for seg in segs:
+                hits = [s for (s, al) in aliases.items() if any(_ssot_alias_hit(a, seg) for a in al)]
+                nums = sorted({int(m.group(1)) for m in ITEM_CRED_RE.finditer(seg)})
+                if len(set(hits)) == 1:
+                    if nums:
+                        bound_nums.setdefault(hits[0], []).extend(nums)
+                        recent = []
+                    else:
+                        recent.append(hits[0])
+                elif hits:
+                    recent = [] if nums else recent + hits
+                elif nums:
+                    uniq = set(recent)
+                    if len(uniq) == 1:
+                        bound_nums.setdefault(next(iter(uniq)), []).extend(nums)
+                    recent = []
+        by_scope: dict[str, list[dict[str, Any]]] = {}
+        for red in unresolved:
+            by_scope.setdefault(str(red.get('scope') or ''), []).append(red)
+        status_cache: dict[int, str] = {}
+        for (scope, scope_reds) in sorted(by_scope.items()):
+            nums = sorted(set(bound_nums.get(scope, [])))
+            if not nums:
+                for red in scope_reds:
+                    errors.append(f"ssot_red_unbound:{scope}:{red.get('key')}")
+                continue
+            for num in nums:
+                if num not in status_cache:
+                    status_cache[num] = _ssot_item_status(num, env)
+                status = status_cache[num]
+                if status not in _SSOT_ACTIVE_STATUSES:
+                    errors.append(f'ssot_bound_item_inactive:#{num}:{status}')
+    prev_source = ''
+    if date_str:
+        try:
+            prev_date = (dt.date.fromisoformat(date_str) - dt.timedelta(days=1)).isoformat()
+        except ValueError:
+            prev_date = ''
+        prev_reds: dict[str, dict[str, Any]] = {}
+        if prev_date:
+            prev_side = read_status_sidecar(prev_date, archive_dir)
+            snap = prev_side.get('ssotPublishSnapshot')
+            pbase = prev_side.get('ssotScanBaseline')
+            if isinstance(snap, dict) and 'redItems' in snap:
+                prev_reds = _ssot_red_map(snap.get('redItems'))
+                prev_source = 'ssotPublishSnapshot'
+            elif isinstance(pbase, dict) and 'redItems' in pbase:
+                prev_reds = _ssot_red_map(pbase.get('redItems'))
+                prev_source = 'ssotScanBaseline'
+            else:
+                warnings.append('ssot_prev_snapshot_missing')
+        else:
+            warnings.append('ssot_prev_snapshot_missing')
+        for red in live_scan.get('redItems') or []:
+            key = str(red.get('key'))
+            if key not in prev_reds:
+                continue
+            try:
+                prev_actual = int(prev_reds[key].get('actual'))
+                cur_actual = int(red.get('actual') or 0)
+            except Exception:
+                continue
+            if cur_actual >= prev_actual:
+                errors.append(f'ssot_consecutive_2d_stalled:{key}:{prev_actual}->{cur_actual}')
+    errors = list(dict.fromkeys(errors))
+    warnings = list(dict.fromkeys(warnings))
+    return {'gate': 'G5', 'ok': not errors, 'errors': errors, 'warnings': warnings, 'steps': values, 'liveScan': live_scan, 'claimedBytes': claimed_bytes, 'actualGrossDeleted': actual_gross_deleted, 'prevSnapshotSource': prev_source}
 
 def _extract_delivery_markers(text: str) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in DELIVERY_MARKER_RE.finditer(text or '')}
@@ -1450,7 +1931,8 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
     if b_added:
         brief_text = aug_brief; g1_errs = _g1_recheck_after_brief_edit(g1.get('errors') or [], brief_text); g1 = {'gate': 'G1', 'ok': not g1_errs, 'errors': g1_errs, 'briefBytes': len(brief_text.encode('utf-8')), 'briefMaxBytes': BRIEF_MAX_BYTES}
     gates += [g1, gate_g2(brief_text, date_str, ledger_data, ledger_err)]; (g3, red_rows) = gate_g3(brief_text, env)
-    gates += [g3, gate_g4(brief_text, full_text, ledger_data, env, date_str=date_str), gate_g5(brief_text)]; degraded_reasons = _detect_degraded(date_str, brief_text, full_text, archive_dir); prev_date = (dt.date.fromisoformat(date_str) - dt.timedelta(days=1)).isoformat(); prev_path = os.path.join(archive_dir, f'daily-review-{prev_date}.md'); prev_ids: set[str] = set(); g6_warnings: list[str] = []
+    g5 = gate_g5(brief_text, date_str=date_str, env=env, archive_dir=archive_dir); g5_live_scan = g5.get('liveScan') if isinstance(g5.get('liveScan'), dict) else {}; g5_warnings = list(g5.get('warnings') or []); g5_public = {k: v for (k, v) in g5.items() if k != 'liveScan'}
+    gates += [g3, gate_g4(brief_text, full_text, ledger_data, env, date_str=date_str), g5_public]; degraded_reasons = _detect_degraded(date_str, brief_text, full_text, archive_dir); prev_date = (dt.date.fromisoformat(date_str) - dt.timedelta(days=1)).isoformat(); prev_path = os.path.join(archive_dir, f'daily-review-{prev_date}.md'); prev_ids: set[str] = set(); g6_warnings: list[str] = []
     try:
         if os.path.isfile(prev_path):
             with open(prev_path, 'r', encoding='utf-8', errors='replace') as fh:
@@ -1462,7 +1944,7 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
     repeated_ids = {rr.get('stableId') for rr in red_rows if rr.get('stableId') in prev_ids}; (degraded, escalation_required) = (bool(degraded_reasons), bool(repeated_ids or degraded_reasons)); (brief_out, full_out) = _apply_g6_marks(brief_text, full_text, red_rows, repeated_ids, degraded_reasons)
     g6_errors = [f"brief_over_limit_after_marking:{len(brief_out.encode('utf-8'))}>{BRIEF_MAX_BYTES}"] if len(brief_out.encode('utf-8')) > BRIEF_MAX_BYTES else []; gates.append({'gate': 'G6', 'ok': not g6_errors, 'errors': g6_errors, 'degraded': degraded, 'degradedReasons': degraded_reasons, 'repeatedRedIds': sorted(repeated_ids), 'escalationRequired': escalation_required, 'warnings': g6_warnings})
     failed = [g for g in gates if not g.get('ok')]
-    summary: dict[str, Any] = {'timestamp': timestamp, 'mode': 'publish', 'date': date_str, 'dryRun': bool(dry_run), 'briefPath': brief_path, 'fullPath': full_path, 'gates': gates, 'stage1_status': 'degraded' if degraded else 'ok', 'degraded': degraded, 'repeatedRedIds': sorted(repeated_ids), 'escalationRequired': escalation_required, 'sends': [], 'sendCount': 0, 'published': False, 'ok': False, 'warnings': g6_warnings[:], 'errors': []}
+    summary: dict[str, Any] = {'timestamp': timestamp, 'mode': 'publish', 'date': date_str, 'dryRun': bool(dry_run), 'briefPath': brief_path, 'fullPath': full_path, 'gates': gates, 'stage1_status': 'degraded' if degraded else 'ok', 'degraded': degraded, 'repeatedRedIds': sorted(repeated_ids), 'escalationRequired': escalation_required, 'sends': [], 'sendCount': 0, 'published': False, 'ok': False, 'warnings': g5_warnings + g6_warnings, 'errors': []}
     if failed:
         summary.update(ok=False, status='gate_failed', failedGates=[g['gate'] for g in failed], errors=[f"{g['gate']}: {e}" for g in failed for e in g.get('errors') or []], exitCode=1); _tel('publish_gate_failed', 1); return summary
     if dry_run:
@@ -1507,7 +1989,13 @@ def execute_publish(*, brief_path: str | None=None, full_path: str | None=None, 
         write_pair_atomic(arch_brief, brief_out, arch_full, full_out)
     except Exception as exc:
         summary.update(ok=False, status='archive_write_failed', errors=[f'archive_pair_write_failed: {exc}'], exitCode=1); _tel('publish_archive_failed', 1); return summary
-    summary.update(published=True, archiveBriefPath=arch_brief, archiveFullPath=arch_full); (orca_bin, delivery_error, markers_written, full_archive_text) = (get_orca_bin(env), False, dict(existing_markers), full_out)
+    summary.update(published=True, archiveBriefPath=arch_brief, archiveFullPath=arch_full)
+    ssot_snapshot = {'date': date_str, 'scannedAt': timestamp, 'totals': g5_live_scan.get('totals') or {}, 'redItems': {str(r.get('key')): {'actual': r.get('actual'), 'limit': r.get('limit'), 'scope': r.get('scope')} for r in g5_live_scan.get('redItems') or []}}
+    try:
+        write_status_sidecar(date_str, {'ssotPublishSnapshot': ssot_snapshot}, archive_dir)
+    except Exception as exc:
+        summary.update(ok=False, status='snapshot_write_failed', exitCode=1); summary['errors'].append(f'ssot_snapshot_write_failed: {exc}'); _tel('publish_snapshot_failed', 1); return summary
+    (orca_bin, delivery_error, markers_written, full_archive_text) = (get_orca_bin(env), False, dict(existing_markers), full_out)
 
     def persist_marker(kind: str, message_id: str) -> None:
         nonlocal full_archive_text
@@ -1545,7 +2033,7 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None
         summary['warnings'].append(f"relay_health_{relay.get('status')}: {relay.get('detail')}")
     if not live:
         summary['plannedRecipients'] = [{'from': BACKGROUND_SENDER, 'to': f'bot:{bot}', 'type': 'handoff', 'chat': 'new', 'subject': f'{date_str} 每日复盘事实征集 [Stage1]', 'replyPath': reply_path_for(date_str, bot)} for bot in TARGET_BOTS]; return summary
-    os.makedirs(archive_dir, exist_ok=True); (report_ok, report_error, attempts, report_json_written) = (False, '', [], False)
+    os.makedirs(archive_dir, exist_ok=True); ssot_scan = scan_ssot_disk(env); (report_ok, report_error, attempts, report_json_written) = (False, '', [], False)
     if not os.path.isfile(report_script):
         report_error = f'script not found: {report_script}'
     else:
@@ -1578,16 +2066,17 @@ def execute_stage1(*, live: bool, env: dict[str, str], date_str: str | None=None
     if not report_ok:
         summary.update(ok=False, reportStatus='degraded', stage1_status='degraded'); summary['errors'].append(f'report_failed: {report_error}'); timeline = f'## 上游调用时间线\n\n{json.dumps(attempts, ensure_ascii=False, indent=2)}\n' if attempts else ''
         try:
-            _write_text_atomic(facts_path, f'# {date_str} 每日复盘事实包（{DEGRADED_MARK}）\n\n{_degraded_banner(report_error)}\n\n{timeline}' + format_relay_appendix(relay, timestamp))
+            _write_text_atomic(facts_path, f'# {date_str} 每日复盘事实包（{DEGRADED_MARK}）\n\n{_degraded_banner(report_error)}\n\n{timeline}' + format_relay_appendix(relay, timestamp) + format_ssot_appendix(ssot_scan, timestamp))
         except Exception as exc:
             summary['errors'].append(f'degraded_facts_write_failed: {exc}')
     else:
         summary.update(reportStatus='ok', stage1_status='ok')
         try:
-            append_text(facts_path, format_relay_appendix(relay, timestamp))
+            append_text(facts_path, format_relay_appendix(relay, timestamp) + format_ssot_appendix(ssot_scan, timestamp))
         except Exception as exc:
             summary.update(ok=False); summary['errors'].append(f'appendix_write_failed: {exc}')
-    write_status_sidecar(date_str, {'date': date_str, 'timestamp': timestamp, 'stage1_status': 'ok' if report_ok else 'degraded', 'reportStatus': 'ok' if report_ok else 'degraded', 'reportAttempts': attempts, 'reportCalls': len(attempts), 'error': '' if report_ok else report_error, 'factsPath': facts_path, 'reportJsonPath': report_json_path if report_json_written else ''}, archive_dir)
+    ssot_baseline_payload = {'scannedAt': timestamp, 'totals': ssot_scan['totals'], 'redItems': ssot_scan['redItems'], 'fileBytesMap': ssot_scan['totals']['fileBytesMap']}
+    write_status_sidecar(date_str, {'date': date_str, 'timestamp': timestamp, 'stage1_status': 'ok' if report_ok else 'degraded', 'reportStatus': 'ok' if report_ok else 'degraded', 'reportAttempts': attempts, 'reportCalls': len(attempts), 'error': '' if report_ok else report_error, 'factsPath': facts_path, 'reportJsonPath': report_json_path if report_json_written else '', 'ssotScanBaseline': ssot_baseline_payload}, archive_dir)
     (ledger_script, ledger_json) = (_resolve_cfg_path('ledger_script', env), _resolve_cfg_path('ledger_json', env))
     if os.path.isfile(ledger_script) and os.path.isfile(ledger_json):
         (rc_l, out_l, err_l) = run_cmd([sys.executable, ledger_script, 'render'], timeout=15, env=env)
