@@ -36,6 +36,7 @@
   - 逐条核源码落三态：**`CONFIRMED`**（合法输入→错输出+源码行）、**`PLAUSIBLE`**（机制已证、依赖线上特征，必写缺何信息）、**`REFUTED`**（必引反证行）。
   - **统一概率与定级过滤**：`PLAUSIBLE` 查 `production-reality-profile.md`（缺维禁抹除，标「待补线上画像」）；`CONFIRMED` 同样强制过第四节定级矩阵，非法/自相矛盾上游输入 ≠ 有效问题。L2/L3 同步做 **Gap Sweep**（提函数掉 guard、锁收缩、默认翻转、替身漏并发）。
   - **远端线程前置清查**：放行前须将远端全部未关闭评审线程（含机器低危项）喂入 A4 逐条源码反证定级。
+  - **穷尽同类扫描**：任何死分支/重复守卫/冗余兜底 P1，必须本轮对全部改动函数和同控制流穷尽扫一次并列齐全部同类实例，禁止局部一处导致多轮挤牙膏。
 <!-- review:a4:end -->
 - **A5 · 汇总同步（`fast-model:max`/协调者）**：输出自然工程中文可定位短表、归属与必填「**未验证边界**」，不改写 A4 裁决。
 
@@ -46,6 +47,7 @@
 
 - **开发派单（输入）**：发往 `Lead`/`Utility` 的代码/脚本 `handoff` 必带 `[scope:small|medium|large]`（只读调研标 `[review:none]`，纯方案标 `[review:design]`）；禁手写 `[review:auto|L0-L3]`。
 - **代码审查（唯一入口）**：一律经 `shared-rules/review_launch.py start|verify` 自动调用 `prep_review_pack.py` 算档、选模型并贴 `[review:L?]`，严禁手写审查 `worker-start`。
+- **`--min-level` 纪律**：非 L3 高危触发单严禁无故用 `--min-level L3` 覆写 A0/fast-model 自动定档或手动强审，不得为本任务强审手动升 L3。
 - **A2 提审前烟测门禁（R1 硬阻断）**：须经 `--smoke-cmd` 或同 HEAD SHA `smoke_evidence.json`（`exit_code=0`）实跑端到端默认路径（禁 `py_compile`/`--help` 浅检）。**唯一豁免（`--no-smoke-gate`）**：① 他人无本地环境的只读远端 MR；② 纯文档单；③ C++ 仓先尽量走 `devbox_smoke.py` 单槽位编测，仅 GPU/CUDA-only 或超重依赖目标可豁免并声明「未验证边界」、推送后靠同 SHA 原生 CI 闭环。
 - **灰度测试同审 & `bot:测试员` 高速真机实测**：灰度新功能或改核心 Orca/env 脚本须自带精简真实测试随代码同审；涉 Orca 真实对话/状态交互时，由 `Lead`/A2 测试 Worker 用压缩阈值在 `bot:测试员` 真机 `--live` 1–2 分钟验真（禁派测试给 `bot:测试员`，禁 fake stub 冒充真机）。
 
@@ -89,4 +91,5 @@
 - **合入前整单纯精简终审**：凡 `L2/L3` 或经历 `≥2` 轮返修/冲突对齐的提交，在决定转 Ready/合入主干前，须对最终完整 `BASE..HEAD` 独立过 1 轮单席纯精简终审（专审整单结构精简、测试精简与热路径语法级确定性开销，不受历史 P2 锁死限制；单轮一次过的 `scope:small`/`L1` 免跑）。
 - **收敛与 P2/P3 物理锁死**：自动修补覆盖本次 `introduced` 全部 P0/P1（三 Subject 同权）；`scope:small` 直筛全量 P2/P3，`scope:medium|large` 最多留 ≤5 条单行 P2/P3 供过目；A4 终裁落盘 `verdict.json`，`p0==0 && p1==0 && !blocking` 或 `round>=3` 由代码物理锁死续审（`ORCA_OWNER_OVERRIDE=1` 例外）。原则 ≤2 波、封顶 3 波。
 - **反垃圾补丁与概率过滤**：禁为低概率 P2/P3 叠防御补丁或特化单测，前轮膨胀优先回退；极低概率边缘问题直筛不扰 Owner；机器评审线程（`review-bot`/`ai-reviewer`）自主闭环（见 `ops-and-ci-gates.md` §二）；仅缺线上画像（实质影响 P1/P2）或拟砍核心需求/契约时直接在对话/Needs you 题干问 Owner。放行前清零远端 open 评审线程。
+- **Owner Needs you 人话优先**：Owner 卡先 1–2 句业务人话讲清核心矛盾、取舍与选项；行号/SHA/路径/内部术语仅放备注或评论，不另建平行文档。
 <!-- review:discipline:end -->

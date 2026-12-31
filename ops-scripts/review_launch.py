@@ -11,7 +11,10 @@ A1_LINES_THRESH = 500; A1_FILES_THRESH = 8; A1_BUNDLE_THRESH = 65536; A1_TIMEOUT
 A1_PROMPT_BYTES = 30 * 1024; A1_DIFF_BYTES = 16 * 1024; A1_FACTS_BYTES = 10 * 1024
 A1_MPRE_BYTES = 4 * 1024; A1_FACTS_TAIL_BYTES = 3 * 1024
 A1_PROMPT_HEAD = "你是 A1 预整理助手，仅做客观事实整理，不做主观裁决。仅输出四节 Markdown：1) 文件/模块改动地图；2) 关键改动符号与 1 跳调用影响面；3) 高风险优先核查点；4) 未验证边界。严禁输出 P0/P1 评级、阻断或放行结论、修复建议。\n\n"
-VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "..."}'
+VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "...", "redundant_dead_branch_only": bool (optional), "affected_lines": int (optional)}'
+A4_EXHAUSTIVE_SCAN_GUARD = "A4 穷尽扫描硬约束：任何死分支/重复守卫/冗余兜底 P1，本轮必须对全部改动函数和同控制流穷尽扫一次并列齐全部同类实例，禁止局部一处导致多轮挤牙膏。"
+A4_MICRO_ROUND_GUARD = "R2+ 微冗余死分支拦截：连续两轮仅存 <20 行同类冗余直接输出 REJECT_DESIGN，要求 A2 整单减法，不得续微补丁。"
+MIN_LEVEL_HELP = "One-way floor (L1/L2/L3); 非 L3 高危触发单严禁无故 --min-level L3 覆写 A0/fast-model 自动定档或手动强审"
 SLIM_FINAL_STAGE = "slim-final"
 SLIM_FINAL_EXEMPT_REASON = "single-round small/L0-L1 exempt"
 SLIM_FINAL_VERDICT_SCHEMA = '{"p0": int, "p1": int, "blocking": bool, "p2_count": int, "summary": "...", "stage": "slim-final"}'
@@ -75,17 +78,47 @@ def _resolve_target(args, default_out_fn=_default_artifact_out):
     repo_root = _git(repo, "rev-parse", "--show-toplevel") or repo; base_sha = _rev_commit(repo, args.base); head_sha = _rev_commit(repo, args.head)
     out_dir = args.out if args.out is not None else default_out_fn(repo_root, base_sha, head_sha)
     return {"repo_root": repo_root, "common_dir": common_dir, "base_sha": base_sha, "head_sha": head_sha, "out_dir": out_dir, "round_key": _round_key(args, common_dir, head_sha)}
+def _tmp_test_compat(path):
+    if os.environ.get("ORCA_TEST_MODE") == "1": return True
+    if any((os.environ.get(k) or "").strip().lower() not in ("", "0", "false", "off")
+           for k in ("PYTEST_CURRENT_TEST", "UNITTEST")): return True
+    return bool(re.match(r"^/(?:private/)?tmp/tmp[A-Za-z0-9_]{8}(?:/|$)", path))
+def _tmp_path_error(label, value):
+    if value is None: return None
+    real = os.path.realpath(os.path.abspath(str(value)))
+    if (real == "/tmp" or real.startswith("/tmp/") or real == "/private/tmp" or real.startswith("/private/tmp/")) and not _tmp_test_compat(real):
+        return f"BLOCKED: {label} 位于禁止的物理 /tmp 路径: {real}；请改用 Workspace/.tmp 或默认 ~/.orca/review-artifacts"
+    return None
+def _verdict_passed(v):
+    return isinstance(v, dict) and v.get("p0") == 0 and v.get("p1") == 0 and not v.get("blocking")
+def _owner_override_active(args):
+    reason = getattr(args, "owner_override", None)
+    return reason is not None and bool(str(reason).strip()) and os.environ.get("ORCA_OWNER_OVERRIDE") == "1"
+def _override_reason(args):
+    if os.environ.get("ORCA_OWNER_OVERRIDE") != "1": return ""
+    cap = getattr(args, "override_round_cap_reason", None)
+    if cap is not None and str(cap).strip(): return str(cap).strip()
+    owner = getattr(args, "owner_override", None)
+    return str(owner).strip() if owner is not None and str(owner).strip() else ""
 def _validate_args(args):
     if not args.scope: return "ERROR: 必须显式提供 --scope small|medium|large（不得以 --max-net/--no-bloat-gate 或缺省代替；无标输入请报告缺失，禁止猜分档）"
-    if args.round > 3 and not args.owner_override: return f"BLOCKED: round={args.round} > 3，需 --owner-override"
-    if args.round >= 2 and not args.owner_override and not args.prev_pack: return "BLOCKED: round>=2 必须提供 --prev-pack"
-    if args.override_round_cap_reason is not None and not args.override_round_cap_reason.strip(): return "BLOCKED: --override-round-cap-reason 不能为空白"
+    env_ok = os.environ.get("ORCA_OWNER_OVERRIDE") == "1"
+    owner = getattr(args, "owner_override", None)
+    owner_reason = str(owner).strip() if owner is not None else ""
+    if args.round > 3 and owner is None: return f"BLOCKED: round={args.round} > 3，需 --owner-override"
+    if owner is not None and (not owner_reason or not env_ok): return "BLOCKED: --owner-override 需非空白原因且 ORCA_OWNER_OVERRIDE=1"
+    if args.round >= 2 and not _owner_override_active(args) and not args.prev_pack: return "BLOCKED: round>=2 必须提供 --prev-pack"
+    cap = getattr(args, "override_round_cap_reason", None)
+    if cap is not None:
+        if not str(cap).strip(): return "BLOCKED: --override-round-cap-reason 不能为空白"
+        if not env_ok: return "BLOCKED: --override-round-cap-reason 需 ORCA_OWNER_OVERRIDE=1"
     return None
 def _prev_pack_error(args):
-    if args.round < 2 or args.owner_override: return None
+    if args.round < 2 or _owner_override_active(args): return None
     v = _load_verdict(os.path.join(args.prev_pack, "verdict.json"))
     if v is None: return "BLOCKED: prev-pack verdict.json 缺失/非法/缺字段"
-    return "BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审" if v["p0"] == 0 and v["p1"] == 0 and not v["blocking"] else None
+    if getattr(args, "merge_check", False): return None
+    return "BLOCKED: prev verdict 为 0 P0/0 P1 且 blocking=false，禁止为 P2/P3 自动续审" if _verdict_passed(v) else None
 def _write_json(path, obj):
     d = os.path.dirname(path) or "."; os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=d)
@@ -218,14 +251,36 @@ def _render_a4(pack):
     if p.returncode != 0:
         print(p.stderr or p.stdout, end="", file=sys.stderr); return None
     return os.path.join(pack, "review-pack-a4.md")
-def _load_prev_manifest(prev_pack):
-    if not prev_pack: return None
-    path = prev_pack if os.path.isfile(prev_pack) else os.path.join(prev_pack, "manifest.json")
+def _read_manifest(path):
+    if not path: return None
+    p = path if os.path.isfile(path) else os.path.join(path, "manifest.json")
     try:
-        with open(path, encoding="utf-8") as f: m = json.load(f)
-    except Exception:
-        return None
-    return m if isinstance(m, dict) and m.get("prod_added") is not None else None
+        with open(p, encoding="utf-8") as f: m = json.load(f)
+    except Exception: return None
+    return m if isinstance(m, dict) else None
+def _load_prev_manifest(prev_pack):
+    m = _read_manifest(prev_pack)
+    return m if m is not None and m.get("prod_added") is not None else None
+def _prev_pack_head(args):
+    m = _read_manifest(getattr(args, "prev_pack", None))
+    sha = m.get("head_sha") if isinstance(m, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{7,64}", sha.strip()): return None
+    return _git(args.repo, "rev-parse", "--verify", "--end-of-options", sha.strip() + "^{commit}") or None
+def _micro_dead_branch(v):
+    return (isinstance(v, dict) and type(v.get("p0")) is int and v["p0"] == 0
+            and type(v.get("p1")) is int and v["p1"] > 0
+            and v.get("redundant_dead_branch_only") is True
+            and type(v.get("affected_lines")) is int and v["affected_lines"] < 20)
+def _consecutive_micro_rounds(prev_pack):
+    if not prev_pack: return False
+    prev_dir = os.path.dirname(prev_pack) if os.path.isfile(prev_pack) else prev_pack
+    if not _micro_dead_branch(_load_verdict(os.path.join(prev_dir, "verdict.json"))): return False
+    pm = _read_manifest(prev_pack)
+    pp = pm.get("prev_pack") if pm else None
+    if not isinstance(pp, str) or not pp.strip(): return False
+    pp = pp if os.path.isabs(pp) else os.path.join(prev_dir, pp)
+    pp_dir = os.path.dirname(pp) if os.path.isfile(pp) else pp
+    return _micro_dead_branch(_load_verdict(os.path.join(pp_dir, "verdict.json")))
 def _r2_patch_bloat(args, m):
     cur_pa = int(m.get("prod_added") or 0); cur_pd = int(m.get("prod_deleted") or 0)
     prev = _load_prev_manifest(getattr(args, "prev_pack", None))
@@ -270,6 +325,9 @@ def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
         if isinstance(bloat, dict) and bloat.get("triggered"):
             lines.append(_r2_bloat_reminder(bloat))
     if role == "a4":
+        lines.append(A4_EXHAUSTIVE_SCAN_GUARD)
+        lines.append("verdict.json 可选字段（兼容旧缺省）：redundant_dead_branch_only: bool、affected_lines: int。")
+        if round_ >= 2: lines.append(A4_MICRO_ROUND_GUARD)
         lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     else:
         lines.append(f"结束必须写发现报告到 {os.path.join(out, f'findings-{idx}.md')}。")
@@ -282,6 +340,9 @@ def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inj
                else (f"；pack effective_level={base_level}" if base_level else ""))
         lines.append(f"Review level: {level}（verify 最终有效档位{src}；[review:{level}]）")
     if escalate_from: lines.append(f"Escalate from: {escalate_from}")
+    lines.append(A4_EXHAUSTIVE_SCAN_GUARD)
+    lines.append("verdict.json 可选字段（兼容旧缺省）：redundant_dead_branch_only: bool、affected_lines: int。")
+    if round_ >= 2: lines.append(A4_MICRO_ROUND_GUARD)
     lines.append(f"结束必须写 {os.path.join(pack, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     return "\n".join(lines) + "\n"
 def _load_verdict(path):
@@ -333,11 +394,17 @@ def _run_smoke_gate(args, out_dir):
     if isinstance(ev, dict) and ev.get("exit_code") == 0 and cur and ev.get("head_sha") == cur: print(f"[smoke-gate][OK] evidence={epath} head_sha={cur}"); return
     print(f"[smoke-gate][BLOCK] missing/stale smoke_evidence.json expected_sha={cur or 'invalid'} evidence={epath}", file=sys.stderr); sys.exit(2)
 def _cmd_start(args):
+    for label, value in (("--repo", args.repo), ("--out", getattr(args, "out", None))):
+        path_err = _tmp_path_error(label, value)
+        if path_err: print(path_err, file=sys.stderr); return 2
     # Stage 0: pure-memory argument validation.
     err = _validate_args(args)
     if err: print(err, file=sys.stderr); return 2
+    if args.round >= 2 and not _owner_override_active(args) and _consecutive_micro_rounds(args.prev_pack):
+        print("REJECT_DESIGN: 连续两轮微冗余死分支（<20 行）续补丁；要求 A2 整单减法，不得续微补丁", file=sys.stderr); return 2
     # Stage 1: resolve target once from args.repo (never query args.worktree).
-    target = _resolve_target(args); args.out = out_dir = target["out_dir"]; override = (args.override_round_cap_reason or "").strip()
+    target = _resolve_target(args); args.out = out_dir = target["out_dir"]; override = _override_reason(args)
+    prev_head = _prev_pack_head(args)
     # Stage 2: read-only pre-admission before makedirs/smoke/prep/A1.
     err = _prev_pack_error(args) or (_admit_round(target, override, record=False) if not args.dry_run else None)
     if err: print(err, file=sys.stderr); return 2
@@ -345,7 +412,7 @@ def _cmd_start(args):
     os.makedirs(out_dir, exist_ok=True); _run_smoke_gate(args, out_dir)
     prep_role = "a4" if args.round >= 2 and not args.full_find else "a3"
     prep = ["python3", PREP_SCRIPT, "--repo", args.repo, "--base", args.base, "--head", args.head, "--out", out_dir, "--role", prep_role, "--scope", args.scope]
-    prep += (["--min-level", args.min_level] if args.min_level else []) + (["--max-net", str(args.max_net)] if args.max_net is not None else []) + (["--no-bloat-gate"] if args.no_bloat_gate else [])
+    prep += (["--prev-head", prev_head] if prev_head else []) + (["--min-level", args.min_level] if args.min_level else []) + (["--max-net", str(args.max_net)] if args.max_net is not None else []) + (["--no-bloat-gate"] if args.no_bloat_gate else [])
     if args.cpp_fact_card is not None: prep += ["--cpp-fact-card", args.cpp_fact_card]
     p = subprocess.run(prep, text=True, capture_output=True)
     if p.stdout: print(p.stdout, end="" if p.stdout.endswith("\n") else "\n")
@@ -358,6 +425,12 @@ def _cmd_start(args):
         print(f"ERROR: manifest.json 不可读: {exc}", file=sys.stderr); return 2
     if m.get("scope") != args.scope: print(f"ERROR: manifest scope={m.get('scope')!r} 与 --scope {args.scope} 不一致", file=sys.stderr); return 2
     if args.round >= 2:
+        if args.prev_pack: m["prev_pack"] = os.path.abspath(args.prev_pack)
+        if (getattr(args, "merge_check", False) and prev_head and m.get("gate") == "PASS"
+                and m.get("ast_no_semantic_drift") is True
+                and _verdict_passed(_load_verdict(os.path.join(args.prev_pack, "verdict.json")) if args.prev_pack else None)):
+            _write_json(mpath, m)
+            print(f"SKIP_AST_NO_SEMANTIC_DRIFT: prev_head={prev_head}..{args.head} AST 零语义改动，0 review workers"); return 0
         bloat = _r2_patch_bloat(args, m); m["r2_patch_bloat"] = bloat; _write_json(mpath, m)
         if args.dry_run: print(_r2_bloat_line(bloat))
         else:
@@ -452,6 +525,7 @@ def _slim_final_spec(pack_path, scope, level, a1_inject=False):
         "本次为合入前整单纯精简终审，审查范围严格限定以下三项（不得扩展为其他审查项）：",
         *SLIM_FINAL_ITEMS,
         f"P2/P3 分流：{_triage(scope)}。",
+        A4_EXHAUSTIVE_SCAN_GUARD,
     ] + _pack_inputs(out, a1_inject)
     lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{SLIM_FINAL_VERDICT_SCHEMA}；{BLOCKING_RULE}；stage 固定为 \"slim-final\"。")
     return "\n".join(lines) + "\n"
@@ -480,6 +554,9 @@ def _slim_final_triage_evidence(m, dry_run, prep):
         "dpsk_reason": m.get("dpsk_reason"),
     }
 def _cmd_slim_final(args):
+    for label, value in (("--repo", args.repo), ("--out", getattr(args, "out", None))):
+        path_err = _tmp_path_error(label, value)
+        if path_err: print(path_err, file=sys.stderr); return 2
     if not args.scope: print("ERROR: 必须显式提供 --scope small|medium|large（禁止猜分档）", file=sys.stderr); return 2
     target = _resolve_target(args, default_out_fn=_default_slim_final_artifact_out)
     args.out = out_dir = target["out_dir"]; base_sha, head_sha = target["base_sha"], target["head_sha"]
@@ -628,8 +705,9 @@ def main(argv=None):
     s.add_argument("--item", type=int, default=None); s.add_argument("--round", type=int, default=1)
     s.add_argument("--prev-pack", default=None); s.add_argument("--owner-override", default=None)
     s.add_argument("--override-round-cap-reason", default=None); s.add_argument("--full-find", action="store_true")
+    s.add_argument("--merge-check", action="store_true")
     s.add_argument("--scope", choices=["small", "medium", "large"], default=None); s.add_argument("--a1-prep", choices=["auto", "on", "shadow", "off"], default=None)
-    s.add_argument("--min-level", type=_level_arg, default=None)
+    s.add_argument("--min-level", type=_level_arg, default=None, help=MIN_LEVEL_HELP)
     s.add_argument("--max-net", type=int, default=None); s.add_argument("--no-bloat-gate", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--smoke-cmd", default=None); s.add_argument("--no-smoke-gate", action="store_true")
@@ -638,7 +716,7 @@ def main(argv=None):
     v.add_argument("--pack", required=True); v.add_argument("--findings", action="append", required=True)
     v.add_argument("--worktree", required=True); v.add_argument("--repo-project", default=None)
     v.add_argument("--item", type=int, default=None); v.add_argument("--escalate-from", type=_level_arg, default=None)
-    v.add_argument("--min-level", type=_level_arg, default=None)
+    v.add_argument("--min-level", type=_level_arg, default=None, help=MIN_LEVEL_HELP)
     v.add_argument("--round", type=int, default=1); v.add_argument("--dry-run", action="store_true")
     sf = sub.add_parser("slim-final")
     sf.add_argument("--repo", required=True); sf.add_argument("--base", required=True)
@@ -646,7 +724,7 @@ def main(argv=None):
     sf.add_argument("--worktree", required=True); sf.add_argument("--repo-project", default=None)
     sf.add_argument("--item", type=int, default=None); sf.add_argument("--prev-pack", default=None)
     sf.add_argument("--scope", choices=["small", "medium", "large"], default=None)
-    sf.add_argument("--min-level", type=_level_arg, default=None)
+    sf.add_argument("--min-level", type=_level_arg, default=None, help=MIN_LEVEL_HELP)
     sf.add_argument("--max-net", type=int, default=None); sf.add_argument("--no-bloat-gate", action="store_true")
     sf.add_argument("--multi-round", action="store_true"); sf.add_argument("--force", action="store_true")
     sf.add_argument("--cpp-fact-card", default=None)

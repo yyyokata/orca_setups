@@ -31,7 +31,10 @@ def _load_local_profile():
 
 
 _PROFILE = _load_local_profile()
-_CFG = _PROFILE.get('prep_review_pack') if isinstance(_PROFILE.get('prep_review_pack'), dict) else {}
+def _cfg_section(profile):
+    section = profile.get('prep_review_pack')
+    return section if isinstance(section, dict) else {}
+_CFG = _cfg_section(_PROFILE)
 
 
 def _sanitize_profile_sections(raw):
@@ -114,10 +117,18 @@ def _cfg_path(*keys):
 
 REPOMAP = Path(os.environ.get(
     'ORCA_REPOMAP', str(_CFG.get('repomap') or Path(__file__).resolve().with_name('repomap.py'))))
-STATIC_PYTHON = Path(os.environ.get(
-    'STATIC_REVIEW_PYTHON', str(_CFG.get('static_python') or '/tmp/static-review-env/bin/python')))
-STATIC_ROOT = Path(os.environ.get(
-    'STATIC_REVIEW_ROOT', str(_CFG.get('static_root') or Path.home() / '.agents' / 'skills' / 'static-review')))
+def _default_static_root():
+    cands = [Path.home() / 'Workspace' / '.agents' / 'skills' / 'python-static-review',
+             Path.home() / '.agents' / 'skills' / 'python-static-review',
+             *sorted((Path.home() / '.orca' / 'bot-linked-skills').glob('*/skills/python-static-review'))]
+    return next((p for p in cands if (p / 'scripts/diff/mr_fact_card.py').is_file()), cands[0])
+def _default_static_python():
+    p = Path.home() / '.orca' / 'venvs' / 'static-review-env' / 'bin' / 'python'
+    return p if p.is_file() else Path(sys.executable or '/usr/bin/python3')
+STATIC_PYTHON = Path(os.environ.get('STATIC_REVIEW_PYTHON') or str(
+    _CFG.get('static_python') or _default_static_python())).expanduser()
+STATIC_ROOT = Path(os.environ.get('STATIC_REVIEW_ROOT') or str(
+    _CFG.get('static_root') or _default_static_root())).expanduser()
 def _rule_file(name):
     sibling = Path(__file__).resolve().with_name(name)
     return sibling if sibling.is_file() else Path.home() / '.orca' / 'bots' / 'shared-rules' / name
@@ -404,6 +415,47 @@ def changed_files(repo, base, head):
     stats.update(files=len(rows), added_lines=adds, deleted_lines=deletes,
                  changed_lines=adds + deletes, net_lines=adds - deletes)
     return rows, stats
+
+
+def _ast_drift(repo, base, head, prev_head=None):
+    origin = base
+    if prev_head:
+        try:
+            origin = text(git(repo, 'rev-parse', '--verify', '--end-of-options', prev_head + '^{commit}')).strip() or base
+        except (OSError, ValueError, subprocess.SubprocessError):
+            origin = base
+    rows, _ = changed_files(repo, origin, head)
+    unchanged = []
+    for r in rows:
+        path = r.get('path') or ''
+        if r.get('status') != 'M' or r.get('old_path') or not path.endswith('.py'):
+            continue
+        try:
+            a = ast.parse(text(git(repo, 'show', f'{origin}:{path}')))
+            b = ast.parse(text(git(repo, 'show', f'{head}:{path}')))
+            if ast.dump(a, include_attributes=False) == ast.dump(b, include_attributes=False):
+                unchanged.append(path)
+        except (OSError, ValueError, SyntaxError, subprocess.SubprocessError):
+            continue
+    return {'ast_unchanged_files': unchanged, 'ast_no_semantic_drift': bool(rows) and len(unchanged) == len(rows)}
+
+
+def _tmp_test_compat(path):
+    if os.environ.get('ORCA_TEST_MODE') == '1':
+        return True
+    if any((os.environ.get(k) or '').strip().lower() not in ('', '0', 'false', 'off')
+           for k in ('PYTEST_CURRENT_TEST', 'UNITTEST')):
+        return True
+    return bool(re.match(r'^/(?:private/)?tmp/tmp[A-Za-z0-9_]{8}(?:/|$)', path))
+
+
+def _tmp_path_error(flag, value):
+    if value is None:
+        return None
+    real = os.path.realpath(os.path.abspath(str(value)))
+    if (real == '/tmp' or real.startswith('/tmp/') or real == '/private/tmp' or real.startswith('/private/tmp/')) and not _tmp_test_compat(real):
+        return f'{flag} 位于禁止的物理 /tmp 路径: {real}；请改用 Workspace/.tmp 或默认 ~/.orca/review-artifacts'
+    return None
 
 
 def level_hint(rows, stats=None, mode='full'):
@@ -791,7 +843,9 @@ def _python_static_review(repo, source, out, base, head, rows, skip, unsupported
     if skip or not _has_python_rows(rows):
         return {'status': 'skipped', 'reason': '--skip-static or no Python changes'}
     if not STATIC_PYTHON.is_file() or not card.is_file():
-        return {'status': 'skipped', 'reason': 'analysis Python / complete skill entry missing'}
+        missing = [str(p) for p, ok in ((STATIC_PYTHON, STATIC_PYTHON.is_file()), (card, card.is_file())) if not ok]
+        return {'status': 'rejected', 'exit_code': 2,
+                'summary': 'python-static-review unavailable (missing: ' + ', '.join(missing) + '); set STATIC_REVIEW_PYTHON/STATIC_REVIEW_ROOT'}
     if unsupported:
         hit = _unsupported_in_diff(unsupported, rows)
         if hit:
@@ -1185,6 +1239,9 @@ def _core_header(manifest, out):
         else:
             lines.append('- Profile: none')
     lines.append(_scope_triage_line(manifest, out))
+    ast_unchanged = manifest.get('ast_unchanged_files') or []
+    if ast_unchanged:
+        lines.append(f"- AST 零语义改动文件（免全量重审）：{', '.join(str(p) for p in ast_unchanged)}")
     lines.append(f"- Static: {static_display}")
     bytelinter = manifest.get('bytelinter') if isinstance(manifest.get('bytelinter'), dict) else None
     if bytelinter:
@@ -1736,6 +1793,11 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         *([f"min_level={d['min_level']}"] if d['min_level'] else []), f'final={final_level}']
     protocol_full = load_protocol(args.role, PROTOCOL_FILE)
     profile_full = load_reality_profile(REALITY_PROFILE_FILE, args.role, args.profile, repo)
+    ast_info = _ast_drift(repo, base, head, getattr(args, 'prev_head', None))
+    test_added = d.get('test_added', sum(int(r.get('added', 0) or 0) for r in cls['test_files']))
+    test_deleted = d.get('test_deleted', sum(int(r.get('deleted', 0) or 0) for r in cls['test_files']))
+    new_test_files = d.get('new_test_files', sum(1 for r in cls['test_files'] if r.get('kind') == 'added'))
+    net_test = d.get('net_test', test_added - test_deleted)
     manifest = {
         'repo': str(repo),
         'base_sha': base, 'head_sha': head, 'merge_base': merge, 'mode': args.mode,
@@ -1747,6 +1809,8 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         'prod_files_count': cls['prod_files_count'],
         'prod_added': cls['prod_added'],
         'prod_deleted': cls['prod_deleted'],
+        'test_added': test_added, 'test_deleted': test_deleted, 'net_test': net_test,
+        'new_test_files': new_test_files,
         'test_files_count': cls['test_files_count'],
         'doc_files_count': cls['doc_files_count'],
         'test_only': cls['test_only'],
@@ -1765,6 +1829,8 @@ def _run_v2_line(repo, out, base, head, args, v2, commits, argv=None):
         'artifacts': {n: str(out / n) for n in ('manifest.json', 'review-pack.md', 'diff.patch',
                                              'architecture.md', 'topology.md', 'neighborhood.md') + (('review_bundle.md',) if bundle.get('bundle_parts') else ())},
         'routing_line': 'v2', 'scenario': scenario,
+        'ast_unchanged_files': ast_info['ast_unchanged_files'],
+        'ast_no_semantic_drift': ast_info['ast_no_semantic_drift'],
         'net_prod': d['net_prod'], 'max_net': args.max_net,
         'effective_max_net': d['effective_max_net'], 'no_bloat_gate': bool(args.no_bloat_gate),
         'final_level': final_level, 'level': final_level,
@@ -1796,6 +1862,8 @@ def main(argv=None):
     parser.add_argument('--repo', type=Path)
     parser.add_argument('--base')
     parser.add_argument('--head', default='HEAD')
+    parser.add_argument('--prev-head', default=None,
+                        help='Previous reviewed HEAD SHA for AST semantic-drift comparison (preferred over base..head)')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mode', choices=['full', 'incremental'], default='full')
     parser.add_argument('--skip-static', action='store_true')
@@ -1833,6 +1901,11 @@ def main(argv=None):
             "configure profile_sections in local-profile.json"
         )
     global REPOMAP, STATIC_PYTHON, STATIC_ROOT, PROTOCOL_FILE, REALITY_PROFILE_FILE
+    for flag, value in (('--repo', args.repo), ('--out', args.out)):
+        problem = _tmp_path_error(flag, value)
+        if problem:
+            print(f'ERROR: {problem}', file=sys.stderr)
+            return 2
     if args.repomap is not None:
         REPOMAP = args.repomap.expanduser()
     if args.static_python is not None:
@@ -1931,6 +2004,7 @@ def main(argv=None):
             }
         protocol_full = load_protocol(args.role, PROTOCOL_FILE)
         profile_full = load_reality_profile(REALITY_PROFILE_FILE, args.role, args.profile, repo)
+        ast_info = _ast_drift(repo, base, head, args.prev_head)
         manifest = {
             'repo': str(repo),
             'base_sha': base, 'head_sha': head, 'merge_base': merge, 'mode': args.mode,
@@ -1961,6 +2035,8 @@ def main(argv=None):
                                                  'architecture.md', 'topology.md', 'neighborhood.md') + (('review_bundle.md',) if bundle.get('bundle_parts') else ())},
             'routing_line': 'v1',
             'scenario': scenario,
+            'ast_unchanged_files': ast_info['ast_unchanged_files'],
+            'ast_no_semantic_drift': ast_info['ast_no_semantic_drift'],
         }
         if isinstance(bytelinter, dict) and bytelinter.get('facts_path'):
             manifest['artifacts']['bytelinter_facts'] = bytelinter['facts_path']

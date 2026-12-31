@@ -56,3 +56,5 @@ python3 ~/.orca/bots/shared-rules/extract_handoff_card.py \
 1. **Level 1（`fast-model:max` 可直接标 `Done`）**：仅限纯配置、语法、活体检查等二元验收的执行子 Item；通过后 `fast-model:max` 写台账并关闭对应 `Lead`/`Utility` 执行子 Item，不得自动关闭 `Planner` 端到端主 Item。
 2. **Level 2（`fast-model:max` 仅做 A1 取证并标 `待复核`）**：凡涉及三维度 A/B、`SHADOW → ENFORCE`、Hook/路由/状态机、审查协议/模型路由、定时播报格式改版及 `Planner` 端到端主 Item，均属此级；`fast-model:max` 只把成对 A vs B 客观指标与证据写入 Item comment / 台账并标 `待复核`（Item 保持 `Waiting`），不单独唤醒强模，搭次日 `09:30` 晨报或 `Planner` 既有审核强模签收；不得自动关闭主 Item，不得以单边 B 数据或调用次数冒充成对三维度 A/B 门禁。
 3. **Fail 路由**：未通过时先写客观报错/未达标证据到 Item comment（保持 `Waiting`）；确定性代码/测试/部署缺陷单跳打回 `Lead` 对应 `--item <n>` 子对话，方案/口径/A/B 回归问题单跳 `handoff` 唤醒 `Planner` `--chat new` 子对话。
+## 6. Owner Needs you 人话优先
+- Owner Needs you 卡片先用 1–2 句业务人话讲清核心矛盾、取舍与选项；行号/SHA/路径/内部术语仅放备注/评论，不另建平行文档。

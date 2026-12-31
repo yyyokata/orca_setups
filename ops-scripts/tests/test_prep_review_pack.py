@@ -55,8 +55,6 @@ class RoutingAndGateTests(unittest.TestCase):
         patch.object(pack, 'PROTOCOL_FILE', self.protocol).start()
         patch.object(pack, 'REALITY_PROFILE_FILE', self.root / 'missing-reality-profile.md').start()
         patch.object(pack, 'REPOMAP', self.root / 'missing-repomap.py').start()
-        patch.object(pack, 'STATIC_PYTHON', self.root / 'missing-static-python').start()
-        patch.object(pack, 'STATIC_ROOT', self.root / 'missing-static-root').start()
         pack._V2_MODULE_CACHE.clear()
         self.addCleanup(pack._V2_MODULE_CACHE.clear)
 
@@ -592,6 +590,204 @@ class RoutingAndGateTests(unittest.TestCase):
                 self.assertEqual({k: record.get(k) for k in expected}, expected)
                 self.assertEqual(len(requests), expected_requests)
 
+    def test_static_default_root_and_missing_entry_fail_closed(self):
+        home = self.root / 'home-default'
+        bot = home / '.orca' / 'bot-linked-skills'
+        for slug in ('b-bot', 'a-bot'):
+            card = bot / slug / 'skills' / 'python-static-review' / 'scripts' / 'diff' / 'mr_fact_card.py'
+            card.parent.mkdir(parents=True)
+            card.touch()
+        agents = home / '.agents' / 'skills' / 'python-static-review'
+        (agents / 'scripts' / 'diff').mkdir(parents=True)
+        (agents / 'scripts' / 'diff' / 'mr_fact_card.py').touch()
+        workspace = home / 'Workspace' / '.agents' / 'skills' / 'python-static-review'
+        (workspace / 'scripts' / 'diff').mkdir(parents=True)
+        (workspace / 'scripts' / 'diff' / 'mr_fact_card.py').touch()
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            self.assertEqual(pack._default_static_root(), workspace)
+        (workspace / 'scripts' / 'diff' / 'mr_fact_card.py').unlink()
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            self.assertEqual(pack._default_static_root(), agents)
+        (agents / 'scripts' / 'diff' / 'mr_fact_card.py').unlink()
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            self.assertEqual(pack._default_static_root(), bot / 'a-bot' / 'skills' / 'python-static-review')
+        venv = home / '.orca' / 'venvs' / 'static-review-env' / 'bin' / 'python'
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            self.assertEqual(pack._default_static_python(), Path(sys.executable))
+        venv.parent.mkdir(parents=True)
+        venv.touch()
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            self.assertEqual(pack._default_static_python(), venv)
+        venv.unlink()
+        with patch.dict(os.environ, {'HOME': str(home)}), patch.object(sys, 'executable', ''):
+            self.assertEqual(pack._default_static_python(), Path('/usr/bin/python3'))
+        venv.touch()
+        profile = self.root / 'static-profile.json'
+        profile.write_text(json.dumps({'prep_review_pack': {'static_python': str(self.root / 'cfg-py')}}), encoding='utf-8')
+        with patch.dict(os.environ, {'HOME': str(home), 'STATIC_REVIEW_PYTHON': '', 'ORCA_LOCAL_PROFILE': str(profile)}):
+            spec = importlib.util.spec_from_file_location('prep_static_default_probe', Path(pack.__file__))
+            probe = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(probe)
+            self.assertEqual(probe.STATIC_PYTHON, self.root / 'cfg-py')
+            self.assertEqual(pack._load_v2_module().STATIC_PYTHON, self.root / 'cfg-py')
+        pack._V2_MODULE_CACHE.clear()
+        with patch.dict(os.environ, {'HOME': str(home), 'STATIC_REVIEW_PYTHON': '',
+                                     'ORCA_LOCAL_PROFILE': str(self.root / 'missing-local-profile.json')}):
+            self.assertEqual(pack._load_v2_module().STATIC_PYTHON, venv)
+            pack._V2_MODULE_CACHE.clear()
+            with patch.dict(os.environ, {'STATIC_REVIEW_PYTHON': str(self.root / 'env-py')}):
+                self.assertEqual(pack._load_v2_module().STATIC_PYTHON, self.root / 'env-py')
+
+        for repo_name, route in (('orca_setups', 'v2'), ('project-a', 'v1')):
+            with self.subTest(repo=repo_name):
+                repo, base = self.make_repo(repo_name)
+                self.write(repo, 'scripts/helper.py', 'VALUE = 1\n')
+                self.commit(repo)
+                with patch.object(pack, 'STATIC_PYTHON', self.root / 'missing-py'), \
+                        patch.object(pack, 'STATIC_ROOT', self.root / 'missing-root'):
+                    rc, manifest, _, _, _ = self.run_pack(
+                        repo, base, f'missing-static-{repo_name}', '--scope', 'small',
+                        '--no-llm-triage', skip_static=False)
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line'], manifest['static_review']['status'],
+                                  manifest['static_review']['exit_code']), (2, 'REJECT_STATIC_EXIT2', route, 'rejected', 2))
+                if route == 'v2':
+                    self.assertTrue(manifest['skip_llm_review'])
+                self.assertIn('missing:', manifest['static_review']['summary'])
+                rc, manifest, _, _, _ = self.run_pack(repo, base, f'skip-static-{repo_name}', '--scope', 'small', '--no-llm-triage')
+                self.assertEqual((rc, manifest['gate'], manifest['static_review']['status']), (0, 'PASS', 'skipped'))
+
+    def test_ops_bridge_medium_350_and_test_bloat_boundaries(self):
+        v2 = pack._load_v2_module()
+        self.assertEqual(v2.SCENARIO_BLOAT_THRESHOLDS, {'ops/bridge': {'medium': 350}})
+        self.assertEqual(v2.BLOAT_THRESHOLDS, {'small': 250, 'medium': 800, 'large': 2000})
+
+        def case(name, files):
+            repo, base = self.make_repo(f'cases/{name}/orca_setups')
+            for rel, content in files.items():
+                self.write(repo, rel, content)
+            self.commit(repo)
+            return repo, base
+
+        repo, base = case('prod351', {'ops/tool.py': 'x = 1\n' * 351})
+        rc, manifest, _, _, _ = self.run_pack(repo, base, 'prod351', '--scope', 'medium', '--no-llm-triage')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_max_net']), (2, 'REJECT_BLOAT', 350))
+        self.assertIn('net_prod=351', manifest['gate_reason'])
+        self.assertIn('effective_max_net=350', manifest['gate_reason'])
+        rc, manifest, _, _, _ = self.run_pack(repo, base, 'prod351-max-net', '--scope', 'medium',
+                                              '--max-net', '400', '--no-llm-triage')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_max_net']), (0, 'PASS', 400))
+        repo, base = case('prod350', {'ops/tool.py': 'x = 1\n' * 350})
+        rc, manifest, _, _, _ = self.run_pack(repo, base, 'prod350', '--scope', 'medium', '--no-llm-triage')
+        self.assertEqual((rc, manifest['gate'], manifest['effective_max_net']), (0, 'PASS', 350))
+
+        for name, prod_lines, tests, expected_rc, expected in (
+            ('test201-two', 20, {'tests/test_a.py': 'x\n' * 101, 'tests/test_b.py': 'y\n' * 100}, 2, (201, 0, 201, 2)),
+            ('test200-two', 20, {'tests/test_a.py': 'x\n' * 100, 'tests/test_b.py': 'y\n' * 100}, 0, (200, 0, 200, 2)),
+            ('test501-one', 20, {'tests/test_a.py': 'x\n' * 501}, 2, (501, 0, 501, 1)),
+            ('test500-one', 20, {'tests/test_a.py': 'x\n' * 500}, 0, (500, 0, 500, 1)),
+        ):
+            with self.subTest(name=name):
+                repo, base = case(name, {'ops/tool.py': 'x = 1\n' * prod_lines, **tests})
+                rc, manifest, _, _, _ = self.run_pack(repo, base, name, '--scope', 'medium', '--no-llm-triage')
+                self.assertEqual(rc, expected_rc)
+                self.assertEqual((manifest['test_added'], manifest['test_deleted'], manifest['net_test'],
+                                  manifest['new_test_files']), expected)
+                if expected_rc == 2:
+                    self.assertEqual(manifest['gate'], 'REJECT_BLOAT')
+                    self.assertIn(f"net_test={expected[2]}", manifest['gate_reason'])
+                    self.assertIn(f"new_test_files={expected[3]}", manifest['gate_reason'])
+                    self.assertIn('整单减法', manifest['gate_reason'])
+                else:
+                    self.assertEqual(manifest['gate'], 'PASS')
+
+    def test_ast_drift_prev_head_manifest_and_review_pack_marker(self):
+        for repo_name, route in (('project-a', 'v1'), ('orca_setups', 'v2')):
+            with self.subTest(repo=repo_name):
+                repo, base = self.make_repo(repo_name, {'code.py': 'x = 1\n'})
+                self.write(repo, 'code.py', 'x = 2\n')
+                mid = self.commit(repo)
+                self.write(repo, 'code.py', 'x = 2  # comment only\n')
+                self.commit(repo)
+                rc, manifest, out, _, _ = self.run_pack(
+                    repo, base, f'ast-prev-{repo_name}', '--scope', 'small', '--no-llm-triage', '--prev-head', mid)
+                self.assertEqual((rc, manifest['gate'], manifest['routing_line']), (0, 'PASS', route))
+                self.assertEqual((manifest['ast_unchanged_files'], manifest['ast_no_semantic_drift']), (['code.py'], True))
+                pack_text = (out / 'review-pack.md').read_text(encoding='utf-8')
+                self.assertIn('AST 零语义改动文件（免全量重审）', pack_text)
+                self.assertIn('code.py', pack_text.split('AST 零语义改动文件（免全量重审）')[1].splitlines()[0])
+                rc, manifest, out, _, _ = self.run_pack(
+                    repo, base, f'ast-base-{repo_name}', '--scope', 'small', '--no-llm-triage')
+                self.assertEqual((rc, manifest['gate'], manifest['ast_no_semantic_drift']), (0, 'PASS', False))
+                self.assertEqual(manifest['ast_unchanged_files'], [])
+                self.assertNotIn('AST 零语义改动文件', (out / 'review-pack.md').read_text(encoding='utf-8'))
+
+        repo, base = self.make_repo('ast_cases', {'a.py': 'x = 1\n', 'doc.md': 'base\n'})
+        self.write(repo, 'a.py', 'x = 1  # c\n')
+        comment = self.commit(repo)
+        self.assertEqual(pack._ast_drift(repo, base, comment, 'invalid-prev-head'),
+                         {'ast_unchanged_files': ['a.py'], 'ast_no_semantic_drift': True})
+        self.write(repo, 'doc.md', 'changed\n')
+        non_py = self.commit(repo)
+        self.assertEqual(pack._ast_drift(repo, comment, non_py)['ast_no_semantic_drift'], False)
+        self.write(repo, 'a.py', 'x = 2\n')
+        semantic = self.commit(repo)
+        self.assertEqual(pack._ast_drift(repo, non_py, semantic), {'ast_unchanged_files': [], 'ast_no_semantic_drift': False})
+        self.write(repo, 'b.py', 'y = 1\n')
+        added = self.commit(repo)
+        self.assertEqual(pack._ast_drift(repo, semantic, added)['ast_no_semantic_drift'], False)
+        self.git(repo, 'mv', 'a.py', 'renamed.py')
+        renamed = self.commit(repo)
+        self.assertEqual(pack._ast_drift(repo, added, renamed)['ast_no_semantic_drift'], False)
+        self.write(repo, 'b.py', 'def broken(:\n')
+        syntax = self.commit(repo)
+        self.assertEqual(pack._ast_drift(repo, renamed, syntax), {'ast_unchanged_files': [], 'ast_no_semantic_drift': False})
+        v2 = pack._load_v2_module()
+        self.assertEqual(pack._cfg_section({'prep_review_pack': {'k': 1}}), {'k': 1})
+        self.assertEqual(pack._cfg_section({'prep_review_pack': []}), {})
+        self.assertEqual(v2._cfg_section({'prep_review_pack': {'k': 1}}), {'k': 1})
+        self.assertEqual(v2._cfg_section({'prep_review_pack': []}), {})
+        header = v2._core_header({'gate_reason': 'ok', 'static_review': {}, 'mode': 'full',
+                                  'base_sha': 'a' * 40, 'head_sha': 'b' * 40, 'merge_base': 'a' * 40,
+                                  'gate': 'PASS', 'scope': 'small', 'net_prod': 0, 'prod_added': 0,
+                                  'prod_deleted': 0, 'effective_max_net': 250, 'role': 'none',
+                                  'ast_unchanged_files': ['code.py']}, self.root / 'shadow-out')
+        self.assertNotIn('AST 零语义改动文件', header)
+
+    def test_tmp_path_guard_reject_and_test_compat_boundaries(self):
+        repo, base = self.make_repo('project-a')
+        env_keys = ('ORCA_TEST_MODE', 'PYTEST_CURRENT_TEST', 'UNITTEST')
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        try:
+            for flag in ('--out', '--repo'):
+                for path in ('/tmp/review-r1', '/tmp/item586-iso', '/tmp/legacy-review-env'):
+                    self.assertIn('物理 /tmp', pack._tmp_path_error(flag, path))
+            self.assertIsNone(pack._tmp_path_error('--out', '/tmp/tmpABCDEFGH'))
+            self.assertIsNone(pack._tmp_path_error('--out', '/private/tmp/tmpabcdefgh/sub'))
+            self.assertIn('物理 /tmp', pack._tmp_path_error('--out', '/tmp/tmpabc'))
+            for key, value in (('ORCA_TEST_MODE', '1'), ('PYTEST_CURRENT_TEST', 'test_x'), ('UNITTEST', '1')):
+                with patch.dict(os.environ, {key: value}):
+                    self.assertIsNone(pack._tmp_path_error('--out', '/tmp/review-r1'))
+            out = self.root / 'out-tmp-guard'
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = pack.main(['--repo', str(repo), '--base', base, '--out', '/tmp/review-r1',
+                                '--scope', 'small', '--skip-static'])
+            self.assertEqual(rc, 2)
+            self.assertIn('Workspace/.tmp', stderr.getvalue())
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = pack.main(['--repo', '/tmp/item586-iso', '--base', base, '--out', str(out),
+                                '--scope', 'small', '--skip-static'])
+            self.assertEqual(rc, 2)
+            self.assertIn('Workspace/.tmp', stderr.getvalue())
+            self.assertFalse(out.exists())
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
 
 class ByteCapTests(unittest.TestCase):
     """Public contract regressions for review-pack UTF-8 byte cap and evidence entry."""
@@ -625,8 +821,6 @@ class ByteCapTests(unittest.TestCase):
         patch.object(pack, 'PROTOCOL_FILE', self.protocol).start()
         patch.object(pack, 'REALITY_PROFILE_FILE', self.root / 'missing-reality-profile.md').start()
         patch.object(pack, 'REPOMAP', self.root / 'missing-repomap.py').start()
-        patch.object(pack, 'STATIC_PYTHON', self.root / 'missing-static-python').start()
-        patch.object(pack, 'STATIC_ROOT', self.root / 'missing-static-root').start()
         pack._V2_MODULE_CACHE.clear()
         self.addCleanup(pack._V2_MODULE_CACHE.clear)
 
