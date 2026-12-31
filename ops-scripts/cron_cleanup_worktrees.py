@@ -1040,6 +1040,7 @@ def process_zombie_repos(
 
 
 def _live_proc_cwds():
+    my_uid = os.geteuid()
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -1049,15 +1050,29 @@ def _live_proc_cwds():
         if not name.isdigit():
             continue
         proc = os.path.join("/proc", name)
+        cwd_path = os.path.join(proc, "cwd")
         try:
-            cwd = os.readlink(os.path.join(proc, "cwd"))
-        except FileNotFoundError:
+            cwd = os.readlink(cwd_path)
+        except PermissionError:
             try:
-                os.stat(proc)
+                if os.lstat(cwd_path).st_uid != my_uid:
+                    continue
             except FileNotFoundError:
                 continue
             except OSError:
                 return None
+            return None
+        except FileNotFoundError:
+            try:
+                with open(os.path.join(proc, "stat"), encoding="utf-8", errors="replace") as fh:
+                    stat_text = fh.read()
+                state = stat_text.rsplit(")", 1)[1].strip().split(" ", 1)[0]
+            except FileNotFoundError:
+                continue
+            except (OSError, IndexError):
+                return None
+            if state in ("Z", "X", "x"):
+                continue
             return None
         except OSError:
             return None

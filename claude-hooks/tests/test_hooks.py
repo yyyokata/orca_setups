@@ -2142,6 +2142,107 @@ INSERT INTO messages(id,payload,subject,type) VALUES
                 self.assertTrue(self._has(recs, rule, action="allow", decision="allow", reason="owner_override", override=True))
                 self.assertFalse(self._has(recs, rule, action="enforce_block"))
 
+    def _seed_broadcast_host_root(self, *, state=None, no_item=None, records=None, raw_state=None, worktrees=None, raw_worktree=None):
+        root = self.dir / "orca"
+        (root / "bots" / "bot" / "patrol").mkdir(parents=True, exist_ok=True)
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        sp = root / "bots" / "bot" / "patrol" / "hourly_broadcast_state.json"
+        if raw_state is not None: sp.write_text(raw_state, encoding="utf-8")
+        elif state is not None: sp.write_text(json.dumps(state), encoding="utf-8")
+        elif sp.exists(): sp.unlink()
+        np = root / "state" / "no_item_chat_ids.json"
+        if no_item is not None: np.write_text(json.dumps(no_item), encoding="utf-8")
+        elif np.exists(): np.unlink()
+        db = root / "agent-session-domain.db"
+        if db.exists(): db.unlink()
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)")
+        for sid, rec in (records or {}).items():
+            con.execute("INSERT INTO agent_session_records VALUES (?, ?)", (sid, rec if isinstance(rec, str) else json.dumps(rec)))
+        con.commit(); con.close()
+        payload = raw_worktree if raw_worktree is not None else json.dumps({"ok": True, "result": {"worktrees": worktrees or []}})
+        fake = root / "fake-orca"; fake.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({payload!r})\n", encoding="utf-8"); fake.chmod(0o755)
+        return {"ORCA_ROOT": str(root), "ORCA_AGENT_SESSION_DB": str(db), "ORCA_CLI_COMMAND": str(fake)}
+
+    def test_broadcast_item_host_gate_structured_matrix(self):
+        env = self._seed_broadcast_host_root(
+            state={"chatId": "chat-bc"}, no_item={"chatIds": ["chat-n1"], "chat-n2": True},
+            records={"chat-marker": {"conversationName": "[chat:broadcast] 22:00"}, "chat-ok": {"conversationName": "普通项目对话"}},
+            worktrees=[{"agents": [
+                {"orcaSessionId": "chat-auto", "botLatestRequest": {"from": "automation", "name": "SLA复检"}, "conversationName": "Utility"},
+                {"orcaSessionId": "chat-person", "botLatestRequest": {"from": "person", "name": "owner"}}]}],
+        )
+        base = "orca bot item add --title t"
+        hits = [("chat-bc", "hourly_broadcast_state"), ("chat-n1", "no_item_chat_ids"), ("chat-n2", "no_item_chat_ids"),
+                ("chat-auto", "automation_session"), ("chat-marker", "broadcast_conversation_prefix")]
+        for chat, reason in hits:
+            with self.subTest(hit=chat):
+                kind, val, _, recs = self._run(f"{base} --chat {chat}", env_extra=env)
+                self.assertEqual(kind, "allow", val)
+                self.assertTrue(self._has(recs, "broadcast_item_host_gate", action="shadow_hit", mode="SHADOW", decision="allow", would_block=True, chat_id=chat, reason=reason), recs)
+                kind, val, _, recs = self._run(f"{base} --chat {chat}", guard={"broadcast_item_host_gate": "ENFORCE"}, env_extra=env)
+                self.assertEqual(kind, "deny", val)
+                self.assertIn("--chat new", val)
+                self.assertTrue(self._has(recs, "broadcast_item_host_gate", action="enforce_block", mode="ENFORCE", decision="deny", chat_id=chat, reason=reason))
+        allowed = [
+            f"{base} --chat chat-ok", f"{base} --chat new", f"{base} --chat chat-bc --for bot:Lead",
+            f"{base} --chat chat-bc --chat new", f"{base} --chat chat-bc --chat chat-ok",
+            f"{base} --chat=chat-ok", f"{base} --chat chat:chat-ok", f"{base} --chat orca_session_id:chat-ok",
+            f"{base} --chat chat:orca_session_id:chat-ok", f"{base} --chat chat-person",
+            f"{base} --help --chat chat-bc", "orca bot item list --chat chat-bc",
+        ]
+        for command in allowed:
+            with self.subTest(allow=command):
+                kind, val, _, recs = self._run(command, env_extra=env)
+                self.assertEqual(kind, "allow", val)
+                self.assertFalse(self._has(recs, "broadcast_item_host_gate"), recs)
+        for command, chat_id, expected_hit in (
+            (f"{base} --chat chat:chat-bc", "chat-bc", True),
+            (f"{base} --chat orca_session_id:chat-bc", "chat-bc", True),
+            (f"{base} --chat chat:orca_session_id:chat-bc", "chat-bc", True),
+            (f"{base} --chat orca_session_id:chat:chat-bc", "chat-bc", True),
+            (f"{base} --chat=chat-bc", "chat-bc", True),
+            (f"{base} --chat chat-ok --chat chat-bc", "chat-bc", True),
+            (f"{base} --chat chat-bc --chat chat-ok", "chat-ok", False),
+            (f"{base} --for bot:Lead --chat chat-bc", "chat-bc", False),
+        ):
+            with self.subTest(prefix=command):
+                kind, val, _, recs = self._run(command, env_extra=env)
+                self.assertEqual(kind, "allow", val)
+                self.assertEqual(self._has(recs, "broadcast_item_host_gate", action="shadow_hit", chat_id=chat_id), expected_hit, recs)
+        kind, val, _, recs = self._run(base, env_extra={**env, "ORCA_AGENT_SESSION_ID": "chat-bc"})
+        self.assertEqual(kind, "allow", val)
+        self.assertTrue(self._has(recs, "broadcast_item_host_gate", action="shadow_hit", chat_id="chat-bc", reason="hourly_broadcast_state"))
+        kind, val, _, recs = self._run(base, env_extra={**env, "ORCA_AGENT_SESSION_ID": "chat-ok"})
+        self.assertEqual(kind, "allow", val)
+        self.assertFalse(self._has(recs, "broadcast_item_host_gate"))
+
+    def test_broadcast_item_host_gate_fail_open_and_owner_override(self):
+        cmd = "orca bot item add --title t --chat chat-x"
+        env = self._seed_broadcast_host_root(raw_state="{broken")
+        kind, val, _, recs = self._run(cmd, guard={"broadcast_item_host_gate": "ENFORCE"}, env_extra=env)
+        self.assertEqual(kind, "allow", val)
+        errs = [r for r in recs if r.get("rule") == "broadcast_item_host_gate" and r.get("action") == "shadow_error"]
+        self.assertEqual(len(errs), 1)
+        self.assertEqual((errs[0].get("decision"), errs[0].get("would_block")), ("allow", False))
+        env = self._seed_broadcast_host_root(state={"chatId": "other"}, records={"chat-x": "{not-json"})
+        kind, val, _, recs = self._run(cmd, guard={"broadcast_item_host_gate": "ENFORCE"}, env_extra=env)
+        self.assertEqual(kind, "allow", val)
+        self.assertEqual(len([r for r in recs if r.get("rule") == "broadcast_item_host_gate" and r.get("action") == "shadow_error"]), 1)
+        env = self._seed_broadcast_host_root(state={"chatId": "other"}, raw_worktree="{broken")
+        kind, val, _, recs = self._run(cmd, guard={"broadcast_item_host_gate": "ENFORCE"}, env_extra=env)
+        self.assertEqual((kind, len([r for r in recs if r.get("rule") == "broadcast_item_host_gate" and r.get("action") == "shadow_error"])), ("allow", 1))
+        env = self._seed_broadcast_host_root(state={"chatId": "other"})
+        Path(env["ORCA_AGENT_SESSION_DB"]).unlink()
+        kind, val, _, recs = self._run(cmd, env_extra=env)
+        self.assertEqual(kind, "allow", val)
+        self.assertEqual(len([r for r in recs if r.get("rule") == "broadcast_item_host_gate" and r.get("action") == "shadow_error"]), 1)
+        env = self._seed_broadcast_host_root(state={"chatId": "chat-x"})
+        for command, extra in ((cmd, {"ORCA_OWNER_OVERRIDE": "1"}), ("ORCA_OWNER_OVERRIDE=1 " + cmd, {})):
+            with self.subTest(override=command):
+                kind, val, _, recs = self._run(command, guard={"broadcast_item_host_gate": "ENFORCE"}, env_extra={**env, **extra})
+                self.assertEqual(kind, "allow", val)
+                self.assertFalse(self._has(recs, "broadcast_item_host_gate"), recs)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ import os
 import re
 import secrets
 import shlex
+import sqlite3
+import subprocess
 import sys
 import time
 
@@ -1199,6 +1201,68 @@ def _planner_dispatch_item_gate(cmd: str, payload: dict) -> tuple[str, dict] | N
             pass
         return None
 
+_BROADCAST_ITEM_HOST_DENY = "禁止在播报/自动化宿主对话挂 Item：请先用 --chat new 开独立项目子对话，或显式 --chat <项目子对话ID> / --for bot:<目标>（broadcast_item_host_gate；Owner 授权可用 ORCA_OWNER_OVERRIDE=1）"
+def _read_optional_json(path: str) -> dict:
+    if not os.path.exists(path): return {}
+    with open(path, encoding="utf-8") as f: data = json.load(f)
+    return data if isinstance(data, dict) else {}
+
+def _no_item_host_reason(chat_id: str) -> str:
+    root = os.path.expanduser(os.environ.get("ORCA_ROOT") or "~/.orca")
+    cid = str(chat_id or "").strip().lower()
+    state = _read_optional_json(os.path.join(root, "bots", "bot", "patrol", "hourly_broadcast_state.json"))
+    if str(state.get("chatId") or "").strip().lower() == cid: return "hourly_broadcast_state"
+    extra = _read_optional_json(os.path.join(root, "state", "no_item_chat_ids.json"))
+    raw_ids = extra.get("chatIds")
+    ids = list(raw_ids) + [k for k in extra if k != "chatIds"] if isinstance(raw_ids, (list, dict)) else list(extra)
+    if any(str(x or "").strip().lower() == cid for x in ids): return "no_item_chat_ids"
+    db = os.path.expanduser(os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(root, "agent-session-domain.db"))
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+    try: row = con.execute("SELECT record_json FROM agent_session_records WHERE session_id = ?", (cid,)).fetchone()
+    finally: con.close()
+    rec = json.loads(row[0] or "{}") if row else {}
+    if isinstance(rec, dict) and str(rec.get("conversationName") or "").startswith("[chat:broadcast]"): return "broadcast_conversation_prefix"
+    orca_bin = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(root, "cli", "bin", "orca")
+    proc = subprocess.run([orca_bin if os.path.exists(orca_bin) else "orca", "worktree", "ps", "--json", "--limit", "100000"], capture_output=True, text=True, timeout=5)
+    result = (json.loads(proc.stdout) if proc.returncode == 0 else {}).get("result") or {}
+    if not isinstance(result, dict) or not isinstance(result.get("worktrees"), list): raise RuntimeError("worktree ps unavailable")
+    for wt in result["worktrees"]:
+        for ag in (wt.get("agents") or []) if isinstance(wt, dict) else []:
+            if isinstance(ag, dict) and str(ag.get("orcaSessionId") or "").strip().lower() == cid and isinstance(ag.get("botLatestRequest"), dict) and ag["botLatestRequest"].get("from") == "automation": return "automation_session"
+    return ""
+
+def _broadcast_item_host_gate(cmd: str, payload: dict) -> tuple[str, dict] | None:
+    sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or (payload.get("session_id") if isinstance(payload, dict) else "") or "").strip()
+    try:
+        if _owner_override(cmd): return None
+        targets = []
+        for group, sub, args in _orca_invocations(cmd):
+            if group != "bot" or sub != "item" or not args or args[0] != "add": continue
+            if _has_flag(args, "--help") or _has_flag(args, "-h") or _has_flag(args, "--for"): continue
+            chats = [v.strip() for v in _opt_values(args, "--chat") if v.strip()]
+            target = chats[-1] if chats else sid
+            for _ in range(2):
+                for pfx in ("chat:", "orca_session_id:"):
+                    if target.lower().startswith(pfx): target = target[len(pfx):].strip()
+            if target and target.lower() != "new": targets.append(target)
+        if not targets: return None
+        mode = _gate_mode("broadcast_item_host_gate", "SHADOW")
+        hits = []
+        for target in targets:
+            try: reason = _no_item_host_reason(target)
+            except Exception as exc:
+                _tel("shadow_error", 0, 0, rule="broadcast_item_host_gate", mode=mode, decision="allow", would_block=False, session_id=sid, chat_id=target, shadow_error=f"{type(exc).__name__}: {exc}"[:200], detail=f"chat_id={target} sid={sid or '<missing>'}"[:160]); continue
+            if reason: hits.append((target, reason))
+        if not hits: return None
+        target, reason = hits[0]
+        if mode == "ENFORCE":
+            return _BROADCAST_ITEM_HOST_DENY, {"rule": "broadcast_item_host_gate", "mode": "ENFORCE", "decision": "deny", "session_id": sid, "chat_id": target, "reason": reason, "detail": f"chat_id={target} reason={reason} sid={sid or '<missing>'}"[:160]}
+        for target, reason in hits:
+            _tel("shadow_hit", 0, 0, rule="broadcast_item_host_gate", mode="SHADOW", decision="allow", would_block=True, session_id=sid, chat_id=target, reason=reason, detail=f"chat_id={target} reason={reason} sid={sid or '<missing>'}"[:160])
+        return None
+    except Exception as exc:
+        _tel("shadow_error", 0, 0, rule="broadcast_item_host_gate", mode="SHADOW", decision="allow", would_block=False, session_id=sid, shadow_error=f"{type(exc).__name__}: {exc}"[:200], detail="broadcast_item_host_gate unexpected exception"); return None
+
 def _preclean_cmd(cmd: str) -> str | None:
     if "<<" in cmd or "$(" in cmd or "`" in cmd or "\x00" in cmd: return None
     out, i, n, q = [], 0, len(cmd), ""
@@ -1798,6 +1862,9 @@ def main() -> int:
                 tel_done = True
                 return _deny(hit[0], hit[1])
             if hit := _planner_dispatch_item_gate(cmd, payload):
+                tel_done = True
+                return _deny(hit[0], hit[1])
+            if hit := _broadcast_item_host_gate(cmd, payload):
                 tel_done = True
                 return _deny(hit[0], hit[1])
             if reason := _hard_gate(cmd):
