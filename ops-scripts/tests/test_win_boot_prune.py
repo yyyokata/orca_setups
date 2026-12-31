@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -77,7 +78,7 @@ def write_valid_snapshot(path, old_ms, chats=None, bots=None):
     return payload
 
 
-def build_isolated_state(orca_root, old_ms):
+def build_isolated_state(orca_root, old_ms, include_candidate=True):
     orca_root = Path(orca_root)
     orca_root.mkdir(parents=True, exist_ok=True)
     state = orca_root / "state"
@@ -96,14 +97,16 @@ def build_isolated_state(orca_root, old_ms):
         domain.execute(f'CREATE TABLE "{table}" (session_id TEXT)')
     domain.execute("CREATE TABLE journal_chat_state (session_id TEXT, last_activity_at INTEGER)")
     domain.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
-    for sid, name in (("home-chat", "home"), ("cand-session", "closed-sub")):
+    sessions = [("home-chat", "home")] + ([("cand-session", "closed-sub")] if include_candidate else [])
+    for sid, name in sessions:
         rec = record.replace("closed-sub", name)
         domain.execute("INSERT INTO agent_session_records VALUES (?, ?)", (sid, rec))
         domain.execute("INSERT INTO journal_chat_state VALUES (?, ?)", (sid, old_ms))
-    domain.execute(
-        'INSERT INTO journal_items (session_id, epoch, item_id, payload_json) VALUES (?, ?, ?, ?)',
-        ("cand-session", 1, "item-1", "x" * 2048),
-    )
+    if include_candidate:
+        domain.execute(
+            'INSERT INTO journal_items (session_id, epoch, item_id, payload_json) VALUES (?, ?, ?, ?)',
+            ("cand-session", 1, "item-1", "x" * 2048),
+        )
     domain.commit()
     domain.close()
     orch = sqlite3.connect(orca_root / "orchestration.db")
@@ -117,7 +120,8 @@ def build_isolated_state(orca_root, old_ms):
     items.execute("CREATE TABLE item_events (item_uid TEXT, data TEXT, actor TEXT)")
     items.commit()
     items.close()
-    write_valid_snapshot(state / "bot-chats-snapshot.json", old_ms)
+    chats = valid_chats(old_ms) if include_candidate else [{"id": "home-chat", "home": True, "lastActivityAt": old_ms}]
+    write_valid_snapshot(state / "bot-chats-snapshot.json", old_ms, chats=chats)
 
 
 class Sandbox:
@@ -167,6 +171,17 @@ class Sandbox:
 
     def backup_names(self):
         return sorted(p.name for p in self.backups.iterdir() if p.is_dir())
+
+
+def make_minimal_bin(root):
+    bindir = Path(root) / "minbin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    for tool in ("bash", "dirname", "mkdir", "date", "flock", "stat", "mktemp", "tr", "cut", "rm", "python3"):
+        src = shutil.which(tool, path="/usr/bin:/bin") or shutil.which(tool)
+        if not src:
+            raise RuntimeError("required test tool missing: " + tool)
+        (bindir / tool).symlink_to(os.path.realpath(src))
+    return bindir
 
 
 class SnapshotExportTests(unittest.TestCase):
@@ -407,17 +422,25 @@ class WrapperCoreContractTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def _stub_core(self, payload, exit_code=0):
+    def _stub_core(self, payload, exit_code=0, preflight_payload=None, preflight_exit=0):
+        if preflight_payload is None:
+            preflight_payload = {"ok": True, "mode": "dry-run", "candidates": [{"sessionId": "stub-candidate"}],
+                                 "summary": {"totalSessions": 1},
+                                 "hardChecks": {"home_chat_hits": 0, "open_subchat_hits": 0, "active_item_hits": 0, "manual_other_hits": 0}}
         path = self.sb.root / "stub_core.py"
         path.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
+            "if '--dry-run' in sys.argv[1:]:\n"
+            "    payload, rc = " + repr(preflight_payload) + ", " + str(preflight_exit) + "\n"
+            "else:\n"
+            "    payload, rc = " + repr(payload) + ", " + str(exit_code) + "\n"
             "args_file = os.environ.get('STUB_ARGS_FILE')\n"
             "if args_file:\n"
             "    with open(args_file, 'w', encoding='utf-8') as fh:\n"
             "        fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
-            "print(json.dumps(" + repr(payload) + "))\n"
-            "sys.exit(" + str(exit_code) + ")\n",
+            "print(json.dumps(payload))\n"
+            "sys.exit(rc)\n",
             encoding="utf-8",
         )
         path.chmod(0o755)
@@ -468,6 +491,129 @@ class WrapperCoreContractTests(unittest.TestCase):
         self.assertIn("execute_result_rejected", log)
         self.assertIn("integrity_not_ok=corrupt", log)
         self.assertEqual(self.sb.backup_names(), names)
+
+    def test_preflight_analysis_failure_and_invalid_data_fail_closed(self):
+        names = ["session-db-20260101-000001", "session-db-20260101-000002", "session-db-20260101-000003"]
+        for idx, name in enumerate(names):
+            d = self.sb.backups / name
+            d.mkdir()
+            (d / "marker").write_text(name, encoding="utf-8")
+            os.utime(d, (time.time() - 100 + idx, time.time() - 100 + idx))
+        cases = [
+            ("analysis_failed", {"ok": False, "errors": [{"code": "stub_analysis_failure", "message": "forced"}]}, 2, 2),
+            ("analysis_invalid", {"ok": True, "mode": "dry-run", "candidates": [], "summary": {"totalSessions": 1}, "hardChecks": {}}, 0, 1),
+        ]
+        for label, payload, exit_code, expected_rc in cases:
+            with self.subTest(case=label):
+                args_file = self.sb.root / f"preflight_args_{label}.txt"
+                stub = self._stub_core({"ok": True}, preflight_payload=payload, preflight_exit=exit_code)
+                env = self.sb.env(min_bytes="1", pgrep_rc=1, core=stub, extra={"STUB_ARGS_FILE": args_file})
+                proc = self.sb.run(env)
+                self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
+                log = self.sb.log_text()
+                self.assertIn(label, log)
+                self.assertIn("execute_result_rejected", log)
+                args = args_file.read_text(encoding="utf-8").split()
+                self.assertIn("--dry-run", args)
+                self.assertNotIn("--execute", args)
+                self.assertNotIn("--backup-dir", args)
+                self.assertEqual(self.sb.backup_names(), names)
+                for name in names:
+                    self.assertEqual((self.sb.backups / name / "marker").read_text(encoding="utf-8"), name)
+
+    def test_zero_candidate_live_no_backup_and_keeps_all_old_backups(self):
+        root = Path(self.tmp.name) / "zero"
+        root.mkdir()
+        sb = Sandbox(root, self.old_ms)
+        build_isolated_state(sb.orca, self.old_ms, include_candidate=False)
+        names = ["session-db-20260101-000001", "session-db-20260101-000002", "session-db-20260101-000003"]
+        for idx, name in enumerate(names):
+            d = sb.backups / name
+            d.mkdir()
+            (d / "marker").write_text(name, encoding="utf-8")
+            os.utime(d, (time.time() - 100 + idx, time.time() - 100 + idx))
+        before_db = sha256(sb.db)
+        before_snapshot = sha256(sb.snapshot)
+        proc = sb.run(sb.env(min_bytes="1", pgrep_rc=1))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        log = sb.log_text()
+        self.assertIn("no_candidates", log)
+        self.assertIn("no backup created", log)
+        self.assertNotIn("execute_ok", log)
+        self.assertEqual(sb.backup_names(), names)
+        for name in names:
+            self.assertEqual((sb.backups / name / "marker").read_text(encoding="utf-8"), name)
+        self.assertEqual(sha256(sb.db), before_db)
+        self.assertEqual(sha256(sb.snapshot), before_snapshot)
+        self.assertFalse((sb.orca / "agent-session-domain.db-wal").exists())
+        self.assertFalse((sb.orca / "agent-session-domain.db-shm").exists())
+
+    def test_nonlogin_minimal_path_finds_user_node_and_preserves_order(self):
+        real_node = shutil.which("node") or str(Path.home() / ".local/lib/node/bin/node")
+        if not Path(real_node).is_file():
+            raise AssertionError("real node executable not found for minimal PATH regression")
+        real_node = str(Path(real_node).resolve())
+        for idx, rel in enumerate((".local/bin/node", ".local/lib/node/bin/node")):
+            with self.subTest(node_dir=rel):
+                root = Path(self.tmp.name) / f"f1-user-{idx}"
+                root.mkdir()
+                sb = Sandbox(root, self.old_ms)
+                build_isolated_state(sb.orca, self.old_ms)
+                node_link = sb.home / rel
+                node_link.parent.mkdir(parents=True)
+                node_link.symlink_to(real_node)
+                minbin = make_minimal_bin(sb.root)
+                env = sb.env(min_bytes="1", pgrep_rc=1)
+                stub_bin = env["PATH"].split(":", 1)[0]
+                env["PATH"] = f"{minbin}:{stub_bin}"
+                self.assertFalse((minbin / "node").exists())
+                proc = sb.run(env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                log = sb.log_text()
+                self.assertIn("preflight_ok", log)
+                self.assertIn("execute_ok", log)
+                conn = sqlite3.connect(sb.db)
+                try:
+                    self.assertEqual(conn.execute("SELECT count(*) FROM agent_session_records WHERE session_id='cand-session'").fetchone()[0], 0)
+                    self.assertEqual(conn.execute("SELECT count(*) FROM agent_session_records WHERE session_id='home-chat'").fetchone()[0], 1)
+                finally:
+                    conn.close()
+        root = Path(self.tmp.name) / "f1-order"
+        root.mkdir()
+        sb = Sandbox(root, self.old_ms)
+        build_isolated_state(sb.orca, self.old_ms)
+        node_link = sb.home / ".local/bin/node"
+        node_link.parent.mkdir(parents=True)
+        node_link.symlink_to(real_node)
+        early = sb.root / "early-node-bin"
+        early.mkdir()
+        marker = sb.root / "early-node-marker.txt"
+        shim = early / "node"
+        shim.write_text('#!/bin/bash\nprintf "%s\\n" "early" >> "$NODE_SHIM_LOG"\nexec "$NODE_REAL_NODE" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+        minbin = make_minimal_bin(sb.root)
+        env = sb.env(min_bytes="1", pgrep_rc=1, extra={"NODE_SHIM_LOG": marker, "NODE_REAL_NODE": real_node})
+        stub_bin = env["PATH"].split(":", 1)[0]
+        env["PATH"] = f"{early}:{minbin}:{stub_bin}"
+        proc = sb.run(env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("execute_ok", sb.log_text())
+        self.assertTrue(marker.exists(), "caller PATH node shim must win over appended user dirs")
+        self.assertIn("early", marker.read_text(encoding="utf-8"))
+        root = Path(self.tmp.name) / "f1-missing-node"
+        root.mkdir()
+        sb = Sandbox(root, self.old_ms)
+        build_isolated_state(sb.orca, self.old_ms)
+        minbin = make_minimal_bin(sb.root)
+        env = sb.env(min_bytes="1", pgrep_rc=1)
+        stub_bin = env["PATH"].split(":", 1)[0]
+        env["PATH"] = f"{minbin}:{stub_bin}"
+        proc = sb.run(env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        log = sb.log_text()
+        self.assertIn("analysis_failed", log)
+        self.assertNotIn("SKIP", log)
+        self.assertEqual(sb.backup_names(), [])
 
 
 if __name__ == "__main__":

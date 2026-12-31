@@ -3,6 +3,12 @@
 # Default mode is live; --dry-run runs the core read-only contract. Gates fail closed and exit 0.
 set -uo pipefail
 
+for node_dir in "$HOME/.local/bin" "$HOME/.local/lib/node/bin"; do
+  [ -d "$node_dir" ] || continue
+  case ":${PATH:-}:" in *":$node_dir:"*) ;; *) PATH="${PATH:+$PATH:}$node_dir" ;; esac
+done
+export PATH
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ORCA_ROOT="${ORCA_ROOT:-$HOME/.orca}"
 STATE_DIR="$ORCA_ROOT/state"
@@ -36,13 +42,10 @@ log() {
 skip() { log "SKIP" "$*"; exit 0; }
 
 if ! command -v flock >/dev/null 2>&1; then skip "flock_unavailable"; fi
-if ! { exec 9>>"$LOCK_FILE"; } 2>/dev/null; then skip "lock_open_failed: $LOCK_FILE"; fi
+{ exec 9>>"$LOCK_FILE"; } 2>/dev/null || skip "lock_open_failed: $LOCK_FILE"
 flock -n 9
 lock_rc=$?
-if [ "$lock_rc" -ne 0 ]; then
-  [ "$lock_rc" -eq 1 ] && skip "locked: $LOCK_FILE"
-  skip "lock_error: rc=$lock_rc"
-fi
+[ "$lock_rc" -eq 0 ] || { [ "$lock_rc" -eq 1 ] && skip "locked: $LOCK_FILE"; skip "lock_error: rc=$lock_rc"; }
 
 [ -f "$DB_FILE" ] || skip "db_missing: $DB_FILE"
 db_size="$(stat -c %s "$DB_FILE" 2>/dev/null)" || skip "db_stat_failed: $DB_FILE"
@@ -75,25 +78,21 @@ err_file="${out_file}.err"
 trap 'rm -f "$out_file" "$err_file"' EXIT
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  mode="dry"
-  new_backup=""
-  log "INFO" "start mode=dry-run db_bytes=$db_size $snapshot_status"
-  "$PYTHON_BIN" "$CORE" --dry-run --days 3 --bot-chats-json "$SNAPSHOT_FILE" --json --state-dir "$ORCA_ROOT" >"$out_file" 2>"$err_file"
+  phase="dry"; new_backup=""; log "INFO" "start mode=dry-run db_bytes=$db_size $snapshot_status"
 else
-  mode="live"
-  new_backup="$BACKUP_ROOT/session-db-$(date '+%Y%m%d-%H%M%S')"
+  phase="preflight"; new_backup="$BACKUP_ROOT/session-db-$(date '+%Y%m%d-%H%M%S')"
   log "INFO" "start mode=live db_bytes=$db_size $snapshot_status backup=$new_backup"
-  "$PYTHON_BIN" "$CORE" --execute --confirm-orcad-stopped --days 3 --bot-chats-json "$SNAPSHOT_FILE" --backup-dir "$new_backup" --json --state-dir "$ORCA_ROOT" >"$out_file" 2>"$err_file"
 fi
-core_rc=$?
 
-verdict="$("$PYTHON_BIN" - "$mode" "$core_rc" "$out_file" "$BACKUP_ROOT" "$new_backup" 2>/dev/null <<'PY'
+judge() {
+  "$PYTHON_BIN" - "$@" 2>/dev/null <<'PY'
 import json, os, shutil, sys
-mode, core_rc, out_path, backup_root, protected = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+phase, core_rc, out_path, backup_root, protected = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 prechecks = {"insufficient_space", "orcad_running", "backup_dir_exists", "missing_database",
              "bot_chats_unreadable", "bot_chats_ok_false", "bot_chats_malformed", "bot_chats_empty", "bot_chats_no_home"}
 try:
-    data = json.load(open(out_path, encoding="utf-8"))
+    with open(out_path, encoding="utf-8") as fh:
+        data = json.load(fh)
 except Exception as exc:
     print(f"invalid_json:{exc}")
     raise SystemExit(2)
@@ -104,13 +103,24 @@ if core_rc != 0 or not isinstance(data, dict) or data.get("ok") is not True:
     if core_rc != 0 and code in prechecks:
         print(f"core_precheck_failed rc={core_rc} code={code} errors={detail}")
         raise SystemExit(10)
-    label = "dry_run_failed" if mode == "dry" else "execute_failed"
+    label = {"dry": "dry_run_failed", "preflight": "analysis_failed", "execute": "execute_failed"}[phase]
     print(f"{label} rc={core_rc} code={code} errors={detail}")
     raise SystemExit(3)
-if mode == "dry":
+if phase == "dry":
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     print(f"dry_run_ok mode=dry-run candidates={summary.get('totalSessions')}")
     raise SystemExit(0)
+if phase == "preflight":
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    candidates, hard, total = data.get("candidates"), data.get("hardChecks"), summary.get("totalSessions")
+    valid = (data.get("mode") == "dry-run" and isinstance(candidates, list) and isinstance(hard, dict)
+             and type(total) is int and total == len(candidates) and all(v == 0 for v in hard.values())
+             and all(isinstance(c, dict) and isinstance(c.get("sessionId"), str) and c["sessionId"] for c in candidates))
+    if not valid:
+        print("analysis_invalid"); raise SystemExit(4)
+    if not candidates:
+        print("no_candidates mode=live analysis=ok; no backup created; existing backups untouched"); raise SystemExit(6)
+    print(f"preflight_ok mode=live candidates={total}"); raise SystemExit(0)
 execute = data.get("execute")
 if not isinstance(execute, dict):
     print("missing_execute")
@@ -119,7 +129,7 @@ integrity = execute.get("integrityCheckAfterVacuum")
 if integrity != "ok":
     note = str(execute.get("note") or "")
     if integrity is None and "no candidates" in note:
-        print("no_candidates note=" + note)
+        print("execute_ok no_candidates note=" + note + "; backups not cleaned")
         raise SystemExit(6)
     print("integrity_not_ok=" + str(integrity))
     raise SystemExit(5)
@@ -144,8 +154,17 @@ for _, name, path in entries:
 print("execute_ok integrity_ok deletedSessions=%s backupDir=%s backup_cleanup kept=%s removed=%s errors=%s" % (
     execute.get("deletedSessions"), execute.get("backupDir"), ",".join(sorted(kept)) or "-", ",".join(removed) or "-", ";".join(rm_errors) or "-"))
 PY
-)"
-verdict_rc=$?
+}
+
+"$PYTHON_BIN" "$CORE" --dry-run --days 3 --bot-chats-json "$SNAPSHOT_FILE" --json --state-dir "$ORCA_ROOT" >"$out_file" 2>"$err_file"
+core_rc=$?
+verdict="$(judge "$phase" "$core_rc" "$out_file" "$BACKUP_ROOT" "$new_backup")"; verdict_rc=$?
+if [ "$phase" = "preflight" ] && [ "$verdict_rc" -eq 0 ]; then
+  log "INFO" "$verdict"
+  "$PYTHON_BIN" "$CORE" --execute --confirm-orcad-stopped --days 3 --bot-chats-json "$SNAPSHOT_FILE" --backup-dir "$new_backup" --json --state-dir "$ORCA_ROOT" >"$out_file" 2>"$err_file"
+  core_rc=$?
+  verdict="$(judge execute "$core_rc" "$out_file" "$BACKUP_ROOT" "$new_backup")"; verdict_rc=$?
+fi
 
 if [ "$verdict_rc" -eq 10 ]; then
   case "$verdict" in
@@ -153,15 +172,11 @@ if [ "$verdict_rc" -eq 10 ]; then
     *) skip "core_precheck_failed: $verdict" ;;
   esac
 fi
-if [ "$verdict_rc" -eq 6 ]; then
-  log "INFO" "execute_ok $verdict; backups not cleaned"
+if [ "$verdict_rc" -eq 0 ] || [ "$verdict_rc" -eq 6 ]; then
+  log "INFO" "$verdict"
   exit 0
 fi
-if [ "$verdict_rc" -ne 0 ]; then
-  err_snippet="$(tr '\n' ' ' < "$err_file" 2>/dev/null | cut -c1-300)"
-  log "ERROR" "execute_result_rejected verdict_rc=$verdict_rc core_rc=$core_rc detail=${verdict:-unknown} stderr=$err_snippet; backups not cleaned"
-  [ "$core_rc" -ne 0 ] && exit "$core_rc"
-  exit 1
-fi
-log "INFO" "$verdict"
-exit 0
+err_snippet="$(tr '\n' ' ' < "$err_file" 2>/dev/null | cut -c1-300)"
+log "ERROR" "execute_result_rejected verdict_rc=$verdict_rc core_rc=$core_rc detail=${verdict:-unknown} stderr=$err_snippet; backups not cleaned"
+[ "$core_rc" -ne 0 ] && exit "$core_rc"
+exit 1
