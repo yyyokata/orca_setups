@@ -5,8 +5,9 @@ Injects additionalContext:
   - Home Chat (compacts >= 1 or .jsonl >= 4MB): gentle reminder to finish the current
     turn and answer Owner normally; never run `orca bot new-chat` in the same turn as
     an Owner reply (idle >= 15m cron auto-rollover handles it safely, showing last 3 lines).
-  - Sub-chat / Worker (compacts >= 2 or .jsonl >= 5MB): role-specific convergence directive
-    with an isolated handoff card written directly; Repo Worker converges to a fresh Worker.
+  - Sub-chat / Worker (compacts >= 2 or .jsonl >= 5MB; Bot sub-chat also >= 80 assistant calls):
+    role-specific convergence directive with an isolated handoff card written directly;
+    Repo Worker converges to a fresh Worker.
   - Otherwise on SessionStart(compact): lightweight compact pointer to the .jsonl path.
 
 Pure Python stdlib, fail-open (exit 0 with `{}`).
@@ -33,6 +34,13 @@ except ValueError:
     pass
 HOME_COMPACT_MIN = 1
 WORKER_COMPACT_MIN = 2
+SUBCHAT_CALLS_MIN = 80
+try:
+    _calls_min = int(os.environ.get("ORCA_SUBCHAT_CALLS_MIN") or SUBCHAT_CALLS_MIN)
+    if _calls_min > 0:
+        SUBCHAT_CALLS_MIN = _calls_min
+except ValueError:
+    pass
 WORKER_CARD_DIR = "/tmp/claude-out"
 HOME_TAIL_MARKER = "<!-- home-tail-carryover -->"
 HANDOFF_SCRIPT = "~/.orca/bots/shared-rules/extract_handoff_card.py"
@@ -472,44 +480,63 @@ def _ensure_subchat_card(bot_dir: str, transcript_path: str, event: str) -> str:
     return card_path
 
 
-def _transcript_stats(transcript_path: str, *, skip_scan_above: int | None = None) -> tuple[int, int]:
-    """Return (size_bytes, compact_count) using lightweight /tmp stat cache to avoid hot-path rescans."""
+def _transcript_stats(transcript_path: str, *, skip_scan_above: int | None = None) -> tuple[int, int, int]:
+    """Return (size_bytes, compact_count, assistant_calls) using a lightweight stat cache to avoid hot-path rescans."""
     if not transcript_path or not os.path.isfile(transcript_path):
-        return 0, 0
+        return 0, 0, 0
     try:
         st = os.stat(transcript_path)
     except OSError:
-        return 0, 0
+        return 0, 0, 0
     size_bytes = st.st_size
-    cache_dir = "/tmp/claude-out"
+    cache_dir = WORKER_CARD_DIR
     key = re.sub(r"[^a-zA-Z0-9_-]", "", os.path.basename(transcript_path))[:48] or "x"
     cache_path = os.path.join(cache_dir, f".pcp_compact_{key}.json")
     try:
         with open(cache_path, encoding="utf-8") as cf:
             c = json.load(cf)
-        if c.get("p") == transcript_path and c.get("sz") == size_bytes and c.get("mt") == st.st_mtime_ns:
-            return size_bytes, int(c.get("n") or 0)
+        if c.get("p") == transcript_path and c.get("sz") == size_bytes and c.get("mt") == st.st_mtime_ns and "c" in c:
+            return size_bytes, int(c.get("n") or 0), int(c.get("c") or 0)
     except Exception:
         pass
     if skip_scan_above is not None and size_bytes >= skip_scan_above:
-        return size_bytes, 0
+        return size_bytes, 0, 0
     compacts = 0
+    calls = 0
     try:
+        seen_ids: set = set()
+        no_id = 0
         with open(transcript_path, "rb") as fh:
             for line in fh:
-                if COMPACT_NEEDLE in line and b'"subtype"' in line:
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    if isinstance(obj, dict) and obj.get("subtype") == "compact_boundary":
-                        compacts += 1
+                wants_compact = COMPACT_NEEDLE in line and b'"subtype"' in line
+                wants_call = b'"assistant"' in line and b'"type"' in line
+                if not (wants_compact or wants_call):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if wants_compact and obj.get("subtype") == "compact_boundary":
+                    compacts += 1
+                if obj.get("type") == "assistant":
+                    msg = obj.get("message")
+                    mid = msg.get("id") if isinstance(msg, dict) else None
+                    if mid:
+                        try:
+                            seen_ids.add(mid)
+                        except TypeError:
+                            no_id += 1
+                    else:
+                        no_id += 1
+        calls = len(seen_ids) + no_id
         os.makedirs(cache_dir, exist_ok=True)
         with open(cache_path, "w", encoding="utf-8") as cf:
-            json.dump({"p": transcript_path, "sz": size_bytes, "mt": st.st_mtime_ns, "n": compacts}, cf)
+            json.dump({"p": transcript_path, "sz": size_bytes, "mt": st.st_mtime_ns, "n": compacts, "c": calls}, cf)
     except OSError:
         pass
-    return size_bytes, compacts
+    return size_bytes, compacts, calls
 
 
 def _build_message(
@@ -519,6 +546,7 @@ def _build_message(
     transcript_path: str,
     size_bytes: int,
     compacts: int,
+    calls: int = 0,
     is_compact_start: bool = False,
     bot_dir: str = "",
 ) -> tuple[str | None, str]:
@@ -540,15 +568,18 @@ def _build_message(
             return msg, f"home_soft:{size_mb:.1f}MB:c{effective_compacts}"
 
     limit_bytes = WORKER_SIZE_BYTES
-    if (not is_home) and (effective_compacts >= WORKER_COMPACT_MIN or size_bytes >= limit_bytes):
+    calls_trigger = bool(bot_dir) and not is_home and calls >= SUBCHAT_CALLS_MIN
+    if (not is_home) and (effective_compacts >= WORKER_COMPACT_MIN or size_bytes >= limit_bytes or calls_trigger):
         card_path = _ensure_subchat_card(bot_dir, transcript_path, event)
         limit_mb = limit_bytes / (1024.0 * 1024.0)
         if bot_dir:
+            heavy = calls >= 2 * SUBCHAT_CALLS_MIN or size_bytes >= 2 * limit_bytes
+            suggest = "强烈建议新开子对话衔接" if heavy else "建议新开子对话衔接"
             msg = (
-                f"⚠️ [子对话轻量换新指令] 当前 Bot 子对话上下文已达换新阈值（{size_mb:.2f}MB / 压缩 {effective_compacts} 次，阈值 >={limit_mb:g}MB 或 >={WORKER_COMPACT_MIN} 次压缩）。交接卡已落盘：`{card_path}`。请严格遵守 3 条硬规则：\n"
+                f"⚠️ [子对话轻量换新指令] 当前 Bot 子对话上下文已达换新阈值（{size_mb:.2f}MB / 压缩 {effective_compacts} 次 / 实测 {calls} 轮，阈值 >={limit_mb:g}MB 或 >={WORKER_COMPACT_MIN} 次压缩或 >={SUBCHAT_CALLS_MIN} 轮）。交接卡已落盘：`{card_path}`。请严格遵守 3 条硬规则：\n"
                 f"1. 先执行 `orca bot item comment <n> --file {card_path}`，固化卡片与 Scratch 路径（如存在）。\n"
                 "2. **入站先销再交割 + 两步握手防 `open_bot_requests` 锁死**：先执行 `orca orchestration reply --id <msg>` 销账全部入站请求；若为 Bot 自主子对话向自己发 `--chat new --type handoff` 接力，须在 handoff 正文首行要求新会话先 `orca orchestration reply --id <msg>` 销账再续做，旧会话本轮不自关（待接棒回执后再静默关闭）；仅当无活跃 Worker 且无绑定该 `chat_id` 的启用中 `--once` wait/automation 时才可自关。\n"
-                f"3. **Owner 参与子对话**：严禁自关，答完后在文末附 1 行轻提示：`本子对话已达 {size_mb:.2f} MB / {effective_compacts} 次压缩，交接卡已落盘 {card_path}，建议新开子对话衔接`。"
+                f"3. **Owner 参与子对话**：严禁自关，答完后在文末附 1 行轻提示：`本子对话已达 {size_mb:.2f} MB / {effective_compacts} 次压缩，交接卡已落盘 {card_path}，{suggest}`。"
             )
         else:
             msg = (
@@ -557,7 +588,7 @@ def _build_message(
             )
         if event == "SessionStart" and transcript_path:
             msg = f"[post_compact_pointer] Compaction #{effective_compacts} (`{transcript_path}`).\n" + msg
-        return msg, f"worker_converge:{size_mb:.1f}MB:c{effective_compacts}"
+        return msg, f"worker_converge:{size_mb:.1f}MB:c{effective_compacts}:m{calls}"
 
     if event == "SessionStart":
         if compacts == 0 and not is_compact_start:
@@ -769,7 +800,7 @@ def main() -> int:
         if not is_home:
             _, bot_dir, _ = _session_identity()
         skip_above = (0 if is_compact_start else HOME_SIZE_BYTES) if is_home else (WORKER_SIZE_BYTES if event == "UserPromptSubmit" else None)
-        size_bytes, compacts = _transcript_stats(transcript_path, skip_scan_above=skip_above)
+        size_bytes, compacts, calls = _transcript_stats(transcript_path, skip_scan_above=skip_above)
 
         msg, detail = _build_message(
             event=event,
@@ -777,6 +808,7 @@ def main() -> int:
             transcript_path=transcript_path,
             size_bytes=size_bytes,
             compacts=compacts,
+            calls=calls,
             is_compact_start=is_compact_start,
             bot_dir=bot_dir,
         )

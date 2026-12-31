@@ -288,3 +288,362 @@ test('Item371 read stats preserve re-read, guard and new-window semantics', () =
   assert.equal(out.byRole[role].total, 15);
   assert.deepEqual(out.byRole[role].categories, out.categories);
 });
+
+test('classifyRole strips post-approval delivery pseudo-rework from A2', () => {
+  const cases = [
+    [
+      'strong-review-cleared-push-original-draft',
+      '强审清零：推原Draft分支并核验同SHA实跑产物',
+      '[scope:small][action:A2] R2独立A4已清零：verdict.json，p0=0,p1=0,blocking=false。进入授权交付段，不再改代码或为P2/P3返审。固定已过审HEAD cc171d212902841e3955593c7cb2e0a3a6879216，先确认工作区/远端仍符合预期。',
+      { isFollowUp: true },
+    ],
+    [
+      'stage1-strong-review-cleared-exact-lease-push',
+      '[scope:medium] Stage1 强审清零：精确 lease 推 17e07 并闭环原生 CI，Stage2 仍待审',
+      'Stage1 d652f5588ab4981c82fbaf291b207fe7738cf18e..17e07ff0ed452471c0fe8658cf7ad9a58d47eed2 独立审查 verdict 位于 ~/.orca/chat-scratch/dcb26a084fb1e278d06bd345a9fc98c7/review-stage1-17e07-r1/verdict.json，p0=0、p1=0、blocking=false。现明确放行仅 Stage1 既有分支：确认可恢复备份后精确 lease 推送并闭环原生 CI。',
+      { isFollowUp: true },
+    ],
+    [
+      'r4-approved-exact-lease-push-new-sha-relink-ci-with-hasR2',
+      '[scope:medium][action:A2] R4过审：精确lease推新SHA并重挂CI',
+      '特批 R4 独立复审通过（overload-r193-review-native-gate-r4/verdict.json），0P0/0P1/blocking=false，批准唯一新HEAD6332dfd46cc9614075f7db8fd0a1764061cfb444。执行获授权交付段：精确lease推新SHA并重挂原生CI。',
+      { isFollowUp: true },
+    ],
+    [
+      'issue25-cleared-push-branch-draft-mr-ci',
+      'Issue #25 P1：强审清零后推个人分支建 Draft MR 并挂原生 CI 观察',
+      '[scope:small][action:A2] Issue #25 P1：R2 独立强审清零，续原 Worker 打包交付推分支 + Draft MR + 原生 CI 0-Token 观察。执行事项 409，Planner主事项 316。工作区 project-a-issue25-p1-ci；个人分支 NaN/feat/sandbox-e2e-ci；获审 HEAD 固定。',
+      { isFollowUp: true },
+    ],
+    [
+      'independent-review-cleared-exact-push-ci-delivery',
+      '[scope:small][action:A2] 独立审查清零后精确推送与同 SHA CI 交付',
+      '已实读独立frontier-model-high主报告及verdict.json，固定6adad3ff22bbf10fc1b84f2e77fde906361d024a，P0=0/P1=0/blocking=false。本轮不再续审、不改码。执行交付段：保存备份并精确推送同 SHA 原生 CI 交付。',
+      { isFollowUp: true },
+    ],
+    [
+      'issue35-approved-push-draft-mr-ci-delivery',
+      'Issue 35 过审后推送 Draft MR 与原生 CI 交付',
+      '[scope:small][action:A2] Issue 35 过审后推送 Draft MR 并完成原生 CI 交付，保持 Draft 不转 Ready。',
+      { isFollowUp: true },
+    ],
+    [
+      'q2-review-passed-push-original-draft',
+      'Q2复核通过：推原Draft并完成新SHA平台实核',
+      'Q2 复核通过，全部 P1 清零。推原 Draft 并完成新 SHA 平台实核。',
+      { isFollowUp: true },
+    ],
+    [
+      'pure-format-authorized-direct-push-ci',
+      '[scope:medium][action:A2] 纯格式已授权直接推送并重挂原生CI',
+      'Planner明确授权：纯clang-format机械提交，免第5轮独立审查，直接推个人分支更新既有Draft/触发新SHA原生CI/重挂ci_watch。',
+      { isFollowUp: true },
+    ],
+    [
+      'item420-desensitized-sync-and-push',
+      'Item 420 续跑：接入 sync.config.local.json transform 脱敏同步并推 orca_setups dev',
+      '选方案 (a) 复用既有脱敏同步流水线（不改任何已过审生产/测试源码）：新增条目后脱敏同步并推 orca_setups dev。',
+      { isFollowUp: true },
+    ],
+    [
+      'post-approval-retry-not-rework',
+      '强审清零：推原Draft分支并核验同SHA实跑产物',
+      '[scope:small][action:A2] R2独立A4已清零，进入授权交付段，固定已过审HEAD，推原Draft并核验同SHA实跑产物。',
+      { isRetry: true },
+    ],
+    [
+      'ctx_809ca0fa755c-strong-review-passed-push',
+      '[scope:medium][action:A2] 强审通过：推送两单固定SHA并登记原生CI',
+      '[scope:medium][action:A2] 进入已授权交付段，不增加新的修改。独立强审通过：p0=0,p1=0,blocking=false。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_d07ae5275ed8-cas-hotfix-dev-incremental-push',
+      'Item 374 Phase 1 G3 SQLite 热修：仅 cron CAS 更新 + orca_setups dev 增量推送',
+      '# [action:A2][release] Item 374 Phase 1 G3 SQLite 热修仅 cron CAS 更新 + orca_setups origin/dev 推送',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_d5c43419dad1-pkg1-readonly-delivery',
+      '[scope:medium][action:A2] Pkg1截止核验与真实下载交割',
+      '只读核验 Pkg1 截止状态并完成真实下载交割，不写代码。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_4ec1a5268fd2-pkg2-readonly-delivery',
+      '[scope:medium][action:A2] Pkg2截止核验与真实下载交割',
+      '只读核验 Pkg2 截止状态并完成真实下载交割，不写代码。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_a7aed414e414-double-branch-readonly-delivery',
+      '[scope:small] [action:A2] 双分支当前SHA终态只读交割',
+      '双分支当前 SHA 终态只读交割，不修改代码。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_3c69f07e80cc-pkg3-readonly-delivery',
+      '[scope:medium][action:A2] 09:00新Pkg3成功后的真实下载交割',
+      '新 Pkg3 成功后的真实下载交割，只读核验。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_21c606b12af3-double-pilot-readonly-delivery',
+      '[scope:small] 双 Pilot 终态齐备只读最终交割',
+      '# [scope:small] [action:A2] Pilot 双分支真实 CI 终态只读最终交割',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_396f20ccdb3b-frozen-packages-recoverable-delivery',
+      '[review:none][action:A2] 方案A已定：冻结8eeb三包并准备可恢复清理交割',
+      '冻结 8eeb 三包并准备可恢复清理交割。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_ba55f0b6e957-mst-ci-notice-final-delivery',
+      '[review:none] MST 最后 CI 通知已到：单次终态与线程最终交割',
+      '[scope:small][action:A2] MST 最后 CI 通知已到，完成单次终态与线程最终交割。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_eaa5f349f6d2-ci-green-readonly-delivery',
+      'Issue #25 P1：CI 全绿后只读终验日志并交割，保持 Draft',
+      '[scope:small][action:A2] CI 全绿后只读终验日志并交割，保持 Draft，不写代码、不推新 SHA。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_05926f548697-ci-green-readonly-final-delivery',
+      '[scope:small][action:A2] CI终态已绿 只读最终交割核验',
+      '请单轮仅只读最终交割核验，不代码修改。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_bb1ccac1bd28-operational-delivery-followup',
+      '继续完成 Item 391 剩余 Step3-5（dev 补测推送 + crontab 2h + 线上 dry-run 核验）',
+      '并发会话已完成脚本修复并推至 origin/dev；请接续完成剩余 Step3-5 的 dev 推送、crontab 与线上 dry-run 核验。',
+      { isFollowUp: true },
+    ],
+    [
+      'delivery-title-ignores-spec-template-pollution',
+      '[scope:small][action:A2] Pkg1截止核验与真实下载交割',
+      '历史模板：曾返工修复失败，未推送；本单仅只读交割。',
+      { isFollowUp: true },
+    ],
+  ];
+  for (const [name, title, spec, extra] of cases) {
+    const c = makeDispatchCtx(`s-${name}`, title, spec, extra);
+    assert.equal(classifyRole(c.s, null, c.ctx), 'Worker:A2编码首轮', `${name}: ${title}`);
+  }
+});
+
+test('classifyRole treats first-round A2 as normal coding unless explicit rework words', () => {
+  const normalCases = [
+    [
+      'readability-grouping-rectification',
+      '定时播报可读性：聚合表格、去噪保底与归类整改',
+      '# [scope:medium][action:A2] 定时播报可读性整改：隔离编码与验收\n来源Utility msg_713a63b634fb，承接PlannerItem367及UtilityItem378/385。Lead执行事项386。本轮是新的限定整改，旧播报实现/审查供历史参考，不能覆盖别的活跃worktree。',
+    ],
+    [
+      'workspace-cleanup-convergence',
+      '[scope:medium][action:A2] 工作区清理无损收敛与真实烟测',
+      '[scope:medium][action:A2] 左侧栏工作区清理规则治本：重复顶层 Repo 隐藏、TTL 收紧、无损移除\n交付给Lead，在新建 orca_setups dev 隔离 worktree 内单轮完成编码、精简测试和 commit。',
+    ],
+    [
+      'a1-prompt-convergence',
+      '[scope:small] A1 提示词收敛：隔离实现、真实大包 A/B 与强审交割',
+      '# [scope:small][action:A2] Item436/437 A1 提示词收敛、隔离实现与真实大包 A/B\n你负责一轮内完成最小编码、既有测试补最小断言、真实离线 A/B、提交及提起独立强审，不能自审放行。',
+    ],
+    [
+      'project-a-ci-m1-implementation-delivery',
+      'project-a 原生 CI 审查机制 M1 实现与 Draft 交割',
+      '[scope:small][action:A2][tier:T2|m:fast-model-max] 接续 project-a Draft MR !144 定向精简与切片缺陷修复。你是原作者因六次压缩主动强收敛交割后的全新编码 Worker。你继续负责 Issue #38 和原分支 NaN/feat/ci-review-m1 / Draft MR !144 直至交割。',
+    ],
+    [
+      'rectify-a-part1-cas-atomic-deploy',
+      '[scope:small][action:A2] Item 329 整改A Part1：CAS 原子上线 cron_daily_stage1 & cron_canary_gate',
+      '[scope:small][action:A2] 整改A Part 1（Item 329 + Cron 发信修复）：仅 CAS 原子上线 cron_daily_stage1.py & cron_canary_gate.py + 线上烟测 + 同步 orca_setups dev\n只部署以下 2 个文件（均来自Lead过审 HEAD 222616025eb4530b9ee3922504a8a81ea3cf7a17）。',
+    ],
+    [
+      'rectify-a-part2-cas-atomic-coinstall',
+      '[scope:small][action:A2] 整改A Part2：CAS 原子同装 daily_topdown_report + lib + 线上烟测',
+      '[scope:small][action:A2] 整改A Part 2：CAS 原子同装 daily_topdown_report.mjs + daily_topdown_report_lib.mjs + 线上端到端烟测 + 同步 orca_setups dev',
+    ],
+    [
+      'rectify-b-part1-cas-atomic-deploy',
+      '[scope:small][action:A2] 整改B Part1（Item322+296）：CAS 原子上线 pre_bash_guard + 隔离烟测',
+      '[scope:small][action:A2] 整改B Part 1（Item 322 + Item 296 manual_poll）：仅 CAS 原子上线 pre_bash_guard.py + 线上隔离烟测 + 同步 orca_setups dev',
+    ],
+    [
+      'rectify-b-part2-cas-atomic-deploy',
+      '[scope:small][action:A2] 整改B Part2（Item296+366）：CAS 原子上线 post_compact_pointer + 隔离烟测',
+      '[scope:small][action:A2] 整改B Part 2（Item 296 + Item 366 保全）：仅 CAS 原子上线 post_compact_pointer.py + 隔离烟测 + 同步 orca_setups dev',
+    ],
+    [
+      'generic-fill-and-clear-first-round',
+      '[scope:small][action:A2] 证据补齐与门禁清零',
+      '补齐遗漏证据并清零门禁告警，完成交付。',
+    ],
+  ];
+  for (const [name, title, spec] of normalCases) {
+    const c = makeDispatchCtx(`s-${name}`, title, spec);
+    assert.equal(classifyRole(c.s, null, c.ctx), 'Worker:A2编码首轮', `${name}: ${title}`);
+  }
+
+  const explicitReworkCases = [
+    ['explicit-rework', '[scope:small][action:A2] 返工：按审阅意见修复唯一P1', '返工处理审阅意见。'],
+    ['explicit-continue-repair', '[scope:small][action:A2] 续修：处理剩余P1', '续修剩余P1并回归。'],
+    ['explicit-review-fix', '[scope:small][action:A2] 修复审阅：核销P1', '修复审阅遗留问题。'],
+    ['explicit-xu-p0', '[scope:small][action:A2] 修 P0 空指针回归', '修 P0 问题。'],
+    ['explicit-english-rework', '[scope:small][action:A2] Rework P0 thread regression', 'Rework the P0 review thread.'],
+    ['explicit-english-fix-p1', '[scope:small][action:A2] fix P1 in parser', 'fix P1 defect.'],
+    ['explicit-second-edit', '[scope:small][action:A2] 二改处理', '二改收敛。'],
+    ['explicit-supplement-edit', '[scope:small][action:A2] 补改细节核对', '补改细节。'],
+    ['explicit-a4-verdict-first-round', '[scope:small][action:A2] 按A4裁决修复剩余P1', '按A4裁决修复并回归。'],
+    ['r4-hasR2-without-approval-delivery', '[scope:medium][action:A2] R4复审：按A4终裁整改2项P1', 'R4复审后按A4终裁整改。'],
+  ];
+  for (const [name, title, spec] of explicitReworkCases) {
+    const c = makeDispatchCtx(`s-${name}`, title, spec);
+    assert.equal(classifyRole(c.s, null, c.ctx), 'Worker:A2返工', `${name}: ${title}`);
+  }
+});
+
+test('classifyRole preserves real A2 rework, follow-ups and retries', () => {
+  const cases = [
+    [
+      'r2-a4-verdict-rectify-6-p1',
+      '[scope:medium][action:A2] R2按A4终裁整改6项P1，禁止P2/P3续修',
+      'R1 A4终裁 verdict.json：0P0/6introduced P1，blocking=true。复用同一隔离仓与上下文，当前HEAD 90473bd0357f0584c8e6373ef449918ccfca9e6a。请先读完整裁决，严格只修6项P1。',
+      { isFollowUp: true },
+    ],
+    [
+      'item366-a4-verdict-fix-unique-p1',
+      '[scope:small][action:A2] Item 366 按A4裁决修复唯一P1与原地回归',
+      '[scope:small][action:A2] 按A4裁决原地修复唯一P1并回归。',
+      { isFollowUp: true },
+    ],
+    [
+      'reject-bloat-slim-down',
+      '[scope:small][action:A2] 提审门禁REJECT_BLOAT：按原极简Spec重收口',
+      '同HEAD端到端烟测已通过，但review_launch.py首审硬门禁REJECT_BLOAT未启动审查。按原Spec极简复用现有底座、零新增脚本退回原地重收口。',
+      { isFollowUp: true },
+    ],
+    [
+      'precommit-failure-diagnose-fix',
+      '[scope:medium][action:A2] 原生Pre-commit失败：精准日志核因与处置',
+      'ci_watch报告MR14177的一项必过失败：[Pipeline] Pre-commit Check。继续原作者，先原生取该check失败日志核因并处置。',
+      { isFollowUp: true },
+    ],
+    [
+      'immediate-template-failure-fix',
+      '[scope:small][action:A2] 立即排查并修复同 SHA 模板原生失败',
+      'ci_watch终态通知：固定6adad3ff的Required MR template fields失败。立即原生查check失败日志，核精确MR SHA及最新描述snapshot并修复。',
+      { isFollowUp: true },
+    ],
+    [
+      'approved-word-but-explicit-rework-excluded',
+      '强审清零后推送Draft并排查并修复模板CI失败',
+      '强审清零后推送 Draft，但模板 CI 失败需排查并修复模板问题。',
+      { isFollowUp: true },
+    ],
+    [
+      'post-approval-word-with-explicit-rework-word',
+      '强审清零：推原Draft，返工修复审阅P1',
+      '强审清零后推原Draft，同时返工修复审阅P1。',
+      { isFollowUp: true },
+    ],
+    [
+      'post-approval-word-with-fix-p1',
+      'R4过审：精确lease推新SHA并重挂CI，修P1后交付',
+      'R4过审后精确lease推新SHA并重挂CI，修P1后交付。',
+      { isFollowUp: true },
+    ],
+    [
+      'post-approval-word-with-rework',
+      '独立审查清零后推送Draft，rework修复',
+      '独立审查清零后推送Draft，rework修复后交付。',
+      { isFollowUp: true },
+    ],
+    [
+      'm1-last-round-rectify',
+      'M1 最后一轮整改：收敛词法作用域与明确引用消费',
+      '继续Item431，只修a4-verification.md确认的剩余P1，不修5项P2，不自审、不推送。按强审既定最小方向收敛。',
+      { isFollowUp: true },
+    ],
+    [
+      'fix-a4-confirmed-probe-p1',
+      '修复A4确认的唯一事件探针P1',
+      '[scope:small][action:A2] A4已确认本轮唯一P1。仅修ci_review.yaml事件值准入：恢复允许输出值的完整变量名封闭白名单。',
+      { isFollowUp: true },
+    ],
+    [
+      'issue25-fix-two-p1-in-place',
+      'Issue #25 P1：按已核准 Spec 原地修两项 P1 并实测回收',
+      '[scope:small][action:A2] Issue #25 P1：Planner已核准最小 Spec 修订，续原 Worker 原地整改 R1 两项 CONFIRMED/P1，再交Lead增量强审；本轮仍不 push、不建 MR。',
+      { isFollowUp: true },
+    ],
+    [
+      'retry-real-rework',
+      '[scope:small][action:A2] 按A4终裁整改6项P1并原地回归',
+      'R2终裁整改6项P1并原地回归。',
+      { isRetry: true },
+    ],
+    [
+      'ctx_c81174213ade-precommit-failure-check-format-closure',
+      '[scope:medium][action:A2] aac4 Pre-commit失败定点核查与纯格式收尾',
+      '[scope:medium][action:A2] aac4 Pre-commit终态失败定点核查与纯格式收尾',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_95fa1fdb7983-withdraw-out-of-scope-doc-change-before-review',
+      '[scope:small][action:A2] 提审前仅撤回超范围文档改动',
+      '仅撤回这 3 行文档改动并 amend 本地未推送候选，不扩修。',
+      { isFollowUp: true },
+    ],
+    [
+      'ctx_2fe0ab9e51da-test-fix-no-push-before-review',
+      '[scope:small][action:A2] Nodus既有测试修复窄取：独立审查前不推送',
+      '只修测试文件；独立审查前不推送。',
+      { isFollowUp: true },
+    ],
+    [
+      'negative-no-push-only-readonly-followup',
+      '[scope:small][action:A2] 只读核查，独立审查前不推送',
+      '[scope:small][action:A2] 不推送、不部署，仅只读核查。',
+      { isFollowUp: true },
+    ],
+    [
+      'negative-not-yet-pushed-readonly-followup',
+      '[scope:small][action:A2] 独立审查前未推送，仅只读核查',
+      '[scope:small][action:A2] 尚未推送，仅只读核查。',
+      { isFollowUp: true },
+    ],
+    [
+      'negative-forbid-push-with-strong-review-word',
+      '强审通过：严禁推送，仅只读核验',
+      '[scope:small][action:A2] 强审通过，但本轮严禁推送，仅只读核验。',
+      { isFollowUp: true },
+    ],
+    [
+      'negative-no-push-with-strong-review-word',
+      '强审通过：仅只读核验，不推送',
+      '[scope:small][action:A2] 强审通过，但本轮不推送，仅只读核验。',
+      { isFollowUp: true },
+    ],
+    [
+      'strong-review-passed-failure-check-still-rework',
+      '强审通过后推送失败定点核查',
+      '[scope:small][action:A2] 推送后 CI 失败，需定点核查与处置。',
+      { isFollowUp: true },
+    ],
+    [
+      'strong-review-passed-explicit-repair-still-rework',
+      '强审通过后推送并修复回归',
+      '[scope:small][action:A2] 推送后修复回归缺陷。',
+      { isFollowUp: true },
+    ],
+  ];
+  for (const [name, title, spec, extra] of cases) {
+    const c = makeDispatchCtx(`s-${name}`, title, spec, extra);
+    assert.equal(classifyRole(c.s, null, c.ctx), 'Worker:A2返工', `${name}: ${title}`);
+  }
+});

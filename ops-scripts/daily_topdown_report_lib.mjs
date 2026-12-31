@@ -40,6 +40,23 @@ export function isBenchSkillName(name) {
   return Boolean(n) && BENCH_SKILL_RE.test(n);
 }
 
+const POST_APPROVAL_WORD_RE = /强审(?:清零|通过)|独立审查清零|过审|复核通过|已审过|已授权|授权推送/;
+const POST_APPROVAL_ACT_RE = /推|push|mr|ci|部署|上线|交付|合入|merge/i;
+const POST_APPROVAL_EXACT_RE = /精确\s*(?:lease\s*)?推|推原\s*draft|推送\s*draft|cas\s*原子(?:上线|同装|部署)|原子上线|脱敏同步并推/i;
+const POST_APPROVAL_REWORK_RE = /返工|续修|修复|修\s*p[01]|rework|fix\s*p[01]|二改|补改|排查|失败/i;
+const FIRST_ROUND_REWORK_RE = /返工|续修|修复审阅|修\s*p[01]|rework|fix\s*p[01]|二改|补改|按\s*a[34]\s*(?:终裁|裁决|确认)/i;
+const FOLLOWUP_DELIVERY_ACT_RE = /授权推送|推送|建\s*mr|创建\s*mr|合入|部署|上线|交割|\bpush\b|\bmerge\b/i;
+const NEGATED_ACTION_PREFIX_RE = /(?:无需|不需要|不用|不得|不可|不要|不能|不建|未建|不创建|未创建|禁止|严禁|暂停|停止|取消|暂缓|暂不|不再|尚未|没有|未|不|勿|别|无)\s*$/;
+const FOLLOWUP_DELIVERY_BLOCK_RE = /返工|续修|修复|修\s*p[01]|整改|清零|rework|fix\s*p[01]|二改|补改|排查|失败/i;
+function hasUnnegatedAction(title, re) {
+  const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+  for (const m of title.matchAll(g)) {
+    const before = title.slice(Math.max(0, m.index - 12), m.index);
+    if (!NEGATED_ACTION_PREFIX_RE.test(before)) return true;
+  }
+  return false;
+}
+
 export function classifyRole(s, dmOverride = null, ctx = {}) {
   const {
     homes = new Set(), parents = new Map(), dispatchMeta = new Map(),
@@ -63,6 +80,7 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
   const dmSpec = stripReviewScope(dm?.specHead);
   const tagSrc = `${dmTitle} ${dmSpec}`;
   const clean = stripReviewScope((dm?.title || dm?.specHead) ? `${dm?.title || ''} ${dm?.specHead || ''}` : (s.label || ''));
+  const titleForRework = (dmTitle && dmTitle.trim() && dmTitle.trim() !== 'new messages') ? dmTitle : clean;
   const fullSourceRaw = `${dm?.title || ''}\n${dm?.specFull || dm?.specHead || ''}`;
   const taskFormRaw = `${dm?.title || ''}\n${dm?.specHead || ''}`;
   const hasHwTarget = HW_TARGET_RE.test(fullSourceRaw);
@@ -97,8 +115,16 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
     }
   }
   const isReviewNone = /\breview:none\b/i.test(rawTagSrc);
-  const isPostApprovalFollowUp = Boolean(dm?.isFollowUp) && /授权推送|推送|建\s*mr|创建\s*mr|合入|部署|上线|收尾|交割|\bpush\b|\bmerge\b/.test(tagSrc) && !/返工|修复|修p[01]|整改|清零|rework/.test(tagSrc);
-  const isRework = Boolean((dm?.isFollowUp && !isPostApprovalFollowUp) || dm?.isRetry) || /返工|续修|修复审阅|修p0|修p1|rework|fix\s*p[01]|二改|补改|补齐|整改|清零|收敛/.test(clean);
+  const postApprovalTitle = (POST_APPROVAL_WORD_RE.test(titleForRework) && hasUnnegatedAction(titleForRework, POST_APPROVAL_ACT_RE))
+    || hasUnnegatedAction(titleForRework, POST_APPROVAL_EXACT_RE);
+  const deliveryFollowUp = Boolean(dm?.isFollowUp) && hasUnnegatedAction(titleForRework, FOLLOWUP_DELIVERY_ACT_RE)
+    && !FOLLOWUP_DELIVERY_BLOCK_RE.test(titleForRework);
+  const isPostApprovalFollowUp = (postApprovalTitle || deliveryFollowUp) && !POST_APPROVAL_REWORK_RE.test(titleForRework);
+  const isRework = (dm?.isFollowUp || dm?.isRetry)
+    ? !isPostApprovalFollowUp
+    : FIRST_ROUND_REWORK_RE.test(titleForRework);
+  const legacyPostApproval = Boolean(dm?.isFollowUp) && /授权推送|推送|建\s*mr|创建\s*mr|合入|部署|上线|收尾|交割|\bpush\b|\bmerge\b/.test(tagSrc) && !/返工|修复|修p[01]|整改|清零|rework/.test(tagSrc);
+  const legacyRework = Boolean((dm?.isFollowUp && !legacyPostApproval) || dm?.isRetry) || /返工|续修|修复审阅|修p0|修p1|rework|fix\s*p[01]|二改|补改|补齐|整改|清零|收敛/.test(clean);
   const hasExpRev = EXPLICIT_REV_RE.test(clean);
   const hasExplicitCodeReview = /\[review:l[1-3]\]/i.test(rawTagSrc) || /代码审|code review|初审|盲审|终审|独立审阅|对抗审阅|verdict|gap sweep|subject\s*find|独立\s*find/i.test(tagSrc);
   const isReadOnlyFact = /事实包|只读盘点|静态卡/.test(tagSrc);
@@ -111,7 +137,7 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
   if (hasPositiveHwExec) return BENCH_ROLE;
   if (isBlindCodeReview) return hasR2 ? 'Worker:R2+复审' : 'Worker:A3初审';
   if (/\baction:a2\b/.test(tagSrc)) {
-    if (dmTitle && BENCH_RE.test(dmTitle) && !isRework && !DEV_TOOL_RE.test(dmTitle) && !NON_HW_LOCAL_TASK_RE.test(dmTitle) && !/原子部署|同步推送|脚本/.test(dmTitle) && !hasNoHw && !isBlindCodeReview && !isReadOnlyResearch && !isBenchImplementation) return BENCH_ROLE;
+    if (dmTitle && BENCH_RE.test(dmTitle) && !legacyRework && !DEV_TOOL_RE.test(dmTitle) && !NON_HW_LOCAL_TASK_RE.test(dmTitle) && !/原子部署|同步推送|脚本/.test(dmTitle) && !hasNoHw && !isBlindCodeReview && !isReadOnlyResearch && !isBenchImplementation) return BENCH_ROLE;
     return (isRework || (hasR2 && !isPostApprovalFollowUp)) ? 'Worker:A2返工' : 'Worker:A2编码首轮';
   }
   if (/\baction:a1\b/.test(tagSrc)) return 'Worker:A1调研';
@@ -123,7 +149,7 @@ export function classifyRole(s, dmOverride = null, ctx = {}) {
     if (isReviewNone) return 'Worker:A1调研';
     return hasR2 ? 'Worker:R2+复审' : 'Worker:A3初审';
   }
-  const isFixOrDev = isRework || DEV_TOOL_RE.test(clean);
+  const isFixOrDev = legacyRework || DEV_TOOL_RE.test(clean);
   if (!isFixOrDev && !isReviewNone) {
     if (hasR2 && hasExpRev) return 'Worker:R2+复审';
     if (/\ba4\b|终审|核验|verify|verdict|裁决|主审/.test(clean)) return 'Worker:A4终审';
