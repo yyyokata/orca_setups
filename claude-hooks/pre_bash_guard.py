@@ -1087,7 +1087,7 @@ def _policy_gates(cmd: str, payload: dict) -> tuple[str, dict] | None:
 # Item487 Req3: planner_dispatch_item_gate (Planner源头派活必须绑定父事项)
 _PLANNER_BOT_ID = "62c4bdeb-5865-4488-8df0-c4ad20b23b0c"
 _PLANNER_BOT_DIR = "~/.orca/bots/bot"
-_PLANNER_DISPATCH_TARGETS = frozenset({"bot:lead", "bot:utility", "bot:093ec676-9876-4902-ae79-c054781c72db", "bot:79868548-f7ac-4562-bb6f-f890c5ed8c1d"})
+_PLANNER_DISPATCH_TARGETS = frozenset({"bot:lead", "bot:utility", "bot:utility", "bot:093ec676-9876-4902-ae79-c054781c72db", "bot:79868548-f7ac-4562-bb6f-f890c5ed8c1d"})
 _PLANNER_ITEM_DENY = "Planner派活必须绑定已有父事项：请先执行 `orca bot item add --title ...` 创建父单（或确认当前会话已有活跃 Item），再在 worker-start / handoff 命令显式传入 `--item <n>`（planner_dispatch_item_gate；Owner 明确授权可用 ORCA_OWNER_OVERRIDE=1）"
 
 def _planner_identity(payload: dict) -> bool:
@@ -1527,7 +1527,7 @@ _DAILY_REVIEW_DELIVERY_RE = re.compile(r"每日复盘|今日复盘|复盘正文|
 
 def _daily_review_home_bypass(seg: list[str]) -> bool:
     tos = [v.strip().lower() for v in _flags(seg, "--to")]
-    if not any(v in ("bot:utility", "jiling") for v in tos):
+    if not any(v in ("bot:utility", "bot:utility", "jiling") for v in tos):
         return False
     # Only Home delivery (no explicit chat/topic/item routing) is closed here.
     if any(_flags(seg, name) for name in ("--chat", "--item", "--on", "--on-client")):
@@ -1737,18 +1737,54 @@ def _hard_gate(cmd: str) -> str | None:
         if _daily_review_home_bypass(seg):
             return _DENY_F
         tos = [v.strip().lower() for v in _flags(seg, "--to")]
-        if any(v in ("bot:lead", "bot:utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
+        if any(v in ("bot:lead", "bot:utility", "bot:utility") for v in tos) and any(v.strip().lower() == "handoff" for v in _flags(seg, "--type")):
             subs = _flags(seg, "--subject")
             text = "\n".join(subs + _flags(seg, "--body") + [_read_head(p, 4096) for p in _flags(seg, "--body-file")])
             if any(_REVIEW_HAND.search(s) for s in subs): return _DENY_A
             if not _SCOPE_EXEMPT.search(text): return _DENY_B
         if did := next((v.strip().split(":", 1)[1] for v in _flags(seg, "--to") if v.strip().startswith("dispatch:")), None):
-            reg = _load_json(os.environ.get("ORCA_REVIEW_DISPATCHES", "~/.orca/state/review_dispatches.json"))
-            ent = reg.get(did)
-            if isinstance(ent, dict) and ent.get("role") == "a4":
-                if int(ent.get("round") or 0) >= 3: return _DENY_D
-                vd = _load_json(os.path.join(str(ent.get("pack_dir") or ""), "verdict.json"))
-                if vd and vd.get("p0") == 0 and vd.get("p1") == 0 and not vd.get("blocking"): return _DENY_D
+            reason = _review_dispatch_gate(did)
+            if reason: return reason
+    return None
+
+
+def _work_ledger_db_path() -> str:
+    env = (os.environ.get("ORCA_WORK_LEDGER_DB") or "").strip()
+    if env: return os.path.expanduser(env)
+    root = (os.environ.get("ORCA_ROOT") or "").strip()
+    if not root:
+        try:
+            with open(os.path.expanduser("~/.orca/local-profile.json"), encoding="utf-8") as fh:
+                prof = json.load(fh)
+            root = str(prof.get("orca_root") or "").strip() if isinstance(prof, dict) else ""
+        except Exception:
+            root = ""
+    root = os.path.expanduser(root or "~/.orca")
+    return os.path.join(root, "state", "work_ledger.sqlite")
+
+
+def _review_dispatch_gate(did: str) -> str | None:
+    """A4 dispatch gate backed only by work_ledger.sqlite (fail-open)."""
+    try:
+        db = _work_ledger_db_path()
+        if not os.path.isfile(db): return None
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.1)
+        con.row_factory = sqlite3.Row
+        try:
+            row = con.execute(
+                "SELECT action, review_level, round_no, verdict, p0, p1, p2_count, blocking "
+                "FROM worker_runs WHERE dispatch_id = ?", (str(did),)
+            ).fetchone()
+        finally:
+            con.close()
+        if row is None: return None
+        if str(row["action"] or "").upper() != "A4":
+            return None
+        if int(row["round_no"] or 0) >= 3: return _DENY_D
+        if str(row["verdict"] or "") == "ok" and row["p0"] == 0 and row["p1"] == 0 and not row["blocking"]:
+            return _DENY_D
+    except Exception:
+        return None
     return None
 
 

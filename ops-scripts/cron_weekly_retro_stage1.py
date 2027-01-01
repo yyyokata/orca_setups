@@ -100,7 +100,7 @@ def load_config(path, warnings):
     return cfg, p
 def resolve_paths(cfg):
     root = os.environ.get('WEEKLY_RETRO_ORCA_ROOT') or os.path.expanduser('~/.orca')
-    paths = {'orca_root': root, 'bots_root': os.path.join(root, 'bots'), 'state_dir': os.path.join(root, 'state'), 'items_db': os.path.join(root, 'bot-items.sqlite'), 'work_db': os.path.join(root, 'bot-work.sqlite'), 'claude_dir': os.environ.get('WEEKLY_RETRO_CLAUDE_DIR') or os.path.join(os.path.expanduser('~'), '.claude')}
+    paths = {'orca_root': root, 'bots_root': os.path.join(root, 'bots'), 'state_dir': os.path.join(root, 'state'), 'items_db': os.path.join(root, 'bot-items.sqlite'), 'work_db': os.path.join(root, 'bot-work.sqlite'), 'work_ledger_db': os.environ.get('WEEKLY_RETRO_WORK_LEDGER_DB') or os.environ.get('ORCA_WORK_LEDGER_DB') or os.path.join(root, 'state', 'work_ledger.sqlite'), 'claude_dir': os.environ.get('WEEKLY_RETRO_CLAUDE_DIR') or os.path.join(os.path.expanduser('~'), '.claude')}
     paths.update({k: os.environ.get('WEEKLY_RETRO_' + k.upper()) or cfg['paths'].get(k) or DEFAULT_CONFIG['paths'][k] for k in DEFAULT_CONFIG['paths']})
     paths['live_dir'] = os.environ.get('WEEKLY_RETRO_LIVE_DIR') or DEFAULT_LIVE_DIR
     paths['prev_snapshot'] = os.environ.get('WEEKLY_RETRO_PREV_SNAPSHOT') or os.path.join(paths['live_dir'], 'weekly_retro_snapshot.json')
@@ -135,50 +135,74 @@ def scan_threads(paths, warnings):
         threads = data.get('threads') if isinstance(data.get('threads'), list) else []
         if num := to_int(mr.get('Number')): out[num] = max(out.get(num, 0), sum(1 for t in threads if isinstance(t, dict) and str(t.get('Status', '')).lower() == 'open'))
     return out
-def read_verdict(directory):
-    for vf in sorted(glob.glob(os.path.join(directory, '*verdict*.json'))):
-        if isinstance(v := attempt(lambda: load_json(vf)), dict): return v
-    return None
+def _wl_db_path(paths):
+    return paths.get('work_ledger_db') or os.environ.get('ORCA_WORK_LEDGER_DB') or os.path.join(paths['state_dir'], 'work_ledger.sqlite')
+def _wl_review_recs(paths, warnings):
+    db = _wl_db_path(paths)
+    rows = query_rows(db, "SELECT * FROM worker_runs WHERE review_level IS NOT NULL AND action IN ('A3','A4') ORDER BY started_at, id", (), warnings, 'work_ledger')
+    issues = {r['id']: r for r in query_rows(db, 'SELECT id,title,owner_card_item_id FROM issues', (), [], 'work_ledger_issues')}
+    mrs_by_issue = {}
+    for r in query_rows(db, 'SELECT issue_id,mr_iid FROM issue_mrs', (), [], 'work_ledger_issue_mrs'):
+        if to_int(r.get('mr_iid')): mrs_by_issue.setdefault(r.get('issue_id'), set()).add(to_int(r['mr_iid']))
+    out = []
+    for row in rows:
+        ts = parse_ts(row.get('started_at'))
+        if ts is None: continue
+        raw_m = row.get('metrics_json') or '{}'
+        m = attempt(lambda: json.loads(raw_m) if isinstance(raw_m, str) else {}, {})
+        if not isinstance(m, dict): m = {}
+        iss = issues.get(row.get('issue_id')) or {}
+        nums = []
+        if to_int(iss.get('owner_card_item_id')): nums.append(to_int(iss['owner_card_item_id']))
+        blob = ' '.join([str(row.get('issue_id') or ''), str(iss.get('title') or ''), str(row.get('summary') or '')])
+        for x in re.findall(r'(?:item[:_-]?|#)(\d+)', blob, re.I):
+            if to_int(x) and to_int(x) not in nums: nums.append(to_int(x))
+        lvl = str(row.get('review_level') or '').strip().upper()
+        out.append({'row': row, 'metrics': m, 'ts': ts, 'items': sorted(nums), 'mrs': sorted(mrs_by_issue.get(row.get('issue_id')) or []),
+                    'level': lvl if lvl in ('L1', 'L2', 'L3') else 'unknown', 'repo': str(m.get('repo') or ''), 'bundle_path': str(m.get('bundle_path') or '')})
+    return out
+def _run_verdict(rec):
+    r, m = rec['row'], rec['metrics']
+    verdict = str(r.get('verdict') or '')
+    if verdict not in ('ok', 'blocked'): return None
+    p0 = to_int(r.get('p0') if r.get('p0') is not None else m.get('p0'))
+    p1 = to_int(r.get('p1') if r.get('p1') is not None else m.get('p1'))
+    p2 = to_int(r.get('p2_count') if r.get('p2_count') is not None else m.get('p2_count'))
+    blocking = bool(r.get('blocking')) if r.get('blocking') is not None else bool(m.get('blocking'))
+    summary = str(r.get('summary') or m.get('summary') or '')
+    return {'ts': rec['ts'], 'round': r.get('round_no') if r.get('round_no') is not None else m.get('round'), 'p0': p0, 'p1': p1, 'p2_count': p2,
+            'blocking': blocking, 'summary': summary, 'escalate': has_escalate(summary), 'sha': str(r.get('head_sha') or m.get('head_sha') or ''),
+            'items': rec['items'], 'mrs': rec['mrs'], 'level': rec['level'], 'repo': rec['repo'], 'bundle_path': rec['bundle_path']}
 def collect_review(paths, start_ts, end_ts, items_ctx, warnings):
-    sd = paths['state_dir']
-    dispatches = read_json(os.path.join(sd, 'review_dispatches.json'), warnings, 'review_dispatches')
-    rounds = read_json(os.path.join(sd, 'review_rounds.json'), warnings, 'review_rounds')
-    ledger = query_rows(os.path.join(sd, 'mr_item_ledger.sqlite'), 'SELECT repo,iid,head_sha,state,title,approval,ci_summary,unresolved_threads,updated_at,last_synced_at,linked_item_ids FROM mrs', (), warnings, 'mr_item_ledger')
-    ci = read_json(os.path.join(sd, 'ci-watch.json'), warnings, 'ci_watch')
-    watches = ci.get('watches') if isinstance(ci, dict) and isinstance(ci.get('watches'), dict) else {}
+    ledger = query_rows(os.path.join(paths['state_dir'], 'mr_item_ledger.sqlite'), 'SELECT repo,iid,head_sha,state,title,approval,ci_summary,unresolved_threads,updated_at,last_synced_at,linked_item_ids FROM mrs', (), warnings, 'mr_item_ledger')
+    watches = {}
     threads_open = scan_threads(paths, warnings)
+    recs = _wl_review_recs(paths, warnings)
     def inwin(ts): return ts is not None and start_ts <= ts < end_ts
     dirs, rounds_by_item, n_disp = {}, {}, 0
-    for rec in (dispatches.values() if isinstance(dispatches, dict) else []):
-        ts = parse_ts(rec.get('ts')) if isinstance(rec, dict) else None
+    for rec in recs:
+        ts = rec['ts']
         if not inwin(ts): continue
         n_disp += 1
-        if isinstance(rec.get('pack_dir'), str) and rec['pack_dir']:
-            m = dirs.setdefault(rec['pack_dir'], {'ts': ts, 'keys': set(), 'shas': [], 'round': rec.get('round'), 'levels': set()})
-            m['ts'] = max(m['ts'], ts)
-            m['levels'].add(lvl if (lvl := str(rec.get('level') or '').strip().upper()) in ('L1', 'L2', 'L3') else 'unknown')
-    for key, items in (rounds.get('keys') if isinstance(rounds, dict) and isinstance(rounds.get('keys'), dict) else {}).items():
-        for e in (items if isinstance(items, list) else []):
-            if not inwin(ts := parse_ts(e.get('ts')) if isinstance(e, dict) else None): continue
-            for n in re.findall(r'item:(\d+)', key): rounds_by_item.setdefault(to_int(n), []).append(ts)
-            if not isinstance(e.get('out_dir'), str) or not e['out_dir']: continue
-            m = dirs.setdefault(e['out_dir'], {'ts': ts, 'keys': set(), 'shas': [], 'round': None, 'levels': set()})
-            m['ts'], m['keys'] = max(m['ts'], ts), m['keys'] | {key}
-            if isinstance(e.get('head_sha'), str) and e['head_sha']: m['shas'].append(e['head_sha'])
+        rid = str(rec['row'].get('id') or '')
+        label = os.path.dirname(rec['bundle_path']) if rec['bundle_path'] else rid
+        m = dirs.setdefault(rid, {'ts': ts, 'keys': set(), 'shas': [], 'round': rec['row'].get('round_no'), 'levels': set(), 'rec': rec, 'label': label})
+        m['ts'] = max(m['ts'], ts)
+        m['levels'].add(rec['level'])
+        for n in rec['items']: rounds_by_item.setdefault(n, []).append(ts)
+        if rec['row'].get('head_sha'): m['shas'].append(str(rec['row']['head_sha']))
     levels = {'L1': 0, 'L2': 0, 'L3': 0, 'unknown': 0}
     for m in dirs.values(): levels[max((l for l in m['levels'] if l != 'unknown'), key=lambda x: int(x[1:]), default='unknown')] += 1
     verdicts, missing = [], 0
-    for d in sorted(dirs):
-        v = read_verdict(d) if os.path.isdir(d) else None
-        if v is None:
-            if not os.path.isdir(d): missing += 1
-            continue
-        meta, summary = dirs[d], str(v.get('summary') or '')
-        verdicts.append({'dir': d, 'ts': meta['ts'], 'round': meta['round'], 'p0': to_int(v.get('p0')), 'p1': to_int(v.get('p1')), 'p2_count': to_int(v.get('p2_count')), 'blocking': bool(v.get('blocking')), 'summary': summary, 'escalate': has_escalate(summary), 'sha': meta['shas'][-1] if meta['shas'] else '', 'mrs': sorted({x for x in set(map(to_int, re.findall(r'(?:^|[^a-zA-Z0-9])mr[_-]?(\d+)', d + ' ' + ' '.join(sorted(meta['keys'])), re.I))) | set(map(to_int, re.findall(r'!(\d+)', d + ' ' + ' '.join(sorted(meta['keys']))))) if x}), 'items': sorted({x for x in map(to_int, re.findall(r'item[:_-]?(\d+)', d + ' ' + ' '.join(sorted(meta['keys'])), re.I)) if x})})
-    if missing: warnings.append(f'review_pack_dirs_missing:{missing}')
+    for rid in sorted(dirs):
+        meta = dirs[rid]; v = _run_verdict(meta['rec'])
+        if v is None: missing += 1; continue
+        summary = v['summary']
+        verdicts.append({'dir': meta['label'], 'ts': meta['ts'], 'round': meta['round'], 'p0': v['p0'], 'p1': v['p1'], 'p2_count': v['p2_count'], 'blocking': v['blocking'], 'summary': summary, 'escalate': v['escalate'], 'sha': v['sha'], 'mrs': v['mrs'], 'items': v['items'], 'level': v['level'], 'repo': v['repo']})
+    if missing: warnings.append(f'review_runs_missing_verdict:{missing}')
     mrs_win = [{'key': f"{row.get('repo', '')}#{iid}", 'iid': iid, 'state': row.get('state') or '', 'approval': row.get('approval') or '', 'ci': row.get('ci_summary') or '', 'threads': to_int(row.get('unresolved_threads')), 'sha': row.get('head_sha') or '', 'items': [to_int(x) for x in attempt(lambda: json.loads(row.get('linked_item_ids') or '[]'), []) if isinstance(x, int)]} for row in ledger if (iid := to_int(row.get('iid'))) and ((ts := parse_ts(row.get('updated_at')) or parse_ts(row.get('last_synced_at'))) is None or inwin(ts))]
     def related(v): return [i for i in mrs_win if i['iid'] in v['mrs'] or (v['items'] and set(i['items']) & set(v['items']))]
-    def cand(v, sig): return {'id': ('MR ' + ','.join(m['key'] for m in related(v)[:2])) if related(v) else ('item:' + ','.join(str(n) for n in v['items'][:2]) if v['items'] else os.path.basename(v['dir'])), 'summary': v['summary'], 'signals': sorted(set(sig)), 'ts': v['ts'], 'dir': v['dir']}
+    def cand(v, sig): return {'id': ('MR ' + ','.join(m['key'] for m in related(v)[:2])) if related(v) else ('item:' + ','.join(str(n) for n in v['items'][:2]) if v['items'] else os.path.basename(str(v['dir']))), 'summary': v['summary'], 'signals': sorted(set(sig)), 'ts': v['ts'], 'dir': v['dir']}
     def miss_sig(v):
         sig = []
         for i in related(v):
@@ -201,20 +225,25 @@ def collect_review(paths, start_ts, end_ts, items_ctx, warnings):
     stats = {'runs': len(dirs), 'dispatches': n_disp, 'levels': levels, 'verdicts': len(verdicts), 'p0': sum(v['p0'] for v in verdicts), 'p1': sum(v['p1'] for v in verdicts), 'p2_count': sum(v['p2_count'] for v in verdicts), 'blocking': sum(1 for v in verdicts if v['blocking']), 'escalate_to_l2': sum(1 for v in verdicts if v['escalate'])}
     return {'skipped': False, 'stats': stats, 'missed': missed, 'overstrict': over, 'verdicts': verdicts}
 def collect_rework(paths, start_ts, end_ts, items_ctx, warnings):
-    rounds = read_json(os.path.join(paths['state_dir'], 'review_rounds.json'), warnings, 'review_rounds')
     ledger = query_rows(os.path.join(paths['state_dir'], 'mr_item_ledger.sqlite'), 'SELECT repo,iid,head_sha,title,ci_summary,updated_at,last_synced_at FROM mrs', (), warnings, 'mr_item_ledger')
     work_by_dispatch = {r['dispatch_id'] or '': to_int(r['n']) for r in query_rows(paths['work_db'], 'SELECT dispatch_id, COUNT(*) AS n FROM bot_work WHERE created_at>=? AND created_at<? GROUP BY dispatch_id', (int(start_ts * 1000), int(end_ts * 1000)), warnings, 'bot_work')}
     groups = {}
     def grp(gid):
         return groups.setdefault(gid, {'key': gid, 'shas': set(), 'entries': [], 'repos': set(), 'dispatch_links': 0, 'comment_hits': 0, 'failed_ci': 0, 'reasons': [], 'title': ''})
-    for key, items in (rounds.get('keys') if isinstance(rounds, dict) and isinstance(rounds.get('keys'), dict) else {}).items():
-        entries = [{'ts': ts, 'out_dir': e.get('out_dir') if isinstance(e.get('out_dir'), str) else '', 'head_sha': e.get('head_sha') if isinstance(e.get('head_sha'), str) else ''} for e in (items if isinstance(items, list) else []) if (ts := parse_ts(e.get('ts')) if isinstance(e, dict) else None) is not None and start_ts <= ts < end_ts]
+    by_gid = {}
+    for rec in _wl_review_recs(paths, warnings):
+        ts = rec['ts']
+        if not (start_ts <= ts < end_ts): continue
+        gid = ('item:' + str(rec['items'][0])) if rec['items'] else repo_name(rec['repo'] or rec['row'].get('id') or 'review')
+        by_gid.setdefault(gid, []).append({'ts': ts, 'out_dir': '', 'head_sha': str(rec['row'].get('head_sha') or ''), 'run': rec, 'repo': rec['repo']})
+    for gid, entries in by_gid.items():
         if len(entries) < 2: continue
-        m = re.search(r'item:(\d+)', key)
-        g = grp('item:' + m.group(1) if m else repo_name(key))
+        g = grp(gid)
         g['shas'].update(e['head_sha'] for e in entries if e['head_sha'])
         g['entries'].extend(entries)
-        g['repos'].add(repo_name(key))
+        g['repos'].add(repo_name(gid) or '-')
+        for e in entries:
+            if e['repo']: g['repos'].add(repo_name(e['repo']))
         g['reasons'].append('强审>=2轮')
     for src, field, reason, minv in ((items_ctx['dispatch_links'], 'dispatch_links', 'dispatch链接>=4', 4), (items_ctx['comment_texts'], 'comment_hits', '返工评论>=3', 3)):
         for num, vals in src.items():
@@ -231,8 +260,8 @@ def collect_rework(paths, start_ts, end_ts, items_ctx, warnings):
         g['reasons'].append('多次失败CI')
     samples, missing = [], 0
     for g in groups.values():
-        found = [(e['out_dir'], read_verdict(e['out_dir']) if e['out_dir'] and os.path.isdir(e['out_dir']) else None) for e in sorted(g['entries'], key=lambda x: -x['ts'])]
-        missing += sum(1 for od, v in found if od and v is None)
+        found = [(str((e.get('run') or {}).get('row', {}).get('id') or ''), _run_verdict(e['run']) if e.get('run') else None) for e in sorted(g['entries'], key=lambda x: -x['ts'])]
+        missing += sum(1 for rid, v in found if rid and v is None)
         valid = [v for _, v in found if v is not None]
         pick = next((v for v in valid if v.get('blocking')), valid[0] if valid else {})
         num = to_int(g['key'].split(':', 1)[1]) if g['key'].startswith('item:') else 0

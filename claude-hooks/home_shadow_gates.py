@@ -8,7 +8,7 @@ DUP_WINDOW = 600.0
 MAX_STATE = 128
 DEFAULT_STATE = "~/.orca/state/home_shadow_state.json"
 STATE_ENV = "ORCA_HOME_SHADOW_STATE"
-_BARE = frozenset({"bot:Planner", "bot:Utility"})
+_BARE = frozenset({"bot:Planner", "bot:Utility", "bot:Utility"})
 _BOOL = frozenset({"--json", "--full", "--help", "-h"})
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _OWNER_RE = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b")

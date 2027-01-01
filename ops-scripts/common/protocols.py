@@ -7,7 +7,7 @@ optional escalate/bridge_state/bot_prefix, and gate_bind/anchors/invalid/depreca
 from types import MappingProxyType
 import re
 
-PROTOCOL_VERSION = "2.0.0"
+PROTOCOL_VERSION = "3.0.0"
 ACTION_KINDS = frozenset({"A0", "A1", "A2", "A3", "A4", "A5"})
 SCOPE_KINDS = frozenset({"small", "medium", "large"})
 WAIT_KINDS = frozenset({"in_flight", "external_merge", "owner_paused", "external_approval", "env_window", "owner_deferred", "ci_running"})
@@ -23,6 +23,7 @@ REVIEW_DEPRECATED_KINDS = frozenset({"auto"})
 REVIEW_ROUNDS = frozenset({"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"})
 TIER_KINDS = frozenset({"T0", "T1", "T2", "T3", "T4"})
 TIER_FIELD_KEYS = frozenset({"bucket", "m", "action", "stage"})
+LEGACY_BOT_ALIASES = MappingProxyType({"Utility": "Utility"})
 ESCALATE_TARGETS = frozenset({"Planner", "Lead", "Utility", "惊舟", "测试员"})
 BRIDGE_STATES = frozenset({"qa_closed", "item_synced", "needs_owner"})
 BOT_ROUTE_TARGETS = frozenset({"Planner", "Lead", "Utility", "惊舟"})
@@ -30,7 +31,11 @@ PROJECT_KINDS = frozenset({"business", "infra", "inbox"})
 MILESTONE_STATUSES = frozenset({"open", "active", "done", "canceled"})
 ISSUE_STATUSES = frozenset({"open", "active", "done", "canceled"})
 TICKET_STATUSES = frozenset({"working", "waiting", "needs_you", "handed_off", "closed"})
-ACCEPTANCE_KINDS = frozenset({"mr_merge", "deploy_smoke", "ab_eval", "deliverable"})
+ACCEPTANCE_KINDS = frozenset({"mr_merge", "deploy_smoke", "ab_eval", "deliverable", "test_deliverable"})
+REVIEW_STAGES = frozenset({"find", "verify", "slim-final", "local-light"})
+TEST_ENVS = frozenset({"tester_bot", "devbox", "l20", "mlu", "local_ut"})
+SMOKE_EXEMPT_REASONS = frozenset({"external_readonly_mr", "docs_only", "no_local_env"})
+TRIAGE_ERROR_TYPES = frozenset({"api_error", "http_error", "network_error", "timeout", "parse_error", "diff_error", "channel_incomplete", "mixed"})
 ACCEPTANCE_STATUSES = frozenset({"pending", "in_progress", "passed", "failed", "waived"})
 MR_STATES = frozenset({"open", "merged", "closed"})
 MR_RELATIONS = frozenset({"deliverable", "review_target", "reference"})
@@ -59,7 +64,13 @@ _BRIDGE_STATE_RE = re.compile(r"^\[\[BRIDGE_STATE:(qa_closed|item_synced|needs_o
 _GATE_STRICT_RE = re.compile(r"<!--\s*GATE:BIND_(START|END)\s*-->")
 _GATE_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _GATE_TOKEN_RE = re.compile(r"GATE:BIND_[A-Z]+")
-_BOT_ROUTE_RE = re.compile(r"^/(?P<new>bot[ \t]+)?(?P<bot>Planner|Lead|Utility|惊舟)(?:[ \t\r\n]+(?P<rest>.*))?$", re.DOTALL)
+_BOT_ROUTE_RE = re.compile(r"^/(?P<new>bot[ \t]+)?(?P<bot>Planner|Lead|Utility|Utility|惊舟)(?:[ \t\r\n]+(?P<rest>.*))?$", re.DOTALL)
+
+
+def normalize_bot_name(name):
+    """Normalize legacy bot alias Utility -> Utility (primary name)."""
+    if not isinstance(name, str): return name
+    return LEGACY_BOT_ALIASES.get(name, name)
 
 
 def _placeholder(v):
@@ -277,7 +288,7 @@ def parse_headers(text):
         if first.startswith("/bot") and (len(first) == 4 or first[4] in " \t"):
             out["invalid"].append(_diag("bot_prefix", first[:80], "invalid_target"))
         else:
-            for target in BOT_ROUTE_TARGETS:
+            for target in sorted(BOT_ROUTE_TARGETS | set(LEGACY_BOT_ALIASES)):
                 if first.startswith("/" + target):
                     out["invalid"].append(_diag("bot_prefix", first[:80], "missing_boundary"))
                     break
@@ -326,7 +337,9 @@ def parse_escalate(text):
     if not lines: return None
     match, legacy = _ESCALATE_RE.match(lines[0]), False
     if match is None: match, legacy = _ESCALATE_LEGACY_RE.match(lines[0]), True
-    return {"target": match.group(1), "is_legacy_alias": legacy} if match and match.group(1) in ESCALATE_TARGETS else None
+    if not match: return None
+    target = normalize_bot_name(match.group(1))
+    return {"target": target, "is_legacy_alias": legacy} if target in ESCALATE_TARGETS else None
 
 
 def parse_bridge_state(text):
@@ -344,7 +357,7 @@ def parse_bot_prefix(text):
     if not isinstance(text, str): return None
     match = _BOT_ROUTE_RE.match(text)
     if match is None: return None
-    return {"bot": match.group("bot"), "text": (match.group("rest") or "").strip(), "is_legacy_prefix": match.group("new") is None}
+    return {"bot": normalize_bot_name(match.group("bot")), "text": (match.group("rest") or "").strip(), "is_legacy_prefix": match.group("new") is None}
 
 
 def parse_rollover_relay(text):
@@ -358,8 +371,8 @@ def extract_anchors(text):
 
 def validate_header(kind, value):
     if not isinstance(kind, str) or not isinstance(value, str): return False
-    if kind == "escalate": return value in ESCALATE_TARGETS
-    if kind == "bot_route": return value in BOT_ROUTE_TARGETS
+    if kind == "escalate": return normalize_bot_name(value) in ESCALATE_TARGETS
+    if kind == "bot_route": return normalize_bot_name(value) in BOT_ROUTE_TARGETS
     if kind == "gate_bind": return bool(_GATE_STRICT_RE.fullmatch(value))
     if any(ch in value for ch in "[]\r\n"): return False
     if kind == "bridge_state": return parse_bridge_state(f"[[BRIDGE_STATE:{value}]]") is not None

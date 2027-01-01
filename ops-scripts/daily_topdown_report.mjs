@@ -20,8 +20,7 @@ const DATE_ARG = arg('--date', ''), RANGE_ARG = arg('--range', 'today'), OUT = a
 const TEL = arg('--telemetry', process.env.OPS_TELEMETRY_PATH || path.join(ORCA, 'state', 'ops_telemetry.jsonl')), AS_JSON = argv.includes('--json');
 const ARCHIVE_DIR = PROFILE.stage1?.archive_dir || (PROFILE.utility_bot_dir ? path.join(PROFILE.utility_bot_dir, 'memory', 'archive') : path.join(ORCA, 'bots', 'bot-4', 'memory', 'archive'));
 const CRON_EFF = arg('--cron-eff', process.env.CRON_EFF_LOG || path.join(ARCHIVE_DIR, 'cron-effectiveness.log'));
-const SHADOW = arg('--shadow', process.env.PREP_SHADOW_PATH || path.join(ORCA, 'state', 'prep_v2_shadow.jsonl'));
-const REV_DISP = arg('--review-dispatches', process.env.ORCA_REVIEW_DISPATCHES || path.join(ORCA, 'state', 'review_dispatches.json'));
+const WORK_LEDGER_DB = arg('--work-ledger-db', process.env.ORCA_WORK_LEDGER_DB || path.join(ORCA, 'state', 'work_ledger.sqlite'));
 const PROJECTS_DIR = arg('--projects-dir', process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects'));
 const MODEL_ALIASES = PROFILE.model_aliases && typeof PROFILE.model_aliases === 'object' ? PROFILE.model_aliases : {};
 const pad = (n) => String(n).padStart(2, '0'), ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -328,13 +327,32 @@ function resolve(sid, stack = new Set()) {
   }
   stack.delete(sid); resolved.set(sid, out); return out;
 }
-// Load review_dispatches.json once as ground truth for both per-dispatch classifyRole and anti-decay
-const revDispAll = new Map();
-if (fs.existsSync(REV_DISP)) {
+// Load review worker_runs from work_ledger.sqlite once (zero JSON) for classifyRole and anti-decay
+function loadWlReviewRuns() {
+  const out = { present: fs.existsSync(WORK_LEDGER_DB), rows: [] };
+  if (!out.present) return out;
+  let db; try { db = new DatabaseSync(WORK_LEDGER_DB, { readOnly: true }); db.exec('PRAGMA busy_timeout = 5000'); } catch (e) { noteErr('open work_ledger.sqlite', e); return out; }
   try {
-    const rd = JSON.parse(fs.readFileSync(REV_DISP, 'utf8')) || {};
-    for (const [did, ent] of Object.entries(rd)) if (ent && typeof ent === 'object') revDispAll.set(did, ent);
-  } catch (e) { noteErr('review_dispatches read', e); }
+    for (const r of db.prepare("SELECT id, dispatch_id, issue_id, ticket_id, action, review_level, round_no, stage, head_sha, p0, p1, p2_count, blocking, verdict, summary, started_at, finished_at, metrics_json FROM worker_runs WHERE review_level IS NOT NULL AND action IN ('A3','A4') ORDER BY started_at, id").all()) {
+      let m = {}, mErr = '';
+      try { m = r.metrics_json ? JSON.parse(r.metrics_json) : {}; if (!m || typeof m !== 'object' || Array.isArray(m)) m = {}; } catch (e) { mErr = String(e.message || e); m = {}; }
+      out.rows.push({ ...r, metrics: m, metricsError: mErr });
+    }
+  } catch (e) { noteErr('work_ledger review_runs query', e); } finally { try { db.close(); } catch (e) { /* ignore */ } }
+  return out;
+}
+const wlReview = loadWlReviewRuns();
+const revDispAll = new Map();
+for (const r of wlReview.rows) {
+  if (!r.dispatch_id) continue;
+  const m = r.metrics || {};
+  revDispAll.set(String(r.dispatch_id), {
+    role: String(r.action || '').toLowerCase() === 'a3' ? 'a3' : 'a4',
+    round: Number(r.round_no) || 1, ts: r.started_at || '', level: r.review_level || '', stage: r.stage || '',
+    pack_dir: m.bundle_path ? path.dirname(String(m.bundle_path)) : '',
+    verdict: r.verdict || '', p0: r.p0, p1: r.p1, p2_count: r.p2_count, blocking: r.blocking,
+    head_sha: r.head_sha || '', issue_id: r.issue_id || '', metrics: m,
+  });
 }
 const revRoleFromEntry = (ent, forceR2 = false) => {
   if (!ent) return '';
@@ -761,7 +779,7 @@ function classifyBash(raw) {
 function classifyOp(tool, input) {
   if (tool === 'Read') {
     const fp = String(input?.file_path || '');
-    if (/review-pack|findings-|verdict\.json|static-card|diff\.patch/i.test(fp)) return 'Read:审查包';
+    if (/review_bundle|review-pack|findings-|static-card|diff\.patch/i.test(fp)) return 'Read:审查包';
     if (/\.(?:md|txt|json|jsonl|log|ya?ml)$/i.test(fp)) return 'Read:文档/日志';
     return 'Read:源码';
   }
@@ -1119,30 +1137,27 @@ function parseCronEffectiveness() {
 }
 const cronEff = parseCronEffectiveness();
 
-// Review entry shadow ledger (prep_v2_shadow.jsonl, excluding only tempfile unit-test dirs; shadow_error tracked separately)
+// Review entry level ledger (work_ledger.sqlite worker_runs, excluding only tempfile unit-test dirs)
 const UNIT_TMP_RE = /^\/(?:var\/)?tmp\/tmp[a-z0-9_]+(?:\/|$)/i;
 function parsePrepShadow() {
   const rank = { L0: 0, L1: 1, L2: 2, L3: 3 };
-  const out = { present: fs.existsSync(SHADOW), totalInWin: 0, filteredTmp: 0, shadowErrors: 0, realCount: 0, scopePassed: 0, scopeMissed: [], downgraded: 0, unchanged: 0, upgraded: 0, aGateRejected: 0, shadowOnlyRejected: 0, estDelta: 0, transitions: {} };
+  const out = { present: wlReview.present, totalInWin: 0, filteredTmp: 0, shadowErrors: 0, realCount: 0, scopePassed: 0, scopeMissed: [], downgraded: 0, unchanged: 0, upgraded: 0, aGateRejected: 0, shadowOnlyRejected: 0, estDelta: 0, transitions: {} };
   if (!out.present) return out;
-  let lines = [];
-  try { lines = fs.readFileSync(SHADOW, 'utf8').split('\n'); } catch (e) { noteErr('prep shadow read', e); return out; }
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let j; try { j = JSON.parse(line); } catch (e) { continue; }
-    const ts = Date.parse(j.ts || '');
+  for (const r of wlReview.rows) {
+    const ts = Date.parse(r.started_at || '');
     if (Number.isNaN(ts) || ts < TEL_WIN[0] || ts >= TEL_WIN[1]) continue;
     out.totalInWin++;
+    const j = r.metrics || {};
     const repo = String(j.repo || '');
     if (!repo || UNIT_TMP_RE.test(repo)) { out.filteredTmp++; continue; }
-    if (Boolean(j.shadow_error)) { out.shadowErrors++; continue; }
+    if (Boolean(j.shadow_error) || r.metricsError) { out.shadowErrors++; continue; }
     out.realCount++;
-    const hasCallerScope = Object.prototype.hasOwnProperty.call(j, 'caller_passed_scope');
-    const legacyV2Scope = j.routing_line === 'v2' && ['small', 'medium', 'large'].includes(j.scope);
-    if (hasCallerScope ? j.caller_passed_scope === true : legacyV2Scope) out.scopePassed++;
-    else out.scopeMissed.push({ ts: fmtLocalTs(ts), repo, aLevel: j.a_level || '-', bLevel: j.b_level || '-' });
-    const aL = j.a_level, bL = j.b_level;
-    const aRej = String(j.a_gate || '').startsWith('REJECT'), bRej = !bL || String(j.b_gate || '').startsWith('REJECT');
+    const scope = String(j.scope || '').toLowerCase();
+    if (['small', 'medium', 'large'].includes(scope)) out.scopePassed++;
+    else out.scopeMissed.push({ ts: fmtLocalTs(ts), repo, aLevel: j.floor || j.code_floor_level || '-', bLevel: j.final_level || j.effective_level || '-' });
+    const aL = j.floor || j.code_floor_level, bL = j.final_level || j.effective_level;
+    const aRej = String(j.gate || '').startsWith('REJECT');
+    const bRej = !bL || bL === 'no_code_diff' || String(j.gate || '').startsWith('REJECT');
     if (aRej) out.aGateRejected++;
     else if (bRej) out.shadowOnlyRejected++;
     else if (aL in rank && bL in rank) {
@@ -1152,8 +1167,6 @@ function parsePrepShadow() {
       else if (rank[bL] > rank[aL]) out.upgraded++;
       else out.unchanged++;
     }
-    const ed = Number(j.est_delta);
-    if (Number.isFinite(ed)) out.estDelta += ed;
   }
   return out;
 }
@@ -1161,83 +1174,46 @@ const prepShadow = parsePrepShadow();
 
 // Closed-loop anti-decay indicators (Review pack size / Native review_launch A1 pre-prep / Broadcast repeat-pin)
 function computeAntiDecayExtra() {
-  // Native review_launch A1 pre-prep hit rate (from pack manifest.json["a1_prep"] + a1-brief.md) & review-pack sizes
-  const packsSeen = new Map();
-  let launchesTotal = 0, a1Eligible = 0, launchesWithA1 = 0, a1Skipped = 0, a1Fallback = 0, a1Unknown = 0, launchesWithStaticCard = 0;
   const byPack = new Map();
-  for (const [did, ent] of revDispAll) {
-    const ts = Date.parse(ent.ts || '');
+  for (const r of wlReview.rows) {
+    const ts = Date.parse(r.started_at || '');
     if (Number.isNaN(ts) || ts < TEL_WIN[0] || ts >= TEL_WIN[1]) continue;
-    const pd = String(ent.pack_dir || '');
-    if (!pd) continue;
+    const m = r.metrics || {};
+    const pd = m.bundle_path ? path.dirname(String(m.bundle_path)) : `run:${r.id}`;
     let rec = byPack.get(pd);
-    if (!rec) { rec = { level: '', minRound: Infinity }; byPack.set(pd, rec); }
-    const lv = String(ent.level || '').toUpperCase();
+    if (!rec) { rec = { level: '', minRound: Infinity, bundlePath: '', bundleBytes: 0, changedLines: 0, gate: '', effectiveLevel: '', a1Prep: '', staticCard: false }; byPack.set(pd, rec); }
+    const lv = String(r.review_level || '').toUpperCase();
     if (/^L[1-3]$/.test(lv) && (!rec.level || lv > rec.level)) rec.level = lv;
-    const rd = Number(ent.round);
+    const rd = Number(r.round_no);
     if (Number.isFinite(rd) && rd >= 1 && rd < rec.minRound) rec.minRound = rd;
+    if (m.bundle_path) rec.bundlePath = String(m.bundle_path);
+    rec.bundleBytes = Math.max(rec.bundleBytes, num(m.bundle_bytes));
+    rec.changedLines = Math.max(rec.changedLines, num(m.prod_added) + num(m.prod_deleted));
+    if (m.gate) rec.gate = String(m.gate);
+    const el = String(m.final_level || m.effective_level || '');
+    if (el) rec.effectiveLevel = el;
+    if (m.a1_prep) rec.a1Prep = String(m.a1_prep).toLowerCase();
+    if (m.static_status || m.static_review || m.cpp_static || m.bytelinter) rec.staticCard = true;
   }
+  let launchesTotal = 0, a1Eligible = 0, launchesWithA1 = 0, a1Skipped = 0, a1Fallback = 0, a1Unknown = 0, launchesWithStaticCard = 0;
+  const packSizes = [];
   for (const [pd, rec] of byPack) {
     launchesTotal++;
-    let hasCard = false, manifest = null, hasBrief = false;
-    if (fs.existsSync(pd)) {
-      try {
-        const files = fs.readdirSync(pd);
-        if (fs.existsSync(path.join(pd, 'static-card', 'fact-card.md'))) hasCard = true;
-        if (fs.existsSync(path.join(pd, 'a1-brief.md'))) hasBrief = true;
-        const mp = path.join(pd, 'manifest.json');
-        if (fs.existsSync(mp)) {
-          try { manifest = JSON.parse(fs.readFileSync(mp, 'utf8')); } catch (e) { /* ignore */ }
-        }
-        for (const f of files) {
-          if (!/^review-pack.*\.md$/i.test(f)) continue;
-          const rp = path.join(pd, f);
-          try { const st = fs.statSync(rp); if (st.isFile()) packsSeen.set(rp, st.size); } catch (e) { /* ignore */ }
-        }
-      } catch (e) { /* ignore */ }
-    }
+    let bundleBytes = rec.bundleBytes;
+    if (rec.bundlePath && fs.existsSync(rec.bundlePath)) { try { const st = fs.statSync(rec.bundlePath); if (st.isFile()) bundleBytes = Math.max(bundleBytes, st.size); } catch (e) { /* ignore */ } }
+    if (bundleBytes > 0 || rec.bundlePath) packSizes.push({ path: rec.bundlePath || pd, bytes: bundleBytes });
+    if (rec.staticCard) launchesWithStaticCard++;
     if (rec.minRound === 1) {
-      if (!manifest || typeof manifest !== 'object') {
-        a1Unknown++;
-      } else {
-        const a1Status = String(manifest.a1_prep || '').toLowerCase();
-        const cf = Array.isArray(manifest.changed_files) ? manifest.changed_files : [];
-        const changedLines = cf.reduce((s, r) => s + num(r?.added) + num(r?.deleted), 0);
-        const bundleBytes = num(manifest.bundle_bytes);
-        const meetsThresh = changedLines >= 500 || cf.length >= 8 || bundleBytes > 65536;
-        const canRun = manifest.gate === 'PASS' && manifest.effective_level !== 'no_code_diff';
-        if (a1Status === 'ok' || a1Status === 'shadow') { a1Eligible++; launchesWithA1++; }
-        else if (a1Status === 'fallback') { a1Eligible++; a1Fallback++; }
-        else if (!canRun || !meetsThresh) { a1Skipped++; }
-        else if (hasBrief) { a1Eligible++; launchesWithA1++; }
-        else if (manifest.bundle_bytes == null) { a1Unknown++; }
-        else { a1Eligible++; }
-      }
+      const meetsThresh = rec.changedLines >= 500 || bundleBytes > 65536;
+      const canRun = rec.gate === 'PASS' && rec.effectiveLevel !== 'no_code_diff';
+      if (rec.a1Prep === 'ok' || rec.a1Prep === 'shadow') { a1Eligible++; launchesWithA1++; }
+      else if (rec.a1Prep === 'fallback') { a1Eligible++; a1Fallback++; }
+      else if (!canRun || !meetsThresh) a1Skipped++;
+      else if (rec.a1Prep) { a1Eligible++; }
+      else { a1Eligible++; a1Unknown++; }
     }
-    if (hasCard) launchesWithStaticCard++;
   }
-  try {
-    for (const name of fs.readdirSync('/tmp')) {
-      const p = path.join('/tmp', name);
-      if (UNIT_TMP_RE.test(p)) continue;
-      let st; try { st = fs.statSync(p); } catch (e) { continue; }
-      if (st.isDirectory()) {
-        try {
-          for (const f of fs.readdirSync(p)) {
-            if (!/^review-pack.*\.md$/i.test(f)) continue;
-            const rp = path.join(p, f);
-            try {
-              const rst = fs.statSync(rp);
-              if (rst.isFile() && rst.mtimeMs >= TEL_WIN[0] && rst.mtimeMs < TEL_WIN[1]) packsSeen.set(rp, rst.size);
-            } catch (e) { /* ignore */ }
-          }
-        } catch (e) { /* ignore */ }
-      } else if (st.isFile() && /review[-_]?pack.*\.md$/i.test(name) && st.mtimeMs >= TEL_WIN[0] && st.mtimeMs < TEL_WIN[1]) {
-        packsSeen.set(p, st.size);
-      }
-    }
-  } catch (e) { /* ignore /tmp read errors */ }
-  const packSizes = [...packsSeen.entries()].map(([p, bytes]) => ({ path: p, bytes })).sort((a, b) => b.bytes - a.bytes);
+  packSizes.sort((a, b) => b.bytes - a.bytes);
   const oversizedPacks = packSizes.filter((x) => x.bytes > 65536);
 
   // Broadcast consecutive repeat-pin detector (formal scheduled broadcasts only, owner-action block only)
@@ -1471,13 +1447,13 @@ else {
     for (const x of cronEff.misses) L.push(`- **${x.name}** (${x.status}, recall=${x.recall}, miss=${x.miss}): ${x.metric}`);
   } else L.push('', '- 未命中项：无（全部 PASS / miss=0）');
 }
-L.push('', `#### 3.4.3 审查入口定档与 Shadow 降档账（\`${SHADOW}\`）`, '');
-if (!prepShadow.present) L.push('（prep_v2_shadow.jsonl 不存在）');
+L.push('', `#### 3.4.3 审查入口定档账（\`${WORK_LEDGER_DB}\` · work_ledger.sqlite）`, '');
+if (!prepShadow.present) L.push('（work_ledger.sqlite 不存在）');
 else {
   const transStr = Object.entries(prepShadow.transitions).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}×${v}`).join(', ') || '无';
   L.push(`- 窗口总记录 ${prepShadow.totalInWin} 条：过滤单测脏行 ${prepShadow.filteredTmp} 条${prepShadow.shadowErrors ? ` · Shadow 异常 ${prepShadow.shadowErrors} 条` : ''} → **真实项目仓 ${prepShadow.realCount} 条**`,
-    `- \`caller_passed_scope\` 命中率：**${prepShadow.scopePassed}/${prepShadow.realCount}（${pct(prepShadow.scopePassed, prepShadow.realCount)}）**`,
-    `- Shadow 降档效果：降档 ${prepShadow.downgraded} · 不变 ${prepShadow.unchanged} · 升档 ${prepShadow.upgraded} · 线上A门禁拦截 ${prepShadow.aGateRejected} · Shadow B增量拦截 ${prepShadow.shadowOnlyRejected} · 预估净成本变化 ${prepShadow.estDelta >= 0 ? '+' : '-'}$${Math.abs(prepShadow.estDelta).toFixed(4)}（迁移：${transStr}）`);
+    `- \`scope\` 命中率：**${prepShadow.scopePassed}/${prepShadow.realCount}（${pct(prepShadow.scopePassed, prepShadow.realCount)}）**`,
+    `- 定档效果：降档 ${prepShadow.downgraded} · 不变 ${prepShadow.unchanged} · 升档 ${prepShadow.upgraded} · 线上A门禁拦截 ${prepShadow.aGateRejected} · B增量拦截 ${prepShadow.shadowOnlyRejected} · 预估净成本变化 ${prepShadow.estDelta >= 0 ? '+' : '-'}$${Math.abs(prepShadow.estDelta).toFixed(4)}（迁移：${transStr}）`);
   if (prepShadow.scopeMissed.length) {
     L.push('- 未传 `--scope` 漏项（真实仓）：');
     for (const m of prepShadow.scopeMissed) L.push(`  - ${m.ts} · \`${m.repo}\` (${m.aLevel}->${m.bLevel})`);

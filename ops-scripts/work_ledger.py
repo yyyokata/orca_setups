@@ -18,7 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
 from common import protocols
 sys.dont_write_bytecode = True
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_PREVIEW_OUT = os.path.expanduser('~/Workspace/.tmp/work_ledger_migrate_preview.md')
 DEFAULT_OWNER_AUTHOR = 'your-username'
 PHYSICAL_TMP = '/tmp'
@@ -38,6 +38,10 @@ WORKER_ACTIONS = protocols.ACTION_KINDS
 REVIEW_LEVELS = protocols.REVIEW_KINDS
 REVIEW_ROUNDS = protocols.REVIEW_ROUNDS
 RUN_VERDICTS = protocols.RUN_VERDICTS
+REVIEW_STAGES = protocols.REVIEW_STAGES
+TEST_ENVS = protocols.TEST_ENVS
+SMOKE_EXEMPT_REASONS = protocols.SMOKE_EXEMPT_REASONS
+TRIAGE_ERROR_TYPES = protocols.TRIAGE_ERROR_TYPES
 BROADCAST_ENTITY_TYPES = protocols.BROADCAST_ENTITY_TYPES
 AUTHOR_ROLES = protocols.AUTHOR_ROLES
 BRIDGE_STATES = protocols.BRIDGE_STATES
@@ -102,7 +106,7 @@ for _name, _table, _cols in (
         ('idx_tickets_scope', 'tickets', 'session_scope'), ('idx_tickets_request', 'tickets', 'request_id'),
         ('idx_acceptances_issue', 'acceptances', 'issue_id'), ('idx_acceptances_milestone', 'acceptances', 'milestone_id'),
         ('idx_worker_runs_ticket', 'worker_runs', 'ticket_id'), ('idx_worker_runs_issue', 'worker_runs', 'issue_id'),
-        ('idx_worker_runs_dispatch', 'worker_runs', 'dispatch_id'), ('idx_ingest_dedupe_entity', 'ingest_dedupe', 'entity_key')):
+        ('idx_worker_runs_dispatch', 'worker_runs', 'dispatch_id'), ('idx_worker_runs_dedupe', 'worker_runs', 'dedupe_key'), ('idx_ingest_dedupe_entity', 'ingest_dedupe', 'entity_key')):
     SCHEMA_STATEMENTS.append(f'CREATE INDEX IF NOT EXISTS {_name} ON {_table}({_cols})')
 SCHEMA_STATEMENTS.append("CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_dispatch_unique ON worker_runs(dispatch_id) WHERE dispatch_id IS NOT NULL")
 SCHEMA_STATEMENTS.append("CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_mrs_misc_unique ON issue_mrs(mr_repo, mr_iid) WHERE anchor_level = 'misc'")
@@ -248,13 +252,47 @@ def _upgrade_v1_to_v2(conn):
                 conn.execute(stmt)
         bad = conn.execute('PRAGMA foreign_key_check').fetchall()
         if bad: raise WorkLedgerError(f'v1->v2 upgrade foreign_key_check failed: {len(bad)} row(s)')
-        conn.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+        conn.execute('PRAGMA user_version=2')
         conn.execute('COMMIT')
     except Exception:
         if conn.in_transaction: conn.execute('ROLLBACK')
         raise
     finally:
         conn.execute('PRAGMA foreign_keys=ON')
+
+
+def _upgrade_v2_to_v3(conn):
+    '''Idempotent v2->v3 upgrade: rebuild acceptances CHECK to include test_deliverable; preserve rows/IDs/FKs/triggers.'''
+    if conn.in_transaction: conn.execute('ROLLBACK')
+    conn.execute('PRAGMA foreign_keys=OFF')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='acceptances'").fetchone()
+        cur_sql = (row[0] if row else '') or ''
+        if 'test_deliverable' not in cur_sql:
+            ddl = next(st for st in SCHEMA_STATEMENTS if st.startswith('CREATE TABLE IF NOT EXISTS acceptances'))
+            new_ddl = ddl.replace('CREATE TABLE IF NOT EXISTS acceptances (', 'CREATE TABLE acceptances_v3 (', 1)
+            conn.execute('DROP TABLE IF EXISTS acceptances_v3')
+            conn.execute(new_ddl)
+            cols = ['id', 'issue_id', 'milestone_id', 'kind', 'title', 'criteria', 'status', 'required', 'mr_repo', 'mr_iid', 'baseline_a', 'measured_b', 'metrics_json', 'evidence_ref', 'due_at', 'created_at', 'updated_at', 'verified_at']
+            collist = ','.join(cols)
+            conn.execute(f"INSERT INTO acceptances_v3 (rowid,{collist}) SELECT rowid,{collist} FROM acceptances")
+            conn.execute('DROP TABLE acceptances')
+            conn.execute('ALTER TABLE acceptances_v3 RENAME TO acceptances')
+        for stmt in SCHEMA_STATEMENTS:
+            if stmt.startswith('CREATE TABLE IF NOT EXISTS ingest_dedupe') or stmt.startswith('CREATE TRIGGER IF NOT EXISTS') or stmt.startswith('CREATE INDEX IF NOT EXISTS') or stmt.startswith('CREATE UNIQUE INDEX IF NOT EXISTS'):
+                conn.execute(stmt)
+        bad = conn.execute('PRAGMA foreign_key_check').fetchall()
+        if bad: raise WorkLedgerError(f'v2->v3 upgrade foreign_key_check failed: {len(bad)} row(s)')
+        conn.execute('PRAGMA user_version=3')
+        conn.execute('COMMIT')
+    except Exception:
+        if conn.in_transaction: conn.execute('ROLLBACK')
+        raise
+    finally:
+        conn.execute('PRAGMA foreign_keys=ON')
+
+
 def init_db(db_path=None):
     path = _abs(db_path or default_db_path()); parent = os.path.dirname(path)
     if parent: os.makedirs(parent, exist_ok=True)
@@ -263,8 +301,10 @@ def init_db(db_path=None):
         ver = conn.execute('PRAGMA user_version').fetchone()[0]
         if ver > SCHEMA_VERSION: raise SchemaVersionError(f'unsupported schema user_version={ver} > {SCHEMA_VERSION}; refusing operation')
         if ver == 1:
-            _upgrade_v1_to_v2(conn)
-        elif ver == 0:
+            _upgrade_v1_to_v2(conn); ver = 2
+        if ver == 2:
+            _upgrade_v2_to_v3(conn); ver = 3
+        if ver == 0:
             with tx(conn, check=False):
                 for stmt in SCHEMA_STATEMENTS: conn.execute(stmt)
                 conn.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
@@ -448,6 +488,14 @@ def issue_close(conn, issue_id, status='done', force_waive=False, reason=None, a
             conn.execute('UPDATE acceptances SET updated_at=? WHERE issue_id=?', (now, issue_id))
         else:
             unpassed = _all(conn, "SELECT id,kind,title,status,required FROM acceptances WHERE issue_id=? AND required=1 AND status NOT IN ('passed','waived') ORDER BY id", (issue_id,))
+            tgate = check_test_deliverable_gate(conn, issue_id=issue_id, head_sha=None, allow_waived=True)
+            if not tgate['ok']:
+                ids = {r['id'] for r in tgate.get('acceptances', []) if not r.get('ok')}
+                extra = _all(conn, 'SELECT id,kind,title,status,required FROM acceptances WHERE issue_id=? AND kind='"'"'test_deliverable'"'"' AND required=1 ORDER BY id', (issue_id,))
+                known = {r['id'] for r in unpassed}
+                for row in extra:
+                    if row['id'] in ids and row['id'] not in known:
+                        row = dict(row); row['reasons'] = tgate.get('reasons', []); unpassed.append(row); known.add(row['id'])
             clean_reason = str(reason or '').strip()
             if unpassed and (not force_waive or not clean_reason): raise AcceptanceGateError(issue_id, unpassed)
             evidence = audit = None
@@ -1188,16 +1236,25 @@ def _review_metrics(row):
         return obj if isinstance(obj, dict) else {}
     except (TypeError, ValueError):
         return {}
+def _merge_wl_metrics(raw, updates=None):
+    try:
+        obj = json.loads(raw or '{}') if not isinstance(raw, dict) else dict(raw)
+    except (TypeError, ValueError):
+        obj = {}
+    if not isinstance(obj, dict): obj = {}
+    if isinstance(updates, dict): obj.update(updates)
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True)
 def _review_binding_from_row(row):
     if row is None: return None
     binding = _review_metrics(row).get('review_binding')
     return binding if isinstance(binding, dict) else None
-_REVIEW_STAGE_RANK = {'start': 1, 'verify': 2, 'slim-final': 3}
+_REVIEW_STAGE_RANK = {'start': 1, 'find': 1, 'verify': 2, 'slim-final': 3, 'local-light': 4}
 def _review_binding_order(binding, created_at='', rowid=0):
     b = binding if isinstance(binding, dict) else {}
     try: rnd = int(b.get('round') or 0)
     except (TypeError, ValueError): rnd = 0
-    return (rnd, _REVIEW_STAGE_RANK.get(str(b.get('stage') or ''), 0), str(created_at or ''), int(rowid or 0))
+    ts = str(b.get('bound_at') or created_at or '')
+    return (rnd, _REVIEW_STAGE_RANK.get(str(b.get('stage') or ''), 0), ts, int(rowid or 0))
 def _review_acceptance_find(conn, issue_id):
     if issue_id is None: return None
     rows = _all(conn, "SELECT rowid AS _rowid, * FROM acceptances WHERE issue_id=? AND kind='deliverable' ORDER BY rowid", (str(issue_id),))
@@ -1212,14 +1269,15 @@ def _review_acceptance_blocks_adopt(row, binding, incoming_at):
     cur_d = str(current.get('dispatch_id') if current.get('dispatch_id') is not None else '')
     inc_d = str(binding.get('dispatch_id') if binding.get('dispatch_id') is not None else '')
     if cur_d == inc_d: return False
-    return _review_binding_order(current, row.get('created_at')) >= _review_binding_order(binding, incoming_at)
+    return _review_binding_order(current, current.get('bound_at') or row.get('created_at')) >= _review_binding_order(binding, binding.get('bound_at') or incoming_at)
 def _review_binding_for_run(run, dispatch_id=None, stage=None, round_no=None):
     rnd = round_no if round_no is not None else (run.get('review_round') if run.get('review_round') is not None else run.get('round_no'))
     stage_val = stage if stage is not None else run.get('stage')
     dispatch_val = dispatch_id if dispatch_id is not None else (run.get('dispatch_id') or run.get('id'))
     return {'dispatch_id': str(dispatch_val) if dispatch_val not in (None, '') else None,
             'stage': str(stage_val or ''), 'head_sha': str(run.get('head_sha') or ''),
-            'round': int(rnd or 1), 'level': str(run.get('review_level') or ''), 'role': str(run.get('action') or '')}
+            'round': int(rnd or 1), 'level': str(run.get('review_level') or ''), 'role': str(run.get('action') or ''),
+            'bound_at': str(run.get('started_at') or now_iso())}
 def _review_binding_match(current, target):
     if not isinstance(current, dict) or not isinstance(target, dict): return False
     cur_d = str(current.get('dispatch_id') if current.get('dispatch_id') is not None else '')
@@ -1246,6 +1304,13 @@ def _review_acceptance_upsert(conn, issue_id, *, binding, status, verdict_data=N
     now = now or now_iso()
     existing = _review_acceptance_find(conn, issue_id)
     metrics_obj = dict(verdict_data) if isinstance(verdict_data, dict) else {}
+    b = dict(binding)
+    prev_b = _review_binding_from_row(existing) if existing is not None else None
+    if prev_b is not None and _review_binding_match(prev_b, b) and prev_b.get('bound_at'):
+        b['bound_at'] = prev_b['bound_at']
+    else:
+        b['bound_at'] = b.get('bound_at') or now
+    binding = b
     metrics_obj['review_binding'] = dict(binding)
     metrics_obj['review_event'] = {'kind': event_kind, 'status': status, 'dispatch_id': binding.get('dispatch_id'),
                                    'stage': binding.get('stage'), 'head_sha': binding.get('head_sha'),
@@ -1414,7 +1479,7 @@ def _adoptable_generic_dispatch_run(row, *, level, rn, stage, head_sha, issue, t
     new_stage = str(stage or '')
     if old_stage and old_stage not in WORKER_ACTIONS and old_stage != new_stage: return False
     return True
-def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_no=1, action='A3', scope='medium', head_sha='', stage='', ticket_id=None, issue_id=None, dispatch_id=None, model='', effort=None, bot_name='Lead', chat_id=None, session_id=None, owner_override=False, dry_run=False, event_id=None, source_channel='c2', ts=None, item_id=None, acceptance_id=None, exempt=False, review_none=False, verdict=None):
+def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_no=1, action='A3', scope='medium', head_sha='', stage='', ticket_id=None, issue_id=None, dispatch_id=None, model='', effort=None, bot_name='Lead', chat_id=None, session_id=None, owner_override=False, dry_run=False, event_id=None, source_channel='c2', ts=None, item_id=None, acceptance_id=None, exempt=False, review_none=False, verdict=None, metrics_json=None):
     try:
         _enum('review_level', level, REVIEW_LEVELS); _enum('worker action', action, WORKER_ACTIONS); _enum('expected_scope', scope, EXPECTED_SCOPES)
     except WorkLedgerError as exc: return _outcome(False, str(exc), 'L2', None, None, [])
@@ -1425,6 +1490,12 @@ def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_
     if rn > 3 and not owner_override and not waiver:
         return _outcome(False, 'review_round_cap_exceeded', 'L2', mr_ent, None, [])
     now = ts or now_iso()
+    extra_metrics = {}
+    if isinstance(metrics_json, dict): extra_metrics = dict(metrics_json)
+    elif isinstance(metrics_json, str) and metrics_json.strip():
+        try:
+            _pm = json.loads(metrics_json); extra_metrics = _pm if isinstance(_pm, dict) else {}
+        except (TypeError, ValueError): extra_metrics = {}
     with tx(conn):
         issue = _one(conn, 'SELECT * FROM issues WHERE id=?', (str(issue_id),)) if issue_id is not None else None
         ticket = _one(conn, 'SELECT * FROM tickets WHERE id=?', (str(ticket_id),)) if ticket_id is not None else None
@@ -1441,9 +1512,11 @@ def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_
                 return _outcome(False, None, 'L1', None, 'waived', [])
             binding = {'dispatch_id': str(dispatch_id) if dispatch_id else None,
                        'stage': str(stage or action or ''), 'head_sha': str(head_sha or ''),
-                       'round': rn, 'level': str(level or ''), 'role': str(action or '')}
+                       'round': rn, 'level': str(level or ''), 'role': str(action or ''), 'bound_at': now}
+            wd = dict(extra_metrics)
+            if isinstance(verdict, dict): wd.update(verdict)
             aid, _ = _review_acceptance_upsert(conn, issue['id'], binding=binding, status='waived',
-                                               verdict_data=verdict if isinstance(verdict, dict) else None,
+                                               verdict_data=wd or None,
                                                event_kind=event_kind, acceptance_id=acceptance_id, now=now)
             if aid is None: return _outcome(False, None, 'L1', None, 'waived', [])
             return _outcome(True, None, 'L1', f'acceptance:{aid}', 'waived', ['acceptances'])
@@ -1464,30 +1537,108 @@ def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_
                 current_acc = _review_acceptance_find(conn, issue['id'] if issue else existing.get('issue_id'))
                 if current_acc is not None and _review_acceptance_blocks_adopt(current_acc, incoming, existing.get('started_at') or now):
                     return _outcome(False, 'review_identity_conflict', 'L2', f'worker_run:{dispatch_id or existing["id"]}', existing.get('verdict'), [])
+                if existing['verdict'] != 'running':
+                    return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', existing['verdict'], [],
+                                    launch_state='terminal', run_id=existing['id'], dispatch_id=existing.get('dispatch_id') or dispatch_id)
                 _update(conn, 'worker_runs', {'id': existing['id']}, {'action': action, 'review_level': level, 'round_no': rn, 'review_round': rn, 'head_sha': head_sha or existing['head_sha'], 'stage': stage or existing['stage'], 'model': model or existing['model'], 'effort': effort if effort is not None else existing['effort'], 'ticket_id': ticket['id'] if ticket else existing['ticket_id'], 'issue_id': issue['id'] if issue else existing['issue_id'], 'session_scope': session_id or existing['session_scope'], 'dedupe_key': dkey, 'summary': existing.get('summary') or f'review_launch {level} R{rn} {stage or action}'})
                 run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (existing['id'],))
                 binding = _review_binding_for_run(run)
+                _update(conn, 'worker_runs', {'id': run['id']}, {'metrics_json': _merge_wl_metrics(run.get('metrics_json'), {**extra_metrics, 'review_binding': binding})})
                 _, tbl = _review_acceptance_upsert(conn, issue['id'] if issue else run.get('issue_id'), binding=binding,
                                                    status='pending', acceptance_id=acceptance_id, now=now)
                 targets = ['worker_runs'] + ([tbl] if tbl else [])
-                return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', run.get('verdict') or 'running', targets)
+                return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', run.get('verdict') or 'running', targets,
+                                launch_state=('bound' if existing.get('dispatch_id') else 'reused'), run_id=existing['id'], dispatch_id=existing.get('dispatch_id') or dispatch_id)
             if existing['verdict'] != 'running':
-                return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', existing['verdict'], [])
-            _update(conn, 'worker_runs', {'id': existing['id']}, {'action': action, 'review_level': level, 'round_no': rn, 'review_round': rn, 'head_sha': head_sha or existing['head_sha'], 'stage': stage or existing['stage'], 'model': model or existing['model'], 'effort': effort if effort is not None else existing['effort'], 'ticket_id': ticket['id'] if ticket else existing['ticket_id'], 'issue_id': issue['id'] if issue else existing['issue_id'], 'session_scope': session_id or existing['session_scope']})
+                return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', existing['verdict'], [],
+                                launch_state='terminal', run_id=existing['id'], dispatch_id=existing.get('dispatch_id') or dispatch_id)
+            if existing.get('dispatch_id'):
+                return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', 'running', [],
+                                launch_state='bound', run_id=existing['id'], dispatch_id=existing.get('dispatch_id'))
+            _update(conn, 'worker_runs', {'id': existing['id']}, {'action': action, 'review_level': level, 'round_no': rn, 'review_round': rn, 'head_sha': head_sha or existing['head_sha'], 'stage': stage or existing['stage'], 'model': model or existing['model'], 'effort': effort if effort is not None else existing['effort'], 'ticket_id': ticket['id'] if ticket else existing['ticket_id'], 'issue_id': issue['id'] if issue else existing['issue_id'], 'session_scope': session_id or existing['session_scope'], 'dispatch_id': existing.get('dispatch_id') or dispatch_id})
             run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (existing['id'],))
             binding = _review_binding_for_run(run)
+            _update(conn, 'worker_runs', {'id': run['id']}, {'metrics_json': _merge_wl_metrics(run.get('metrics_json'), {**extra_metrics, 'review_binding': binding})})
             _, tbl = _review_acceptance_upsert(conn, issue['id'] if issue else run.get('issue_id'), binding=binding,
                                                status='pending', acceptance_id=acceptance_id, now=now)
             targets = ['worker_runs'] + ([tbl] if tbl else [])
-            return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', 'running', targets)
+            return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', 'running', targets,
+                            launch_state='reused', run_id=existing['id'], dispatch_id=existing.get('dispatch_id') or dispatch_id)
         rid = _next_id(conn, 'worker_runs', 'RUN-')
         _insert(conn, 'worker_runs', {'id': rid, 'ticket_id': ticket['id'] if ticket else None, 'issue_id': issue['id'] if issue else None, 'dispatch_id': dispatch_id, 'bot_name': bot_name, 'action': action, 'review_level': level, 'model': model or '', 'effort': effort, 'round_no': rn, 'review_round': rn, 'head_sha': head_sha or '', 'stage': stage or '', 'resumed_from': None, 'attempt_no': 1, 'p0': None, 'p1': None, 'p2_count': None, 'blocking': None, 'session_scope': session_id, 'dedupe_key': dkey, 'verdict': 'running', 'summary': f'review_launch {level} R{rn} {stage or action}', 'metrics_json': None, 'started_at': now, 'finished_at': None})
         run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (rid,))
         binding = _review_binding_for_run(run)
+        _update(conn, 'worker_runs', {'id': run['id']}, {'metrics_json': _merge_wl_metrics(extra_metrics, {'review_binding': binding})})
         _, tbl = _review_acceptance_upsert(conn, issue['id'] if issue else None, binding=binding,
                                            status='pending', acceptance_id=acceptance_id, now=now)
         targets = ['worker_runs'] + ([tbl] if tbl else [])
-        return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or rid}', 'running', targets)
+        return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or rid}', 'running', targets,
+                        launch_state=('bound' if dispatch_id else 'new'), run_id=rid, dispatch_id=dispatch_id)
+def bind_review_dispatch(conn, run_id, dispatch_id, now=None):
+    if not dispatch_id: raise WorkLedgerError('dispatch_id is required')
+    now = now or now_iso()
+    with tx(conn):
+        run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (str(run_id),))
+        if run is None: raise WorkLedgerError(f'run not found: {run_id!r}')
+        cur_d = run.get('dispatch_id')
+        if cur_d and str(cur_d) != str(dispatch_id):
+            raise WorkLedgerError(f'review_dispatch_conflict: {cur_d} != {dispatch_id}')
+        targets = []
+        if not cur_d or str(cur_d) != str(dispatch_id):
+            _update(conn, 'worker_runs', {'id': run['id']}, {'dispatch_id': str(dispatch_id)})
+            run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (run['id'],))
+            targets.append('worker_runs')
+        binding = _review_binding_for_run(run, dispatch_id=str(dispatch_id))
+        old_binding = _review_binding_from_row(run)
+        if old_binding != binding:
+            _update(conn, 'worker_runs', {'id': run['id']}, {'metrics_json': _merge_wl_metrics(run.get('metrics_json'), {'review_binding': binding})})
+            if 'worker_runs' not in targets: targets.append('worker_runs')
+            run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (run['id'],))
+        aid = None; acc_action = 'no_issue'; issue_id = run.get('issue_id')
+        if issue_id is not None:
+            existing_acc = _review_acceptance_find(conn, issue_id)
+            cur_b = _review_binding_from_row(existing_acc) if existing_acc is not None else None
+            allow = True
+            if existing_acc is not None and cur_b is not None:
+                if _review_binding_match(cur_b, binding):
+                    aid = existing_acc['id']
+                    acc_action = 'preserved_terminal' if existing_acc.get('status') != 'pending' else 'unchanged'
+                    allow = False
+                else:
+                    cur_order = _review_binding_order(cur_b, cur_b.get('bound_at') or existing_acc.get('created_at'))
+                    new_order = _review_binding_order(binding, binding.get('bound_at') or now)
+                    placeholder = str(cur_b.get('dispatch_id') or '') == str(run['id'])
+                    if cur_order > new_order or (cur_order == new_order and not placeholder):
+                        aid = existing_acc['id']
+                        acc_action = 'skipped_stale'
+                        allow = False
+                    elif placeholder and run.get('verdict') != 'running' and existing_acc.get('status') != 'pending':
+                        old_m = _review_metrics(existing_acc)
+                        old_ev = old_m.get('review_event') if isinstance(old_m.get('review_event'), dict) else {}
+                        verdict_m = {k: v for k, v in old_m.items() if k not in ('review_binding', 'review_event')}
+                        new_m = dict(old_m)
+                        new_m['review_binding'] = dict(binding)
+                        new_m['review_event'] = {'kind': old_ev.get('kind') or 'verdict', 'status': existing_acc.get('status'),
+                                                 'dispatch_id': binding.get('dispatch_id'), 'stage': binding.get('stage'),
+                                                 'head_sha': binding.get('head_sha'), 'round': binding.get('round'),
+                                                 'level': binding.get('level'), 'role': binding.get('role')}
+                        ev = _review_evidence(binding, verdict_m, (old_ev.get('kind') or 'verdict') if existing_acc.get('status') == 'waived' else None)
+                        fields = {'metrics_json': json.dumps(new_m, ensure_ascii=False, sort_keys=True),
+                                  'evidence_ref': ev, 'updated_at': now}
+                        if any(existing_acc.get(k) != v for k, v in fields.items() if k != 'updated_at'):
+                            _update(conn, 'acceptances', {'id': existing_acc['id']}, fields)
+                            targets.append('acceptances')
+                        aid = existing_acc['id']
+                        acc_action = 'preserved_terminal'
+                        allow = False
+            if allow:
+                aid, tbl = _review_acceptance_upsert(conn, issue_id, binding=binding, status='pending', now=now)
+                acc_action = 'updated' if tbl else 'unchanged'
+                if tbl: targets.append(tbl)
+        return _outcome(True, None, 'L2', f'worker_run:{dispatch_id}', run.get('verdict') or 'running', targets,
+                        acceptance_action=acc_action, acceptance_id=aid)
+
+
 def record_acceptance_update(conn, acceptance_id, *, source_channel='c4', **fields):
     _check_fields('acceptance', fields, ACCEPTANCE_UPD)
     with tx(conn):
@@ -1918,7 +2069,7 @@ WORKSTREAM_MAP = {'service-a': ('service-a', None), 'torch': ('service-b', None)
 REPO_MAP = {'org/service-a': ('service-a', None), 'org/torch': ('service-b', None), 'org/common_skills': ('serving-skills', None), 'org/erdos': ('pilot', None), 'org/pilot': ('pilot', None)}
 COLLAB_MILESTONE_BY_REPO = {'org/service-a': 'M-MT-Collab', 'org/torch': 'M-MH-Review'}
 ITEM_REF_RE = re.compile(r'(?<![A-Za-z0-9_])Item\s*#?(\d+)(?!\d)')
-ITEM_ROLE_RE = re.compile(r'(?<![A-Za-z0-9_])(Planner|Lead|Utility)\s*Item\s*#?(\d+)(?!\d)')
+ITEM_ROLE_RE = re.compile(r'(?<![A-Za-z0-9_])(Planner|Lead|Utility|Utility)\s*Item\s*#?(\d+)(?!\d)')
 def _stat_source(path):
     st = os.stat(path); return {'path': path, 'mtime_ns': st.st_mtime_ns, 'size': st.st_size}
 def _ro_uri_path(path):
@@ -2021,7 +2172,7 @@ def _explicit_item_refs(active, n, bot_of):
             if any(lo <= m.start() and m.end() <= hi for lo, hi in role_spans): continue
             hits.append((m.start(), 'bare', m))
         for _, kind, m in sorted(hits, key=lambda x: x[0]):
-            target = int(m.group(2) if kind == 'role' else m.group(1)); role = m.group(1) if kind == 'role' else None
+            target = int(m.group(2) if kind == 'role' else m.group(1)); role = protocols.normalize_bot_name(m.group(1)) if kind == 'role' else None
             if target == n or target not in active or bot_of(n) == bot_of(target): continue
             if kind == 'role' and role != bot_of(target):
                 unresolved.append({'from': n, 'to': target, 'field': field, 'match': m.group(0), 'reason': f'role_mismatch: {role}!={bot_of(target)}'}); continue
@@ -2113,7 +2264,7 @@ def _build_chapter2(active_items, meta_by_num, bot_map):
         ra, rb = find(a), find(b)
         if ra == rb: return False
         parent[max(ra, rb)] = min(ra, rb); return True
-    def bot_of(n): return bot_map.get(active[n]['owner_bot_id'], f"unknown:{active[n]['owner_bot_id']}")
+    def bot_of(n): return protocols.normalize_bot_name(bot_map.get(active[n]['owner_bot_id'], f"unknown:{active[n]['owner_bot_id']}"))
     item_repos = {n: sorted({_parse_repo_key(key, 'item_meta') for key in linked[n]}) for n in active}
     edges, mr_to_items, unresolved_refs = [], {}, []
     for n in sorted(active):
@@ -2220,7 +2371,7 @@ def _render_preview(result):
     for key in ('mr_ledger_db', 'bot_items_db', 'improvement_json'):
         s = result['sources'][key]
         lines.append('| ' + ' | '.join(_md_cell(v) for v in (key, f"`{s['path']}`", s['before']['mtime_ns'], s['before']['size'], s['after']['mtime_ns'], s['after']['size'], str(s['unchanged']).lower())) + ' |')
-    lines += ['', '## 2. 去重活跃 Issues', '', '- 权威来源: bot-items items.status in planned/working/waiting/needs_you；左连接 mr_item_ledger.item_meta。', '- 显式归并协议: 共享 linked_mrs 键；标题中的角色限定 `Planner/Lead/Utility Item #NNN`（角色必须等于目标 Item owner bot）；标题中的裸 Spec 协议 `Item NNN`。description/done_means 自由段落引用仅记录待核，不自动合并；多主题或映射冲突不强行归口。', f"- 候选 Issue 数: {ch2['candidate_issue_count']} (活跃 Item {ch2['active_item_count']} 个)", f"- project 分布: {js(ch2['project_distribution'])}", f"- milestone 分布: {js(ch2['milestone_distribution'])}", f"- 未命中映射(人工核对): {len(ch2['unmapped'])}", '']
+    lines += ['', '## 2. 去重活跃 Issues', '', '- 权威来源: bot-items items.status in planned/working/waiting/needs_you；左连接 mr_item_ledger.item_meta。', '- 显式归并协议: 共享 linked_mrs 键；标题中的角色限定 `Planner/Lead/Utility Item #NNN`（历史Utility归一为Utility）（角色必须等于目标 Item owner bot）；标题中的裸 Spec 协议 `Item NNN`。description/done_means 自由段落引用仅记录待核，不自动合并；多主题或映射冲突不强行归口。', f"- 候选 Issue 数: {ch2['candidate_issue_count']} (活跃 Item {ch2['active_item_count']} 个)", f"- project 分布: {js(ch2['project_distribution'])}", f"- milestone 分布: {js(ch2['milestone_distribution'])}", f"- 未命中映射(人工核对): {len(ch2['unmapped'])}", '']
     for c in ch2['candidates']:
         role_txt = '/'.join(f"{k}:{','.join(str(x) for x in v) if v else '-'}" for k, v in c['orca_item_ids_by_role'].items())
         lines += [f"### {c['candidate_id']} | {c['title']}", f"- orca_item_ids({role_txt}) | primary=#{c['primary_item_id']} | statuses={js(c['item_statuses'])} → {c['suggested_issue_status']}", f"- project=`{c['project_id']}` milestone=`{c['milestone_id']}` unmapped_reason={c['unmapped_reason'] or '-'}", f"- workstreams={c['workstreams']} tracks={c['tracks']} overrides={c['track_overrides']} linked_mrs={c['linked_mrs']}", f"- wait_kinds={c['wait_kinds']} mapped={c['mapped_wait_kinds']} unmapped={c['unmapped_wait_kinds']} wait_until={c['wait_until']}"]
@@ -2716,7 +2867,7 @@ def migrate_apply(db_path=None, mr_ledger_db=None, bot_items_db=None, improvemen
                     tstatus = 'working'; wk = None
                     if ist == 'waiting': tstatus = 'waiting'; wk = protocols.normalize_wait_kind((meta.get('wait_kind') or '').strip()) or 'in_flight'
                     elif ist == 'needs_you': tstatus = 'needs_you'
-                    owner_bot = loaded['bot_map'].get(it.get('owner_bot_id'), 'Planner'); to_bot = 'Lead' if owner_bot == 'Planner' else owner_bot
+                    owner_bot = protocols.normalize_bot_name(loaded['bot_map'].get(it.get('owner_bot_id'), 'Planner')); to_bot = 'Lead' if owner_bot == 'Planner' else owner_bot
                     _insert(conn, 'tickets', {'id': tid, 'issue_id': iid, 'seq': idx, 'from_bot': owner_bot, 'to_bot': to_bot, 'title': c['title'] or (it.get('title') or ''), 'status': tstatus, 'wait_kind': wk, 'wait_until': meta.get('wait_until') if tstatus == 'waiting' else None, 'wait_reason': (meta.get('wait_kind') or None) if tstatus == 'waiting' else None, 'expected_scope': 'medium', 'orca_item_id': n, 'orca_chat_id': None, 'session_scope': None, 'request_id': None, 'handoff_msg_id': None, 'latest_note': f'migrated item {n}', 'reopen_count': 0, 'created_at': now, 'updated_at': now, 'closed_at': None}); created['tickets'] += 1
             for row in loaded['mr_rows']:
                 repo, iid_mr = row['repo'], row['iid']; key = f'{repo}#{iid_mr}'
@@ -2763,6 +2914,342 @@ def migrate_apply(db_path=None, mr_ledger_db=None, bot_items_db=None, improvemen
             atomic_write_bytes(rm, ('\n'.join(lines).rstrip() + '\n').encode('utf-8'))
         return result
     finally: conn.close()
+
+
+# ---------- Item 610: test_deliverable + review-submit + SQLite review queries ----------
+def _json_obj(raw):
+    if isinstance(raw, dict): return raw
+    if not raw: return {}
+    try:
+        val = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return val if isinstance(val, dict) else {}
+
+
+def _test_min_rounds(criteria, env=None):
+    crit = _json_obj(criteria)
+    mr = crit.get('min_rounds')
+    if isinstance(mr, int) and not isinstance(mr, bool) and mr >= 1: return mr
+    try:
+        cand = int(mr)
+        if cand >= 1: return cand
+    except (TypeError, ValueError):
+        pass
+    return 2 if str(crit.get('env') or env or '') == 'tester_bot' else 1
+
+
+def _pick_test_acceptance(conn, issue_id, env=None, acceptance_id=None):
+    if acceptance_id:
+        row = _one(conn, "SELECT rowid AS _rowid,* FROM acceptances WHERE id=? AND issue_id=? AND kind='test_deliverable'", (str(acceptance_id), str(issue_id)))
+        if row is None: raise WorkLedgerError(f'test_deliverable acceptance not found: {acceptance_id!r}')
+        return row
+    rows = _all(conn, "SELECT rowid AS _rowid,* FROM acceptances WHERE issue_id=? AND kind='test_deliverable' ORDER BY rowid", (str(issue_id),))
+    if not rows: return None
+    def rank(row):
+        crit = _json_obj(row.get('criteria'))
+        req = 0 if row.get('required') == 1 else 1
+        env_ok = 0 if env and str(crit.get('env') or '') == str(env) else 1
+        return (req, env_ok, row.get('_rowid') or 0)
+    row = min(rows, key=rank)
+    row.pop('_rowid', None)
+    return row
+
+
+def record_test_deliverable(conn, *, issue_id, head_sha, env, rounds, passed, failed, cmd='', evidence='', acceptance_id=None):
+    _enum('test env', env, TEST_ENVS)
+    if not isinstance(head_sha, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', head_sha.strip()):
+        raise WorkLedgerError(f'invalid head_sha: {head_sha!r}; expected 40-char git sha')
+    head_sha = head_sha.strip().lower()
+    rounds = _int_pos('rounds', rounds)
+    passed = _int_pos('passed', passed, 0)
+    failed = _int_pos('failed', failed, 0)
+    cmd = str(cmd or '')
+    evidence = str(evidence or '').strip()
+    if not evidence: raise WorkLedgerError('evidence path is required for test_deliverable')
+    now = now_iso()
+    with tx(conn):
+        _get(conn, 'issues', str(issue_id))
+        acc = _pick_test_acceptance(conn, issue_id, env=env, acceptance_id=acceptance_id)
+        if acc is None:
+            raise WorkLedgerError(f'test_deliverable acceptance not found for issue {issue_id}; run acceptance add --kind test_deliverable first')
+        crit = _json_obj(acc.get('criteria'))
+        min_rounds = _test_min_rounds(acc.get('criteria'), env)
+        passed_run = (failed == 0 and rounds >= min_rounds)
+        status = 'passed' if passed_run else ('failed' if failed > 0 else 'in_progress')
+        metrics = {'head_sha': head_sha, 'env': env, 'rounds': rounds, 'passed': passed, 'failed': failed, 'cmd': cmd, 'recorded_at': now}
+        if crit.get('env') and crit.get('env') != env: metrics['criteria_env'] = crit.get('env')
+        fields = {'status': status, 'metrics_json': json.dumps(metrics, ensure_ascii=False, sort_keys=True),
+                  'evidence_ref': evidence,
+                  'measured_b': f'head_sha={head_sha};env={env};rounds={rounds};passed={passed};failed={failed}',
+                  'verified_at': now if status == 'passed' else None, 'updated_at': now}
+        _update(conn, 'acceptances', {'id': acc['id']}, fields)
+        return _one(conn, 'SELECT * FROM acceptances WHERE id=?', (acc['id'],))
+
+
+def check_test_deliverable_gate(conn, *, issue_id, head_sha=None, env=None, allow_waived=False):
+    rows = _all(conn, "SELECT * FROM acceptances WHERE issue_id=? AND kind='test_deliverable' AND required=1 ORDER BY rowid", (str(issue_id),))
+    reasons, checks = [], []
+    if not rows:
+        reasons.append('missing_test_deliverable')
+    want_head = head_sha.strip().lower() if isinstance(head_sha, str) and head_sha.strip() else None
+    for acc in rows:
+        crit = _json_obj(acc.get('criteria'))
+        metrics = _json_obj(acc.get('metrics_json'))
+        crit_env = crit.get('env')
+        min_rounds = _test_min_rounds(acc.get('criteria'), env)
+        areasons = []
+        if acc.get('status') == 'waived' and allow_waived:
+            checks.append({'id': acc['id'], 'ok': True, 'waived': True, 'reasons': []})
+            continue
+        if acc.get('status') != 'passed':
+            areasons.append(f"status_not_passed:{acc['id']}:{acc.get('status')}")
+        m_head = str(metrics.get('head_sha') or '').strip().lower()
+        if not re.fullmatch(r'[0-9a-f]{40}', m_head) or not metrics.get('env') or metrics.get('rounds') is None or metrics.get('failed') is None:
+            areasons.append(f"invalid_metrics:{acc['id']}")
+        if want_head is not None and m_head != want_head:
+            areasons.append(f"head_sha_mismatch:{acc['id']}:{m_head or 'missing'}!={want_head}")
+        try:
+            m_rounds = int(metrics.get('rounds'))
+        except (TypeError, ValueError):
+            m_rounds = -1
+        try:
+            m_failed = int(metrics.get('failed'))
+        except (TypeError, ValueError):
+            m_failed = -1
+        if m_failed != 0:
+            areasons.append(f"failed_gt_zero:{acc['id']}:{m_failed}")
+        if m_rounds < min_rounds:
+            areasons.append(f"rounds_lt_min:{acc['id']}:{m_rounds}<{min_rounds}")
+        m_env = str(metrics.get('env') or '')
+        if crit_env and m_env != str(crit_env):
+            areasons.append(f"env_mismatch:{acc['id']}:{m_env}!={crit_env}")
+        if env and m_env and m_env != str(env):
+            areasons.append(f"gate_env_mismatch:{acc['id']}:{m_env}!={env}")
+        if m_env and m_env not in TEST_ENVS:
+            areasons.append(f"invalid_env:{acc['id']}:{m_env}")
+        checks.append({'id': acc['id'], 'ok': not areasons, 'status': acc.get('status'), 'reasons': areasons,
+                       'min_rounds': min_rounds, 'rounds': m_rounds, 'failed': m_failed, 'head_sha': m_head, 'env': m_env})
+        reasons.extend(areasons)
+    return {'ok': bool(rows) and not reasons, 'issue_id': str(issue_id), 'head_sha': want_head,
+            'reasons': reasons, 'acceptances': checks}
+
+
+def review_submit(conn, *, run_id=None, dispatch_id=None, p0=None, p1=None, p2=None, blocking=None, summary=None, outcome=None, findings_file=None, redundant_dead_branch_only=None, affected_lines=None):
+    now = now_iso()
+    with tx(conn):
+        run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (str(run_id),)) if run_id else None
+        if run is None and dispatch_id: run = _one(conn, 'SELECT * FROM worker_runs WHERE dispatch_id=?', (str(dispatch_id),))
+        if run is None: raise WorkLedgerError('run_not_found', run_id=run_id, dispatch_id=dispatch_id)
+        if run.get('verdict') != 'running':
+            raise WorkLedgerError(f"run_not_running: verdict={run.get('verdict')}", run_id=run['id'], verdict=run.get('verdict'))
+        old_metrics = _review_metrics(run)
+        if outcome is not None or findings_file is not None:
+            if outcome not in ('succeeded', 'failed'):
+                raise WorkLedgerError(f"invalid outcome: {outcome!r}; expected succeeded|failed")
+            if not findings_file: raise WorkLedgerError('findings_file is required with --outcome')
+            fpath = _abs(findings_file)
+            if not os.path.isfile(fpath): raise WorkLedgerError(f'findings_file not found: {fpath}')
+            data = open(fpath, 'rb').read()
+            import hashlib
+            digest = hashlib.sha256(data).hexdigest()
+            verdict = 'ok' if outcome == 'succeeded' else 'error'
+            metrics = dict(old_metrics)
+            metrics.update({'mode': 'find_only', 'outcome': outcome, 'findings_file': fpath,
+                            'findings_sha256': digest, 'findings_bytes': len(data),
+                            'submitted_via': 'review-submit'})
+            if summary is not None: metrics['summary'] = summary
+            fields = {'verdict': verdict, 'finished_at': now, 'summary': summary if summary is not None else run.get('summary'),
+                      'metrics_json': json.dumps(metrics, ensure_ascii=False, sort_keys=True)}
+            _update(conn, 'worker_runs', {'id': run['id']}, fields)
+            updated = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (run['id'],))
+            return {'ok': True, 'run_id': run['id'], 'dispatch_id': run.get('dispatch_id'), 'verdict': verdict,
+                    'mode': 'find_only', 'outcome': outcome, 'findings_file': fpath, 'findings_sha256': digest,
+                    'findings_bytes': len(data), 'acceptance_id': None, 'acceptance_status': None}
+        for name, val in (('p0', p0), ('p1', p1), ('p2', p2)):
+            if val is None or isinstance(val, bool):
+                raise WorkLedgerError(f'{name} is required and must be an integer >= 0')
+            _int_pos(name, val, 0)
+        if blocking is None:
+            raise WorkLedgerError('blocking is required (true|false)')
+        if isinstance(blocking, str):
+            if blocking.strip().lower() not in ('true', 'false', '1', '0', 'yes', 'no'):
+                raise WorkLedgerError(f'invalid blocking: {blocking!r}')
+            blocking = blocking.strip().lower() in ('true', '1', 'yes')
+        p0, p1, p2, blocking = int(p0), int(p1), int(p2), bool(blocking)
+        if blocking != (p0 > 0 or p1 > 0):
+            raise WorkLedgerError(f'blocking_inconsistent: blocking={blocking} but p0={p0}, p1={p1} (must equal p0>0 or p1>0)')
+        micro_metrics = {}
+        if redundant_dead_branch_only is not None or affected_lines is not None:
+            if redundant_dead_branch_only is None or affected_lines is None:
+                raise WorkLedgerError('micro metrics require both --redundant-dead-branch-only and --affected-lines')
+            if isinstance(redundant_dead_branch_only, bool):
+                micro_only = redundant_dead_branch_only
+            elif isinstance(redundant_dead_branch_only, str) and redundant_dead_branch_only.strip().lower() in ('true', 'false', '1', '0', 'yes', 'no'):
+                micro_only = redundant_dead_branch_only.strip().lower() in ('true', '1', 'yes')
+            else:
+                raise WorkLedgerError(f'invalid redundant_dead_branch_only: {redundant_dead_branch_only!r}; expected true|false')
+            if isinstance(affected_lines, bool) or not isinstance(affected_lines, int) or affected_lines < 0:
+                raise WorkLedgerError(f'invalid affected_lines: {affected_lines!r}; expected integer >= 0')
+            micro_metrics = {'redundant_dead_branch_only': micro_only, 'affected_lines': affected_lines}
+        issue_id = run.get('issue_id')
+        if issue_id is None and run.get('ticket_id'):
+            t = _one(conn, 'SELECT issue_id FROM tickets WHERE id=?', (run['ticket_id'],))
+            issue_id = t['issue_id'] if t else None
+        binding = _review_binding_for_run(run, dispatch_id=run.get('dispatch_id') or run['id'], stage=run.get('stage') or '')
+        existing_acc = _review_acceptance_find(conn, issue_id)
+        if existing_acc is not None:
+            cur_b = _review_binding_from_row(existing_acc)
+            if cur_b is not None and not _review_binding_match(cur_b, binding):
+                raise WorkLedgerError('review_binding_stale: acceptance binding does not match run binding', run_id=run['id'],
+                                      current_binding=cur_b, target_binding=binding)
+        passed = (not blocking and p0 == 0 and p1 == 0)
+        verdict = 'ok' if passed else 'blocked'
+        verdict_data = {'p0': p0, 'p1': p1, 'p2_count': p2, 'blocking': blocking,
+                        'summary': summary if summary is not None else '', 'submitted_via': 'review-submit'}
+        verdict_data.update(micro_metrics)
+        metrics = dict(old_metrics); metrics.update(verdict_data)
+        fields = {'verdict': verdict, 'p0': p0, 'p1': p1, 'p2_count': p2, 'blocking': 1 if blocking else 0,
+                  'finished_at': now, 'summary': summary if summary is not None else run.get('summary'),
+                  'metrics_json': json.dumps(metrics, ensure_ascii=False, sort_keys=True)}
+        _update(conn, 'worker_runs', {'id': run['id']}, fields)
+        aid = acc_status = None
+        if issue_id is not None:
+            aid, _ = _review_acceptance_upsert(conn, issue_id, binding=binding, status='passed' if passed else 'failed',
+                                               verdict_data=verdict_data, event_kind='verdict', now=now)
+            acc = _one(conn, 'SELECT * FROM acceptances WHERE id=?', (aid,)) if aid else None
+            acc_status = acc['status'] if acc else None
+        updated = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (run['id'],))
+        return {'ok': True, 'run_id': run['id'], 'dispatch_id': run.get('dispatch_id'), 'verdict': verdict,
+                'p0': p0, 'p1': p1, 'p2_count': p2, 'blocking': blocking, 'passed': passed,
+                'acceptance_id': aid, 'acceptance_status': acc_status, 'binding': binding}
+
+
+def _iso_epoch(val):
+    if val is None: return time.time()
+    if isinstance(val, (int, float)) and not isinstance(val, bool): return float(val)
+    txt = str(val).strip()
+    for fmt in ('%Y-%m-%dT%H:%M:%SZ', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
+        try:
+            import calendar
+            return float(calendar.timegm(time.strptime(txt[:19], fmt)))
+        except ValueError:
+            continue
+    try:
+        return float(txt)
+    except ValueError:
+        return time.time()
+
+
+def _review_passed_row(row):
+    if row.get('verdict') != 'ok': return False
+    if row.get('p0') != 0 or row.get('p1') != 0: return False
+    return row.get('blocking') == 0
+
+
+def _micro_dead_metrics(row):
+    m = _review_metrics(row)
+    p0 = row.get('p0') if row.get('p0') is not None else m.get('p0')
+    p1 = row.get('p1') if row.get('p1') is not None else m.get('p1')
+    aff = m.get('affected_lines')
+    return (p0 == 0 and isinstance(p1, int) and p1 > 0 and m.get('redundant_dead_branch_only') is True
+            and isinstance(aff, int) and not isinstance(aff, bool) and aff < 20)
+
+
+def review_round_status(conn, *, issue_id=None, head_sha=None, round_no=None, window_hours=24, now=None, activity='all'):
+    now_s = _iso_epoch(now)
+    window_s = float(window_hours) * 3600.0
+    params = []
+    where = ["review_level IS NOT NULL", "action IN ('A3','A4')"]
+    if issue_id is not None:
+        where.append('(issue_id=? OR ticket_id IN (SELECT id FROM tickets WHERE issue_id=?))')
+        params.extend([str(issue_id), str(issue_id)])
+    if head_sha:
+        where.append('head_sha=?'); params.append(str(head_sha))
+    rows = _all(conn, "SELECT * FROM worker_runs WHERE " + ' AND '.join(where) + ' ORDER BY started_at, id', params)
+    window_rows = []
+    for r in rows:
+        ts = _iso_epoch(r.get('started_at'))
+        if now_s - ts < window_s:
+            window_rows.append(r)
+    def rnum(r):
+        val = r.get('review_round') if r.get('review_round') is not None else r.get('round_no')
+        try: return int(val)
+        except (TypeError, ValueError): return 0
+    win_rounds = sorted({rnum(r) for r in window_rows if rnum(r) >= 1})
+    target = int(round_no) if round_no is not None else None
+    target_counted = bool(target is not None and target in win_rounds)
+    cap = 3
+    cap_exceeded = bool((target is not None and not target_counted and len(win_rounds) >= cap)
+                        or (target is not None and target > cap and not target_counted)
+                        or (target is None and len(win_rounds) >= cap))
+    passed_rounds = sorted({rnum(r) for r in rows if _review_passed_row(r) and rnum(r) >= 1})
+    last_round_passed = False
+    prior_round = None
+    if target is not None:
+        prev_rows = [r for r in rows if 1 <= rnum(r) < target]
+        if prev_rows:
+            prior_round = max(rnum(r) for r in prev_rows)
+            pl = [r for r in prev_rows if rnum(r) == prior_round]
+            last_round_passed = any(_review_passed_row(r) for r in pl)
+    else:
+        if rows:
+            last_round = max(rnum(r) for r in rows if rnum(r) >= 1) if any(rnum(r) >= 1 for r in rows) else None
+            prior_round = last_round
+            if last_round is not None:
+                last_round_passed = any(_review_passed_row(r) for r in rows if rnum(r) == last_round)
+    prior_passed = last_round_passed if target is not None else False
+    micro_rounds = sorted({rnum(r) for r in rows if 1 <= rnum(r) and _micro_dead_metrics(r)})
+    if target is not None:
+        prev_micro = [n for n in micro_rounds if n < target][-2:]
+    else:
+        prev_micro = micro_rounds[-2:]
+    consecutive_micro = len(prev_micro) >= 2
+    compact = lambda r: {'run_id': r['id'], 'dispatch_id': r.get('dispatch_id'), 'action': r.get('action'),
+                         'round': rnum(r), 'stage': r.get('stage'), 'review_level': r.get('review_level'),
+                         'verdict': r.get('verdict'), 'p0': r.get('p0'), 'p1': r.get('p1'),
+                         'p2_count': r.get('p2_count'), 'blocking': r.get('blocking'), 'head_sha': r.get('head_sha'),
+                         'started_at': r.get('started_at'), 'finished_at': r.get('finished_at')}
+    return {'issue_id': issue_id, 'head_sha': head_sha, 'now': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now_s)),
+            'window_hours': window_hours, 'round_cap': cap, 'rows_total': len(rows),
+            'window_rows': [compact(r) for r in window_rows], 'window_rounds': win_rounds,
+            'rounds_in_window': len(win_rounds), 'target_round': target, 'target_round_already_counted': target_counted,
+            'round_cap_exceeded': cap_exceeded, 'passed_rounds': passed_rounds,
+            'prior_round': prior_round, 'prior_passed': prior_passed, 'last_round_passed': last_round_passed,
+            'micro_rounds': micro_rounds, 'consecutive_micro_rounds': consecutive_micro}
+
+
+def review_dispatch_info(conn, dispatch_id):
+    row = _one(conn, 'SELECT * FROM worker_runs WHERE dispatch_id=?', (str(dispatch_id),)) if dispatch_id else None
+    if row is None:
+        return {'found': False, 'dispatch_id': str(dispatch_id) if dispatch_id else None}
+    rnd = row.get('review_round') if row.get('review_round') is not None else row.get('round_no')
+    passed = _review_passed_row(row)
+    metrics = _review_metrics(row)
+    binding = metrics.get('review_binding') if isinstance(metrics.get('review_binding'), dict) else None
+    acc_info = None
+    if row.get('issue_id'):
+        acc = _review_acceptance_find(conn, row['issue_id'])
+        if acc is not None:
+            cur_b = _review_binding_from_row(acc)
+            acc_info = {'id': acc['id'], 'status': acc['status'], 'metrics': _review_metrics(acc),
+                        'binding': cur_b, 'binding_matches': bool(cur_b and _review_binding_match(cur_b, {**binding, 'stage': row.get('stage') or ''} if binding else _review_binding_for_run(row)))}
+    return {'found': True, 'dispatch_id': str(dispatch_id), 'run_id': row['id'], 'issue_id': row.get('issue_id'),
+            'ticket_id': row.get('ticket_id'), 'action': row.get('action'), 'role': str(row.get('action') or '').lower(),
+            'review_level': row.get('review_level'), 'round': int(rnd or 0), 'round_no': row.get('round_no'),
+            'stage': row.get('stage'), 'head_sha': row.get('head_sha'), 'verdict': row.get('verdict'),
+            'p0': row.get('p0'), 'p1': row.get('p1'), 'p2_count': row.get('p2_count'),
+            'blocking': (bool(row.get('blocking')) if row.get('blocking') is not None else None),
+            'passed': passed, 'started_at': row.get('started_at'), 'finished_at': row.get('finished_at'),
+            'summary': row.get('summary'), 'metrics': metrics, 'acceptance': acc_info}
+
+
+def review_runs_since(conn, since_iso=None, limit=200):
+    if since_iso:
+        rows = _all(conn, "SELECT * FROM worker_runs WHERE review_level IS NOT NULL AND started_at>=? ORDER BY started_at DESC LIMIT ?", (str(since_iso), int(limit)))
+    else:
+        rows = _all(conn, "SELECT * FROM worker_runs WHERE review_level IS NOT NULL ORDER BY started_at DESC LIMIT ?", (int(limit),))
+    return [review_dispatch_info(conn, r.get('dispatch_id')) if r.get('dispatch_id') else {'found': False, 'run_id': r['id']} for r in rows]
 
 # ---------- CLI ----------
 def _add_common(parser, suppress=False):
@@ -2833,6 +3320,11 @@ def _build_cli():
     q = ps.add_parser('add'); _add_common(q, True); _arg(q, '--kind', req=True); _arg(q, '--title', req=True); _arg(q, '--issue', '--issue-id', dest='issue_id'); _arg(q, '--milestone', '--milestone-id', dest='milestone_id'); _arg(q, '--criteria', default=''); _arg(q, '--status', default='pending'); _arg(q, '--required', default='1'); _arg(q, '--mr-repo'); _arg(q, '--mr-iid', type=int); _arg(q, '--baseline-a'); _arg(q, '--measured-b'); _arg(q, '--metrics-json'); _arg(q, '--evidence-ref'); _arg(q, '--due-at'); _arg(q, '--verified-at'); _arg(q, '--id', dest='acceptance_id'); _bind(q, True, acceptance_add, 'kind', 'title', 'issue_id', 'milestone_id', 'criteria', 'status', 'required', 'mr_repo', 'mr_iid', 'baseline_a', 'measured_b', 'metrics_json', 'evidence_ref', 'due_at', 'verified_at', 'acceptance_id')
     q = ps.add_parser('list'); _add_common(q, True); _arg(q, '--issue', '--issue-id', dest='issue_id'); _arg(q, '--milestone', '--milestone-id', dest='milestone_id'); _arg(q, '--status'); _arg(q, '--kind'); _bind(q, False, acceptance_list, 'issue_id', 'milestone_id', 'status', 'kind')
     q = ps.add_parser('update'); _add_common(q, True); q.add_argument('id'); _opts(q, ('--issue', 'issue_id'), ('--milestone', 'milestone_id'), '--kind', '--title', '--criteria', '--status', '--required', '--mr-repo', ('--mr-iid', 'mr_iid', int), '--baseline-a', '--measured-b', '--metrics-json', '--evidence-ref', '--due-at', '--verified-at'); _add_null(q); _bind(q, True, acceptance_update, 'id', fields=ACCEPTANCE_UPD, nullable=('issue_id', 'milestone_id', 'mr_repo', 'mr_iid', 'baseline_a', 'measured_b', 'metrics_json', 'evidence_ref', 'due_at', 'verified_at'))
+    q = ps.add_parser('record-test'); _add_common(q, True); _arg(q, '--issue', '--issue-id', req=True, dest='issue_id'); _arg(q, '--head', '--head-sha', req=True, dest='head_sha'); _arg(q, '--env', req=True); _arg(q, '--rounds', type=int, req=True); _arg(q, '--passed', type=int, req=True); _arg(q, '--failed', type=int, req=True); _arg(q, '--cmd', default=''); _arg(q, '--evidence', default=''); _arg(q, '--acceptance-id'); q.set_defaults(fn=lambda a: _run(a, True, lambda c: record_test_deliverable(c, issue_id=a.issue_id, head_sha=a.head_sha, env=a.env, rounds=a.rounds, passed=a.passed, failed=a.failed, cmd=a.cmd, evidence=a.evidence, acceptance_id=a.acceptance_id)))
+    q = ps.add_parser('check-test'); _add_common(q, True); _arg(q, '--issue', '--issue-id', req=True, dest='issue_id'); _arg(q, '--head', '--head-sha', dest='head_sha'); _arg(q, '--env'); q.set_defaults(fn=_cmd_acceptance_check_test)
+    p = sub.add_parser('review-submit'); _add_common(p, True); _arg(p, '--run-id'); _arg(p, '--dispatch-id'); _arg(p, '--p0', type=int); _arg(p, '--p1', type=int); _arg(p, '--p2', type=int); _arg(p, '--blocking'); _arg(p, '--summary'); _arg(p, '--outcome'); _arg(p, '--findings-file'); _arg(p, '--redundant-dead-branch-only'); _arg(p, '--affected-lines', type=int); p.set_defaults(fn=lambda a: _run(a, True, lambda c: review_submit(c, run_id=a.run_id, dispatch_id=a.dispatch_id, p0=a.p0, p1=a.p1, p2=a.p2, blocking=a.blocking, summary=a.summary, outcome=a.outcome, findings_file=a.findings_file, redundant_dead_branch_only=a.redundant_dead_branch_only, affected_lines=a.affected_lines)))
+    p = sub.add_parser('review_round_status'); _add_common(p, True); _arg(p, '--issue', '--issue-id', dest='issue_id'); _arg(p, '--head', '--head-sha', dest='head_sha'); _arg(p, '--round-no', '--round', type=int, dest='round_no'); _arg(p, '--window-hours', type=float, default=24.0); _arg(p, '--now'); p.set_defaults(fn=lambda a: _run(a, False, lambda c: review_round_status(c, issue_id=a.issue_id, head_sha=a.head_sha, round_no=a.round_no, window_hours=a.window_hours, now=a.now)))
+    p = sub.add_parser('review_dispatch_info'); _add_common(p, True); _arg(p, '--dispatch-id', '--dispatch', req=True, dest='dispatch_id'); p.set_defaults(fn=lambda a: _run(a, False, lambda c: review_dispatch_info(c, a.dispatch_id)))
     p = sub.add_parser('mr'); _add_common(p, True); ps = p.add_subparsers(dest='sub', required=True)
     q = ps.add_parser('upsert'); _add_common(q, True); _arg(q, '--repo', req=True); _arg(q, '--iid', type=int, req=True); _opts(q, ('--head-sha', 'head_sha'), '--state', '--draft', '--author', ('--author-role', 'author_role'), '--title', ('--merge-status', 'merge_status'), '--approval', ('--ci-summary', 'ci_summary'), ('--unresolved-threads', 'unresolved_threads', int), ('--updated-at', 'updated_at'), ('--last-synced-at', 'last_synced_at'), ('--source-branch', 'source_branch'), ('--target-branch', 'target_branch'), '--reviewers', ('--merged-at', 'merged_at'), ('--files-changed', 'files_changed', int), ('--prod-added', 'prod_added', int), ('--prod-deleted', 'prod_deleted', int), ('--test-added', 'test_added', int), ('--test-deleted', 'test_deleted', int)); _add_null(q); q.set_defaults(fn=lambda a: _run(a, True, lambda c: mr_upsert(c, a.repo, a.iid, **_fields(a, MR_FIELDS, ('merged_at',)))))
     q = ps.add_parser('list'); _add_common(q, True); _arg(q, '--repo'); _arg(q, '--iid', type=int); _arg(q, '--state'); _bind(q, False, mr_list, 'repo', 'iid', 'state')
@@ -2849,6 +3341,12 @@ def _build_cli():
     q = sub.add_parser('rehome'); _add_common(q, True); _arg(q, '--from', req=True, dest='from_misc'); _arg(q, '--to', req=True, dest='to_issue'); _arg(q, '--anchor-level', default='L1'); _arg(q, '--evidence', default=''); q.set_defaults(fn=_cmd_rehome)
     q = sub.add_parser('ingest-orca'); _add_common(q, True); _arg(q, '--quick', action='store_true'); _arg(q, '--bot-filter', action='append'); _arg(q, '--orchestration-db'); _arg(q, '--bot-items-db'); _arg(q, '--bots-dir'); q.set_defaults(fn=_cmd_ingest)
     return parser
+def _cmd_acceptance_check_test(args):
+    result = _run(args, False, lambda c: check_test_deliverable_gate(c, issue_id=args.issue_id, head_sha=args.head_sha, env=getattr(args, 'env', None)))
+    _emit(args, result)
+    return 0 if result.get('ok') else 2
+
+
 def _cmd_migrate(args):
     if getattr(args, 'cmd', None) == 'migrate' and getattr(args, 'apply', False):
         result = migrate_apply(db_path=args.db, mr_ledger_db=args.mr_ledger_db, bot_items_db=args.bot_items_db, improvement_json=args.improvement_json, bots_dir=args.bots_dir, owner_author=args.owner_author, preview_json=args.preview_json, report_md=args.report_md, audit_log=args.audit_log)
@@ -2911,6 +3409,7 @@ def main(argv=None):
         args = _build_cli().parse_args(argv)
         json_flag = getattr(args, 'json', False)
         result = args.fn(args)
+        if isinstance(result, int): return result
         if getattr(args, 'cmd', None) not in ('migrate-dry-run', 'migrate', 'rehome', 'ingest-orca'): _emit(args, result)
         return 0
     except AcceptanceGateError as exc:
