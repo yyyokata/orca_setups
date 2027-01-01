@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Single review launcher: `start` runs prep_review_pack + static seats; `verify` runs A4 verdict."""
-import argparse, datetime, fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, datetime, fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, uuid
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import work_ledger_client as wlc
 PREP_SCRIPT = os.environ.get("ORCA_PREP_SCRIPT", os.path.expanduser("~/.orca/bots/shared-rules/prep_review_pack.py"))
-DISPATCH_REG = os.environ.get("ORCA_REVIEW_DISPATCHES", os.path.expanduser("~/.orca/state/review_dispatches.json"))
+DISPATCH_REG = os.environ.get("ORCA_REVIEW_DISPATCHES") or os.path.join(wlc.resolve_orca_root(), "state", "review_dispatches.json")
 ORCA_BIN = os.environ.get("ORCA_CLI_COMMAND", "orca")
 REASONING_MODEL = "provider-secondary/reasoning-model[1m]"
 FRONTIER_MODEL = "auto/frontier-model[1m]"
@@ -127,9 +131,16 @@ def _write_json(path, obj):
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return [st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino]
+    except OSError:
+        return None
 def _admit_round(target, override, record):
     key, head, out_real = target["round_key"], target["head_sha"], os.path.realpath(target["out_dir"])
-    path = os.path.expanduser("~/.orca/state/review_rounds.json"); d = os.path.dirname(path) or "."
+    path = os.environ.get("ORCA_REVIEW_ROUNDS") or os.path.join(wlc.resolve_orca_root(), "state", "review_rounds.json")
+    d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True); fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -162,11 +173,76 @@ def _select_seats(level, round_, full_find):
     return {"L0": [(REASONING_MODEL, "medium", "a4")], "L1": [(FRONTIER_MODEL, "high", "a4")], "L2": [(REASONING_MODEL, "high", "a3")], "L3": [(REASONING_MODEL, "high", "a3"), (FRONTIER_MODEL, "high", "a3")]}.get(level)
 def _tel(action, status="ok", reason="", exit_code=0, **fields):
     try:
-        p = os.environ.get("OPS_TELEMETRY_PATH") or os.path.expanduser("~/.orca/state/ops_telemetry.jsonl"); os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        p = os.environ.get("OPS_TELEMETRY_PATH")
+        if not p: return
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         ts = datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"); rec = {"ts": ts[:-2] + ":" + ts[-2:], "component": "review_launch", "action": action, "status": status, "reason": reason, "exit": int(exit_code)}
         rec.update(fields)
         with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
+
+
+def _ledger_sync_launch(ctx, *, role, level, round_, scope, dispatch_id, stage="", verdict=None, exempt=False,
+                        review_none=False, acceptance_id=None):
+    if not ctx or ctx.get("dry_run"): return None
+    stage_tag = stage or role
+    try:
+        db = wlc.resolve_db_path()
+        if not db or not os.path.isfile(db): return None
+        wl = wlc.load_work_ledger()
+        if wl is None:
+            wlc.emit_telemetry("review_launch", "work_ledger_sync", "error", "work_ledger_unavailable")
+            return None
+        args = ctx["args"]; manifest = ctx.get("manifest") or {}
+        item = getattr(args, "item", None)
+        repo = str(manifest.get("repo") or ctx.get("repo") or "")
+        head_sha = str(manifest.get("head_sha") or ctx.get("head_sha") or "")
+        mr_iid = ctx.get("mr_iid") or manifest.get("mr_iid") or getattr(args, "mr_iid", None)
+        effective_verdict = verdict if isinstance(verdict, dict) else None
+        conn = wl.connect(db, writable=True)
+        try:
+            res = wl.record_review_launch_start(
+                conn, repo=repo, mr_iid=int(mr_iid) if mr_iid not in (None, "") else None,
+                level=level, round_no=round_, action=role.upper(), scope=scope, head_sha=head_sha,
+                stage=stage_tag, dispatch_id=dispatch_id, model=ctx.get("model") or "",
+                effort=ctx.get("effort"), owner_override=bool(ctx.get("owner_override")),
+                dry_run=False, source_channel="c2", item_id=item, acceptance_id=acceptance_id,
+                exempt=bool(exempt), review_none=bool(review_none), verdict=effective_verdict)
+            wlc.emit_telemetry("review_launch", "work_ledger_sync", "ok",
+                               f"stage={stage_tag};recorded={bool(res.get('recorded'))};dispatch={dispatch_id or ''}")
+            return res
+        finally:
+            conn.close()
+    except Exception as exc:
+        wlc.emit_telemetry("review_launch", "work_ledger_sync", "error", f"{type(exc).__name__}: {exc}"[:300])
+        return None
+
+
+def _ledger_sync_completion(*, dispatch_id, verdict, outcome="succeeded", report_path=None, task_id=None,
+                            acceptance_id=None, expect=None):
+    try:
+        db = wlc.resolve_db_path()
+        if not db or not os.path.isfile(db):
+            return None
+        wl = wlc.load_work_ledger()
+        if wl is None:
+            wlc.emit_telemetry("review_launch", "work_ledger_completion", "error", "work_ledger_unavailable")
+            return None
+        conn = wl.connect(db, writable=True)
+        try:
+            res = wl.record_worker_done(conn, dispatch_id=dispatch_id, outcome=outcome, report_path=report_path,
+                                        verdict_data=verdict, task_id=task_id, acceptance_id=acceptance_id,
+                                        source_channel="c2", expect=expect)
+            status = "ok" if res.get("recorded") and not (res.get("details") or {}).get("stale_acceptance") else "error"
+            reason = res.get("reason") or ("stale_review_completion" if (res.get("details") or {}).get("stale_acceptance") else "")
+            wlc.emit_telemetry("review_launch", "work_ledger_completion", status,
+                               f"dispatch={dispatch_id};recorded={bool(res.get('recorded'))};reason={reason}")
+            return res
+        finally:
+            conn.close()
+    except Exception as exc:
+        wlc.emit_telemetry("review_launch", "work_ledger_completion", "error", f"{type(exc).__name__}: {exc}"[:300])
+        return None
 def _bundle_parts(out, m=None):
     try: m = m or json.load(open(os.path.join(out, "manifest.json"), encoding="utf-8"))
     except Exception: m = {}
@@ -314,7 +390,9 @@ def _r2_bloat_reminder(bloat):
             f"rel_growth={bloat.get('rel_growth')}；命中规则：{reasons}。"
             "A4 除核查上轮 P0/P1 是否闭环外，须专项核查返修补丁是否过度工程或引入 >=3 处平行重复分支/路径，"
             "按精简与正确性同权 P1 打回。")
-def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
+def _completion_line(token):
+    return "完成接线命令（写完结果后、结束前必须运行，不得跳过）: " + shlex.join([sys.executable or "python3", os.path.abspath(__file__), "complete", "--token", token])
+def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False, completion_token=None):
     out = os.path.dirname(pack_path)
     lines = _diff_guard(out, a1_inject) + [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: {role}; scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(out, a1_inject)
     if round_ >= 2 and role == "a4":
@@ -331,8 +409,10 @@ def _spec_text(pack_path, role, idx, scope, round_, a1_inject=False):
         lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
     else:
         lines.append(f"结束必须写发现报告到 {os.path.join(out, f'findings-{idx}.md')}。")
+    if completion_token:
+        lines.append(_completion_line(completion_token))
     return "\n".join(lines) + "\n"
-def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inject=False, level=None, base_level=None):
+def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inject=False, level=None, base_level=None, completion_token=None):
     lines = _diff_guard(pack, a1_inject) + [_spec_guard(a1_inject), f"Review pack: {pack_path}", f"Round: R{round_}; role: a4 (verify); scope: {scope}", f"P2/P3 分流：{_triage(scope)}。"] + _pack_inputs(pack, a1_inject)
     lines += [f"Findings: {p}" for p in findings]
     if level:
@@ -344,6 +424,8 @@ def _verify_spec(pack, pack_path, findings, escalate_from, round_, scope, a1_inj
     lines.append("verdict.json 可选字段（兼容旧缺省）：redundant_dead_branch_only: bool、affected_lines: int。")
     if round_ >= 2: lines.append(A4_MICRO_ROUND_GUARD)
     lines.append(f"结束必须写 {os.path.join(pack, 'verdict.json')}：{VERDICT_SCHEMA}；{BLOCKING_RULE}。")
+    if completion_token:
+        lines.append(_completion_line(completion_token))
     return "\n".join(lines) + "\n"
 def _load_verdict(path):
     try:
@@ -364,15 +446,27 @@ def _worker_cmd(title, spec, model, effort, args):
     cmd += ["--agent", "claude", "--model", model, "--effort", effort]
     if args.item is not None: cmd += ["--item", str(args.item)]
     return cmd + ["--task-title", title, "--spec-file", spec]
-def _launch(cmd, dry_run, pack_dir, role, level, round_, scope):
+def _launch(cmd, dry_run, pack_dir, role, level, round_, scope, ledger_ctx=None, stage="", completion_token=None):
     if dry_run:
         print("DRY-RUN:", shlex.join(cmd)); return 0
+    verdict_path = os.path.join(str(pack_dir), "verdict.json")
+    verdict_sig = _file_sig(verdict_path) if completion_token else None
     p = subprocess.run(cmd, text=True, capture_output=True)
     if p.stdout: print(p.stdout, end="" if p.stdout.endswith("\n") else "\n")
     if p.stderr: print(p.stderr, end="", file=sys.stderr)
     m = re.search(r"dispatchId=(\S+)", p.stdout or "")
+    dispatch_id = m.group(1) if m else None
     if m:
-        _register(m.group(1), {"pack_dir": str(pack_dir), "role": role, "level": level, "round": round_, "scope": scope, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")})
+        entry = {"pack_dir": str(pack_dir), "role": role, "level": level, "round": round_, "scope": scope, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+        if completion_token and p.returncode == 0:
+            ctx = ledger_ctx or {}; manifest = ctx.get("manifest") or {}; cargs = ctx.get("args")
+            entry.update({"completion_token": str(completion_token), "stage": stage,
+                          "head_sha": str(manifest.get("head_sha") or ctx.get("head_sha") or ""),
+                          "verdict_path": verdict_path, "verdict_sig_before": verdict_sig,
+                          "item": getattr(cargs, "item", None)})
+        _register(dispatch_id, entry)
+    if p.returncode == 0 and ledger_ctx is not None:
+        _ledger_sync_launch(ledger_ctx, role=role, level=level, round_=round_, scope=scope, dispatch_id=dispatch_id, stage=stage)
     return p.returncode
 def _run_smoke_gate(args, out_dir):
     epath = os.path.join(out_dir, "smoke_evidence.json")
@@ -454,10 +548,12 @@ def _cmd_start(args):
         err = _admit_round(target, override, record=True)
         if err: print(err, file=sys.stderr); return 2
     for idx, (model, effort, role) in enumerate(seats):
+        token = uuid.uuid4().hex
         spec = os.path.join(out_dir, f"spec-r{args.round}-{role}-{idx}.md")
-        with open(spec, "w", encoding="utf-8") as f: f.write(_spec_text(a4_pack if role == "a4" else os.path.join(out_dir, "review-pack.md"), role, idx, scope, args.round, a1.get("inject", False)))
+        with open(spec, "w", encoding="utf-8") as f: f.write(_spec_text(a4_pack if role == "a4" else os.path.join(out_dir, "review-pack.md"), role, idx, scope, args.round, a1.get("inject", False), completion_token=token))
         title = f"[review:{level}][scope:{scope}][action:{role.upper()}][round:R{args.round}] Code review ({repo_name})"
-        rc = _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, out_dir, role, level, args.round, scope) or rc
+        ctx = {"args": args, "manifest": m, "repo": target["repo_root"], "head_sha": target["head_sha"], "model": model, "effort": effort, "dry_run": bool(args.dry_run), "owner_override": bool(_owner_override_active(args))}
+        rc = _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, out_dir, role, level, args.round, scope, ledger_ctx=ctx, stage="start", completion_token=token) or rc
     return rc
 def _cmd_verify(args):
     try:
@@ -477,9 +573,11 @@ def _cmd_verify(args):
     pack_path = _render_a4(args.pack)
     if not pack_path: return 2
     spec = os.path.join(args.pack, f"spec-verify-r{args.round}.md")
-    with open(spec, "w", encoding="utf-8") as f: f.write(_verify_spec(args.pack, pack_path, args.findings, args.escalate_from, args.round, scope, m.get("a1_prep") == "ok", level, base_level))
+    token = uuid.uuid4().hex
+    with open(spec, "w", encoding="utf-8") as f: f.write(_verify_spec(args.pack, pack_path, args.findings, args.escalate_from, args.round, scope, m.get("a1_prep") == "ok", level, base_level, completion_token=token))
     repo_name = os.path.basename(os.path.normpath(args.pack)); title = f"[review:{level}][scope:{scope}][action:A4][round:R{args.round}] Verify review ({repo_name})"
-    return _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, args.pack, "a4", level, args.round, scope)
+    ctx = {"args": args, "manifest": m, "repo": m.get("repo") or "", "head_sha": m.get("head_sha") or "", "model": model, "effort": effort, "dry_run": bool(args.dry_run), "owner_override": bool(_owner_override_active(args))}
+    return _launch(_worker_cmd(title, spec, model, effort, args), args.dry_run, args.pack, "a4", level, args.round, scope, ledger_ctx=ctx, stage="verify", completion_token=token)
 def _slim_final_exempt(scope, level, multi_round, force):
     reasons = []
     if scope != "small": reasons.append(f"scope={scope} (only small can exempt)")
@@ -517,7 +615,7 @@ def _slim_final_out_error(repo_root, out_dir, base_sha, head_sha, dry_run=False)
                 if not isinstance(old_verdict, dict) or old_verdict.get("dry_run") is not True:
                     return f"BLOCKED: --dry-run 拒绝覆写已有真实 verdict.json: {out_dir}"
     return None
-def _slim_final_spec(pack_path, scope, level, a1_inject=False):
+def _slim_final_spec(pack_path, scope, level, a1_inject=False, completion_token=None):
     out = os.path.dirname(pack_path)
     lines = _diff_guard(out, a1_inject) + [
         _spec_guard(a1_inject), f"Review pack: {pack_path}",
@@ -528,6 +626,8 @@ def _slim_final_spec(pack_path, scope, level, a1_inject=False):
         A4_EXHAUSTIVE_SCAN_GUARD,
     ] + _pack_inputs(out, a1_inject)
     lines.append(f"结束必须写 {os.path.join(out, 'verdict.json')}：{SLIM_FINAL_VERDICT_SCHEMA}；{BLOCKING_RULE}；stage 固定为 \"slim-final\"。")
+    if completion_token:
+        lines.append(_completion_line(completion_token))
     return "\n".join(lines) + "\n"
 def _slim_final_triage_evidence(m, dry_run, prep):
     dry_skip = bool(dry_run and "--no-llm-triage" in prep)
@@ -671,6 +771,9 @@ def _cmd_slim_final(args):
         if args.dry_run: verdict["dry_run"] = True
         _write_json(meta["verdict_path"], verdict)
         _write_json(os.path.join(out_dir, "slim_final_meta.json"), meta)
+        if not args.dry_run:
+            ctx = {"args": args, "manifest": m, "repo": target["repo_root"], "head_sha": head_sha, "model": FRONTIER_MODEL, "effort": "high", "dry_run": False, "owner_override": False}
+            _ledger_sync_launch(ctx, role="a4", level=level, round_=1, scope=args.scope, dispatch_id=None, stage=SLIM_FINAL_STAGE, verdict=verdict, exempt=True)
         print(f"{'DRY-RUN ' if args.dry_run else ''}SLIM-FINAL: exempt reason={SLIM_FINAL_EXEMPT_REASON} scope={args.scope} effective_level={level} verdict={meta['verdict_path']}")
         return 0
     a1 = _a1_prep(argparse.Namespace(**{**vars(args), "round": 1}), m, args.a1_prep or "off")
@@ -679,14 +782,16 @@ def _cmd_slim_final(args):
     meta["a1_prep"] = a1
     pack_path = os.path.join(out_dir, "review-pack.md")
     spec = os.path.join(out_dir, "spec-slim-final-0.md")
-    with open(spec, "w", encoding="utf-8") as f: f.write(_slim_final_spec(pack_path, args.scope, level, a1.get("inject", False)))
+    token = uuid.uuid4().hex
+    with open(spec, "w", encoding="utf-8") as f: f.write(_slim_final_spec(pack_path, args.scope, level, a1.get("inject", False), completion_token=token))
     meta["spec"] = spec; meta["seat"] = {"role": "a4", "model": FRONTIER_MODEL, "effort": "high", "count": 1}
     title = f"[review:{level}][scope:{args.scope}][action:A4][slim-final] Final simplification review ({repo_name})"
     cmd = _worker_cmd(title, spec, FRONTIER_MODEL, "high", args)
     if not args.dry_run and os.path.isfile(meta["verdict_path"]): os.unlink(meta["verdict_path"])
     print(f"{'DRY-RUN ' if args.dry_run else ''}SLIM-FINAL: execute reason={reason} seat=gpt:high model={FRONTIER_MODEL} effort=high count=1 spec={spec}")
     try:
-        rc = _launch(cmd, args.dry_run, out_dir, "a4", level, 1, args.scope)
+        ctx = {"args": args, "manifest": m, "repo": target["repo_root"], "head_sha": head_sha, "model": FRONTIER_MODEL, "effort": "high", "dry_run": bool(args.dry_run), "owner_override": False}
+        rc = _launch(cmd, args.dry_run, out_dir, "a4", level, 1, args.scope, ledger_ctx=ctx, stage=SLIM_FINAL_STAGE, completion_token=token)
     except OSError as exc:
         print(f"ERROR: worker-start 启动失败: {type(exc).__name__}: {exc}", file=sys.stderr)
         meta["worker_error"] = f"{type(exc).__name__}: {exc}"
@@ -695,6 +800,48 @@ def _cmd_slim_final(args):
     meta["launched"] = not args.dry_run; meta["worker_rc"] = None if args.dry_run else rc
     _write_json(os.path.join(out_dir, "slim_final_meta.json"), meta)
     return rc
+def _cmd_complete(args):
+    token = str(args.token or "")
+    try:
+        with open(DISPATCH_REG, encoding="utf-8") as f: reg = json.load(f)
+    except Exception: reg = {}
+    found = None
+    if token and isinstance(reg, dict):
+        for did, ent in reg.items():
+            if isinstance(ent, dict) and ent.get("completion_token") == token:
+                found = (did, ent); break
+    if found is None:
+        _tel("review_complete", status="error", reason="invalid_token", exit_code=2)
+        print("ERROR: invalid completion token", file=sys.stderr); return 2
+    dispatch_id, ent = found
+    role = str(ent.get("role") or "")
+    verdict = None
+    if role == "a4":
+        vpath = ent.get("verdict_path") or os.path.join(str(ent.get("pack_dir") or ""), "verdict.json")
+        sig_now = _file_sig(vpath)
+        if sig_now is None or sig_now == ent.get("verdict_sig_before"):
+            _tel("review_complete", status="error", reason="stale_or_missing_verdict", exit_code=2, dispatch=dispatch_id)
+            print(f"ERROR: verdict.json 缺失或未在本轮更新（旧结果不得归属本轮）: {vpath}", file=sys.stderr); return 2
+        verdict = _load_verdict(vpath)
+        if verdict is None:
+            _tel("review_complete", status="error", reason="verdict_invalid", exit_code=2, dispatch=dispatch_id)
+            print(f"ERROR: verdict.json 非法或缺字段: {vpath}", file=sys.stderr); return 2
+    expect = {"head_sha": ent.get("head_sha") or "", "round": ent.get("round"), "stage": ent.get("stage") or "",
+              "role": role.upper(), "level": ent.get("level") or ""}
+    res = _ledger_sync_completion(dispatch_id=dispatch_id, verdict=verdict, outcome=args.outcome or "succeeded",
+                                  report_path=args.report_path, task_id=args.task_id, acceptance_id=args.acceptance_id, expect=expect)
+    if res is None:
+        print("WARN: work ledger unavailable; completion not recorded", file=sys.stderr); return 0
+    reason = res.get("reason") or ""
+    if reason in ("run_not_found", "review_identity_conflict"):
+        _tel("review_complete", status="error", reason=reason, exit_code=2, dispatch=dispatch_id)
+        print(f"ERROR: completion rejected reason={reason} dispatch={dispatch_id}", file=sys.stderr); return 2
+    if (res.get("details") or {}).get("stale_acceptance"):
+        _tel("review_complete", status="error", reason="stale_review_completion", exit_code=2, dispatch=dispatch_id)
+        print(f"ERROR: stale review completion dispatch={dispatch_id}", file=sys.stderr); return 2
+    _tel("review_complete", status="ok", reason=reason or "ok", exit_code=0, dispatch=dispatch_id)
+    print(f"COMPLETE: dispatch={dispatch_id} verdict={res.get('verdict')} reason={reason or 'ok'} recorded={bool(res.get('recorded'))}")
+    return 0
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -730,8 +877,12 @@ def main(argv=None):
     sf.add_argument("--cpp-fact-card", default=None)
     sf.add_argument("--a1-prep", choices=["auto", "on", "shadow", "off"], default=None)
     sf.add_argument("--dry-run", action="store_true")
+    c = sub.add_parser("complete")
+    c.add_argument("--token", required=True); c.add_argument("--outcome", default="succeeded")
+    c.add_argument("--report-path", default=None); c.add_argument("--task-id", default=None); c.add_argument("--acceptance-id", default=None)
     args = parser.parse_args(argv)
     if args.cmd == "start": return _cmd_start(args)
+    if args.cmd == "complete": return _cmd_complete(args)
     return _cmd_slim_final(args) if args.cmd == "slim-final" else _cmd_verify(args)
 if __name__ == "__main__":
     sys.exit(main())

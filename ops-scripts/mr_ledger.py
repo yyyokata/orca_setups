@@ -3,6 +3,10 @@
 from __future__ import annotations
 import argparse, concurrent.futures as cf, contextlib, datetime as dt, fcntl, glob, json, os, re, sqlite3, subprocess, sys, time
 from pathlib import Path
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import work_ledger_client as wlc
 
 
 def _jload(p: str) -> dict:
@@ -19,6 +23,132 @@ ORCA_ROOT = os.environ.get("ORCA_ROOT") or str(_PROF.get("orca_root") or os.path
 DEFAULT_DB = os.environ.get("ORCA_MR_LEDGER_DB") or os.path.join(ORCA_ROOT, "state", "mr_item_ledger.sqlite")
 DEFAULT_ITEMS_DB = os.path.join(ORCA_ROOT, "bot-items.sqlite")
 DEFAULT_SHADOW = os.path.join(ORCA_ROOT, "state", "mr_ledger_shadow.jsonl")
+
+
+def _wl_sync_local(db_path: str) -> list:
+    results = []
+    try:
+        wl_db = wlc.resolve_db_path(local_state=db_path, default_local=DEFAULT_DB)
+        if not wl_db or not os.path.isfile(wl_db):
+            return results
+        if not os.path.isfile(db_path):
+            return results
+        wl = wlc.load_work_ledger(_SCRIPT_DIR)
+        if wl is None:
+            raise RuntimeError("work_ledger_unavailable")
+        loc = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True, timeout=2.0)
+        loc.row_factory = sqlite3.Row
+        try:
+            rows = [dict(r) for r in loc.execute("SELECT * FROM mrs")]
+        finally:
+            loc.close()
+        conn = wl.connect(wl_db, writable=True)
+        synced = routed = 0
+        try:
+            for r in rows:
+                repo = str(r.get("repo") or "")
+                try:
+                    iid = int(r.get("iid") or 0)
+                except Exception:
+                    iid = 0
+                raw_state = str(r.get("state") or "open")
+                state = raw_state if raw_state in wl.MR_STATES else ("closed" if raw_state == "archived" else "open")
+                try:
+                    linked = json.loads(str(r.get("linked_item_ids") or "[]"))
+                except Exception:
+                    linked = []
+                if not isinstance(linked, list):
+                    linked = []
+                existing = conn.execute("SELECT * FROM mrs WHERE repo=? AND iid=?", (repo, iid)).fetchone()
+                existing_links = set(str(x) for x in (wl._mr_issue_ids(conn, repo, iid) if hasattr(wl, "_mr_issue_ids") else []))
+                new_linked = []
+                for raw in linked:
+                    try:
+                        issue = wl._resolve_issue_by_item(conn, raw)
+                    except Exception:
+                        issue = None
+                    if issue is not None and str(issue["id"]) not in existing_links and raw not in new_linked:
+                        new_linked.append(raw)
+
+                def _pick_str(key, default=""):
+                    val = str(r.get(key) or "")
+                    if val:
+                        return val
+                    return str(existing[key]) if existing is not None and existing[key] is not None else default
+
+                def _omit_if_same(key, val):
+                    if existing is not None and existing[key] == val:
+                        return None
+                    return val
+
+                head_val = str(r.get("head_sha") or "")
+                if not head_val and existing is not None:
+                    head_val = str(existing["head_sha"] or "")
+                author_val = _pick_str("author")
+                title_val = _pick_str("title")
+                source_branch_val = _pick_str("source_branch")
+                target_branch_val = _pick_str("target_branch")
+                merged_at_val = _pick_str("merged_at") or None
+                ci_summary_val = _pick_str("ci_summary")
+                merge_status_val = _pick_str("merge_status")
+                approval_val = _pick_str("approval")
+                reviewers_val = _pick_str("reviewers")
+                draft_val = int(r.get("draft") or 0)
+                unresolved_val = int(r.get("unresolved_threads") or 0)
+                updated_val = str(r.get("updated_at") or "") or None
+                acc_id = str(r.get("acceptance_id") or "") or None
+                res = wl.record_mr_sync(
+                    conn,
+                    repo=repo,
+                    iid=iid,
+                    state=state,
+                    head_sha=head_val,
+                    title=_omit_if_same("title", title_val) if title_val else None,
+                    author=_omit_if_same("author", author_val) if author_val else None,
+                    source_branch=_omit_if_same("source_branch", source_branch_val) if source_branch_val else None,
+                    target_branch=_omit_if_same("target_branch", target_branch_val) if target_branch_val else None,
+                    merged_at=_omit_if_same("merged_at", merged_at_val),
+                    ci_summary=_omit_if_same("ci_summary", ci_summary_val) if ci_summary_val else None,
+                    merge_status=_omit_if_same("merge_status", merge_status_val) if merge_status_val else None,
+                    approval=_omit_if_same("approval", approval_val) if approval_val else None,
+                    draft=_omit_if_same("draft", draft_val),
+                    updated_at=updated_val,
+                    reviewers=_omit_if_same("reviewers", reviewers_val) if reviewers_val else None,
+                    unresolved_threads=_omit_if_same("unresolved_threads", unresolved_val),
+                    linked_item_ids=(new_linked or None),
+                    acceptance_id=acc_id,
+                    source_channel="c3",
+                )
+                route_res = None
+                if res.get("recorded"):
+                    synced += 1
+                    if res.get("anchor_level") == "misc":
+                        mr_row = conn.execute("SELECT author_role FROM mrs WHERE repo=? AND iid=?", (repo, iid)).fetchone()
+                        if mr_row is not None and mr_row["author_role"] == "collaborator":
+                            route_res = wl.record_mr_route(conn, repo=repo, iid=iid,
+                                                           workstream=(str(r.get("workstream") or "") or None),
+                                                           author_role="collaborator", source_channel="c3")
+                            if route_res.get("recorded"):
+                                routed += 1
+                results.append({"outcome": res, "route_outcome": route_res, "repo": repo, "iid": iid})
+        finally:
+            conn.close()
+        wlc.emit_telemetry("mr_ledger", "work_ledger_mr_sync", "ok", "", synced=synced, routed=routed)
+    except Exception as exc:
+        wlc.emit_telemetry("mr_ledger", "work_ledger_mr_sync", "error", type(exc).__name__ + ":" + str(exc)[:160])
+    return results
+
+
+def _wl_ingest_quick(db_path: str) -> None:
+    try:
+        wl_db = wlc.resolve_db_path(local_state=db_path, default_local=DEFAULT_DB)
+        if not wl_db or not os.path.isfile(wl_db):
+            return
+        res = wlc.run_quick_ingest(wl_db, env=dict(os.environ), script_dir=_SCRIPT_DIR, timeout=20)
+        wlc.emit_telemetry("mr_ledger", "ingest_orca_quick", "ok" if res.get("ok") else "error",
+                           res.get("reason") or "", rc=res.get("rc"), timeout=res.get("timeout"))
+    except Exception as exc:
+        wlc.emit_telemetry("mr_ledger", "ingest_orca_quick", "error", type(exc).__name__ + ":" + str(exc)[:160])
 COMPARE_FIELDS = ("head_sha", "state", "draft", "author", "title", "merge_status", "approval", "ci_summary", "unresolved_threads", "target_branch")
 MR_DATA_COLS = ("head_sha", "state", "draft", "author", "title", "merge_status", "approval", "ci_summary", "unresolved_threads", "updated_at", "merged_at", "source_branch", "target_branch", "reviewers")
 MR_COLS = ("repo", "iid") + MR_DATA_COLS
@@ -147,6 +277,16 @@ _TAG_TRACK_RE = re.compile(r"\[track:([A-Za-z0-9_-]+)\]", re.I)
 _ITEM_ACTIVE = ("needs_you", "working", "waiting", "planned")
 
 
+def _normalize_wait_kind(raw) -> str:
+    try:
+        if _SCRIPT_DIR not in sys.path:
+            sys.path.insert(0, _SCRIPT_DIR)
+        from common import protocols
+        return protocols.normalize_wait_kind(raw) or ""
+    except Exception:
+        return ""
+
+
 def parse_wait_tag(note: str) -> dict:
     text = note or ""
     m = _WAIT_TAG_RE.search(text)
@@ -160,7 +300,7 @@ def parse_wait_tag(note: str) -> dict:
             k, _, v = part.partition("=")
             kvs[k.strip()] = v.strip()
     mr_scoped = kvs.get("mr", "") or kvs.get("mrs", "")
-    return {"kind": m.group(1), "until": kvs.get("until", ""), "mr": mr_scoped, "mrs": mr_scoped, "reason": kvs.get("reason", ""), "kvs": kvs}
+    return {"kind": _normalize_wait_kind(m.group(1)), "until": kvs.get("until", ""), "mr": mr_scoped, "mrs": mr_scoped, "reason": kvs.get("reason", ""), "kvs": kvs}
 
 
 _HANDOFF_TAG_RE = re.compile(r"\[handoff:[^\]]*\]", re.I)
@@ -409,17 +549,17 @@ def resolve_deferred_mr(mr_row: dict, items_by_mr: dict[str, list[dict]], now_ms
     for it in (items_by_mr.get(key) or []):
         if not isinstance(it, dict) or str(it.get("status") or "") != "waiting":
             continue
-        wk, wu, dn = str(it.get("wait_kind") or ""), str(it.get("wait_until") or ""), str(it.get("decided_note") or "").strip()
+        wk, wu, dn = _normalize_wait_kind(it.get("wait_kind")), str(it.get("wait_until") or ""), str(it.get("decided_note") or "").strip()
         kind, ulabel = "", ""
-        if wk == "owner-deferred":
+        if wk == "owner_deferred":
             ok, ulabel = _check_wait_until(wu, now_ms, tz_offset_h)
             if ok:
-                kind = "owner-deferred"
-        elif wk == "external-approval":
+                kind = "owner_deferred"
+        elif wk == "external_approval":
             if allow_external_approval:
                 ok, ulabel = _check_wait_until(wu, now_ms, tz_offset_h)
                 if ok:
-                    kind = "external-approval"
+                    kind = "external_approval"
         elif dn:
             kind = "decided"
         if not kind:
@@ -439,9 +579,9 @@ def resolve_deferred_mr(mr_row: dict, items_by_mr: dict[str, list[dict]], now_ms
                 if not (wait_ts > 0 and upd_ms is not None and int(upd_ms) > 0 and int(upd_ms) <= wait_ts):
                     continue
         item_id = it.get("item_id")
-        if kind == "owner-deferred":
+        if kind == "owner_deferred":
             label = ("暂缓至" + ulabel) if ulabel else "暂缓"
-        elif kind == "external-approval":
+        elif kind == "external_approval":
             label = ("外批至" + ulabel) if ulabel else "外批"
         else:
             label = "已决"
@@ -788,8 +928,9 @@ def _sync_items(con: sqlite3.Connection, items_db: str) -> int:
             )
             pm = prev_meta.get(item_id) or {}
             decided = str(pm.get("decided_note") or "").strip()
-            if status == "waiting" and (wait_kind in ("owner-deferred", "external-approval") or decided):
-                same_period = str(pm.get("wait_kind") or "") == wait_kind and int(pm.get("wait_ts") or 0) == wait_ts
+            if status == "waiting" and (wait_kind in ("owner_deferred", "external_approval") or decided):
+                prev_wait_kind = _normalize_wait_kind(pm.get("wait_kind")) if pm.get("wait_kind") else ""
+                same_period = prev_wait_kind == wait_kind and int(pm.get("wait_ts") or 0) == wait_ts
                 prev_shas = _parse_shas(pm.get("wait_shas")) if same_period else {}
                 shas = {k: str(v) for k, v in prev_shas.items() if k in mrs and str(v or "").strip()}
                 for key in mrs:
@@ -848,6 +989,7 @@ def sync_items_only(db_path: str = DEFAULT_DB, *, items_db: str = DEFAULT_ITEMS_
                 with con:
                     items_n = _sync_items(con, items_db)
                 track_res = _settle_tracks(con)
+            _wl_sync_local(db_path)
             return {
                 "ok": True,
                 "items_synced": items_n,
@@ -1170,7 +1312,7 @@ def sync_ledger(db_path: str = DEFAULT_DB, *, items_db: str = DEFAULT_ITEMS_DB, 
                     track_res = _settle_tracks(con)
                 except Exception as e:
                     errors.append("items_sync:" + type(e).__name__ + ":" + str(e))
-                return {
+                res = {
                     "ok": not errors, "mode": "full" if full else "incremental",
                     "wall_s": round(time.monotonic() - t0, 2), "calls": calls, "open_mrs": st["open"],
                     "refreshed": st["ref"], "skipped": st["skipped"], "ancient_skipped": st["anc"],
@@ -1179,6 +1321,8 @@ def sync_ledger(db_path: str = DEFAULT_DB, *, items_db: str = DEFAULT_ITEMS_DB, 
                     "unclassified_items": track_res.get("unclassified_items", 0),
                     "errors": errors,
                 }
+                _wl_sync_local(db_path)
+                return res
         finally:
             fcntl.flock(lfp.fileno(), fcntl.LOCK_UN)
 
@@ -1488,6 +1632,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             kwargs["full"] = bool(a.full)
         res = fn(a.db, **kwargs)
+        if res.get("ok") and not res.get("skipped_lock"):
+            _wl_ingest_quick(a.db)
         print(json.dumps(res, ensure_ascii=False, indent=2 if a.shadow else None))
         return 0 if res.get("ok") else 1
     if a.cmd == "sync-items":

@@ -78,6 +78,10 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import work_ledger_client as wlc
 
 
 def _load_local_profile() -> dict[str, Any]:
@@ -2962,7 +2966,64 @@ def _run_ledger_cmd(name: str, args: list[str], timeout_s: int, env: dict[str, s
         _log_ledger_err(f"[{now_str}] [{tag}] sync error: {type(exc).__name__}: {exc}\n", log_file)
 
 
-def _trigger_mr_ledger_sync(env: dict[str, str], log_file: str | None) -> None:
+def _sync_ci_results_to_work_ledger(summary: dict[str, Any] | None, env: dict[str, str], local_state: str | None = None) -> list:
+    results: list = []
+    try:
+        wl_db = wlc.resolve_db_path(env, local_state=local_state, default_local=DEFAULT_STATE_FILE)
+        if not wl_db or not os.path.isfile(wl_db):
+            return results
+        targets: list[tuple[str, int, str, str]] = []
+        for r in ((summary or {}).get("results") or []):
+            if not isinstance(r, dict):
+                continue
+            ev = str(r.get("event") or "")
+            ci = "red" if ev == "ci_failed" else ("green" if ev == "ci_passed_ready" else "")
+            if not ci:
+                continue
+            key = str(r.get("key") or "")
+            if "#" not in key:
+                continue
+            repo, _, num = key.rpartition("#")
+            try:
+                iid = int(num)
+            except Exception:
+                continue
+            targets.append((repo, iid, ci, ev))
+        if not targets:
+            return results
+        wl = wlc.load_work_ledger(os.path.dirname(os.path.abspath(__file__)))
+        if wl is None:
+            raise RuntimeError("work_ledger_unavailable")
+        conn = wl.connect(wl_db, writable=True)
+        try:
+            for repo, iid, ci, ev in targets:
+                res = wl.record_ci_sync(conn, repo=repo, iid=iid, ci_summary=ci, status=ev, source_channel="c3")
+                results.append({"outcome": res, "repo": repo, "iid": iid, "ci": ci, "event": ev})
+                wlc.emit_telemetry("ci_watch", "work_ledger_ci_sync", "ok" if res.get("recorded") else "error",
+                                   res.get("reason") or "", env=env, repo=repo, iid=iid, ci=ci)
+        finally:
+            conn.close()
+    except Exception as exc:
+        wlc.emit_telemetry("ci_watch", "work_ledger_ci_sync", "error", type(exc).__name__ + ":" + str(exc)[:160], env=env)
+    return results
+
+
+def _ingest_orca_quick(env: dict[str, str], log_file: str | None, local_state: str | None = None) -> None:
+    try:
+        wl_db = wlc.resolve_db_path(env, local_state=local_state, default_local=DEFAULT_STATE_FILE)
+        if not wl_db or not os.path.isfile(wl_db):
+            return
+        res = wlc.run_quick_ingest(wl_db, env=env, script_dir=os.path.dirname(os.path.abspath(__file__)), timeout=20, log_file=log_file)
+        wlc.emit_telemetry("ci_watch", "ingest_orca_quick", "ok" if res.get("ok") else "error",
+                           res.get("reason") or "", env=env, rc=res.get("rc"), timeout=res.get("timeout"))
+    except Exception as exc:
+        wlc.emit_telemetry("ci_watch", "ingest_orca_quick", "error", type(exc).__name__ + ":" + str(exc)[:160], env=env)
+
+
+def _trigger_mr_ledger_sync(env: dict[str, str], log_file: str | None, summary: dict[str, Any] | None = None,
+                            local_state: str | None = None) -> None:
+    _sync_ci_results_to_work_ledger(summary, env, local_state)
+    _ingest_orca_quick(env, log_file, local_state)
     if os.environ.get("ORCA_CI_WATCH_SKIP_LEDGER") == "1":
         return
     _run_ledger_cmd("mr_ledger.py", ["sync", "--incremental"], 90, env, log_file)
@@ -3061,7 +3122,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
         if live:
-            _trigger_mr_ledger_sync(env=env, log_file=args.log_file)
+            _trigger_mr_ledger_sync(env=env, log_file=args.log_file, summary=summary, local_state=args.state_file)
         return 0
 
     return 2

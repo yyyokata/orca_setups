@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Improvement ledger SSOT and <=12000B Markdown pack renderer."""
 import argparse, contextlib, datetime as dt, fcntl, json, os, pathlib, re, sqlite3, sys, tempfile
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import work_ledger_client as wlc
 CST = dt.timezone(dt.timedelta(hours=8))
 STAGES = {"plan": "规划", "code": "编码", "apply": "落地(Apply)", "ab": "效果实测(A/B)", "verified": "已闭环(A/B达标)", "canceled": "已取消"}
 NOTES = {"plan": "plan_note", "code": "code_note", "apply": "apply_note", "ab": "apply_note", "verified": "apply_note", "canceled": "apply_note"}
@@ -20,6 +24,94 @@ UNTIL_RE = re.compile(r"(?i)\b(?:until|check|sla|by)\s*[:=]\s*(?:\d{4}-)?(\d{2}-
 PAIRED_AB_RE = re.compile(r"(?:->|→|\bvs\.?\b|对比|较基线|较改前|A\([^)]*\).*B\()", re.I)
 PENDING_RE = re.compile(r"待(?:[\+\d]|实盘|复核|验|观察|首跑|今晚|Planner)|回溯中|验收中")
 ALLOWED_REVIEWERS = frozenset({"Planner", "planner", "owner"})
+
+
+def _wl_sync_improvement(it: dict, *, json_path: str | None = None):
+    try:
+        rec_id = it.get("id")
+        item_id = it.get("item_id")
+        if item_id is None or str(item_id).strip() == "":
+            sys.stderr.write(f"improvement_ledger: work_ledger sync skipped (no item_id) id={rec_id}\n")
+            wlc.emit_telemetry("improvement_ledger", "work_ledger_improvement_sync", "skipped", "no_item_id", improvement_id=rec_id)
+            return None
+        wl_db = wlc.resolve_db_path(local_state=json_path, default_local=JSON_PATH)
+        if not wl_db or not os.path.isfile(wl_db):
+            return None
+        wl = wlc.load_work_ledger(_SCRIPT_DIR)
+        if wl is None:
+            raise RuntimeError("work_ledger_unavailable")
+        conn = wl.connect(wl_db, writable=True)
+        try:
+            issue = wl._resolve_issue_by_item(conn, item_id)
+            if issue is None:
+                sys.stderr.write(f"improvement_ledger: work_ledger sync skipped (item_id={item_id} has no issue) id={rec_id}\n")
+                wlc.emit_telemetry("improvement_ledger", "work_ledger_improvement_sync", "skipped", "item_not_found", improvement_id=rec_id, item_id=item_id)
+                return None
+            stage = str(it.get("stage") or "plan")
+            status = {"plan": "pending", "code": "in_progress", "apply": "in_progress",
+                      "ab": "in_progress", "verified": "passed", "canceled": "waived"}.get(stage, "pending")
+            title = clean(it.get("title") or "")[:120] or f"improvement {rec_id}"
+            ab_raw = clean(it.get("ab_metrics") or "")
+            base_a, meas_b = split_ab_metrics(ab_raw) if ab_raw else ("", "")
+            now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            evidence_ref = f"improvement:{rec_id}:stage={stage}"
+            ev_pat = f"improvement:{rec_id}:%"
+            existing = conn.execute("SELECT * FROM acceptances WHERE issue_id=? AND kind='ab_eval' AND (evidence_ref LIKE ? OR title LIKE ?) ORDER BY id LIMIT 1",
+                                    (issue["id"], ev_pat, f"[improvement:{rec_id}]%")).fetchone()
+            updated_at = it.get("updated_at") or ""
+            if not updated_at and existing is not None:
+                try:
+                    updated_at = json.loads(existing["metrics_json"] or "{}").get("updated_at") or ""
+                except Exception:
+                    updated_at = ""
+            metrics = json.dumps({"improvement_id": rec_id, "stage": stage, "item_id": item_id,
+                                  "title": title, "ab_metrics": ab_raw, "next_check": clean(it.get("next_check") or ""),
+                                  "updated_at": updated_at or now}, ensure_ascii=False, sort_keys=True)
+            verified_at = None
+            if status == "passed":
+                if existing is not None and existing["verified_at"]:
+                    verified_at = existing["verified_at"]
+                else:
+                    verified_at = it.get("closed_at") or now
+            fields = {"status": status, "title": f"[improvement:{rec_id}] {title}", "criteria": f"improvement stage={stage}",
+                      "baseline_a": base_a or None, "measured_b": meas_b or None, "metrics_json": metrics,
+                      "evidence_ref": evidence_ref, "verified_at": verified_at}
+            if existing is not None:
+                if all(existing[k] == v for k, v in fields.items()):
+                    out = {"recorded": False, "reason": "duplicate_noop_same_state", "anchor_level": "L1",
+                           "entity_key": f"acceptance:{existing['id']}", "status": status, "target_tables": []}
+                    wlc.emit_telemetry("improvement_ledger", "work_ledger_improvement_sync", "ok", out["reason"],
+                                       improvement_id=rec_id, item_id=item_id, issue_id=issue["id"], stage=stage, acceptance_status=status)
+                    out.update({"issue_id": issue["id"], "item_id": item_id, "stage": stage,
+                                "acceptance_status": status, "improvement_id": rec_id, "acceptance_id": existing["id"]})
+                    return out
+                res = wl.record_acceptance_update(conn, existing["id"], source_channel="c4", **fields)
+                ok = bool(res.get("recorded"))
+                reason = res.get("reason") or ""
+                out = dict(res)
+                acc_id = existing["id"]
+            else:
+                row = wl.acceptance_add(conn, "ab_eval", fields["title"], issue_id=issue["id"], criteria=fields["criteria"],
+                                        status=status, required=1, baseline_a=fields["baseline_a"], measured_b=fields["measured_b"],
+                                        metrics_json=metrics, evidence_ref=evidence_ref, verified_at=verified_at)
+                acc_id = row.get("id") if isinstance(row, dict) else None
+                ok = bool(acc_id)
+                reason = "" if ok else "acceptance_add_failed"
+                out = {"recorded": ok, "reason": reason or None, "anchor_level": "L1",
+                       "entity_key": f"acceptance:{acc_id}" if acc_id else None,
+                       "status": row.get("status") if isinstance(row, dict) else None,
+                       "target_tables": ["acceptances"] if ok else []}
+            wlc.emit_telemetry("improvement_ledger", "work_ledger_improvement_sync", "ok" if ok else "error", reason,
+                               improvement_id=rec_id, item_id=item_id, issue_id=issue["id"], stage=stage, acceptance_status=status)
+            out.update({"issue_id": issue["id"], "item_id": item_id, "stage": stage,
+                        "acceptance_status": status, "improvement_id": rec_id, "acceptance_id": acc_id})
+            return out
+        finally:
+            conn.close()
+    except Exception as exc:
+        sys.stderr.write(f"improvement_ledger: work_ledger sync failed id={it.get('id')}: {type(exc).__name__}: {exc}\n")
+        wlc.emit_telemetry("improvement_ledger", "work_ledger_improvement_sync", "error", type(exc).__name__ + ":" + str(exc)[:160], improvement_id=it.get("id"))
+        return None
 
 def parse_ts(v):
     try: t = dt.datetime.fromisoformat(str(v or "")); return (t if t.tzinfo else t.replace(tzinfo=CST)).astimezone(CST)
@@ -313,6 +405,9 @@ def cmd_sync(a):
             elif _substantive_newer(it, row, entry, upd): stale.append({"id": it.get("id"), "item_id": it.get("item_id"), "reason": "item_newer"})
         if changed: data["updated_at"] = now.isoformat(timespec="seconds"); write_atomic(a.json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         res = render(data, a.out, a.max_bytes, stale_ids=[s["id"] for s in stale])
+        for it in items:
+            if not _is_standalone(it):
+                _wl_sync_improvement(it, json_path=a.json)
         return {"ok": True, "changed": changed, "synced_closed": closed, "synced_active": active, "stale": stale, "bytes": res["bytes"], "total": res["total"], "active": res["active"], "verified": res["verified"], "db_available": db_ok}
 def main():
     common = argparse.ArgumentParser(add_help=False)
@@ -363,6 +458,7 @@ def main():
                 it["updated_at"] = now_iso
             data["updated_at"] = now_iso
             write_atomic(a.json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            _wl_sync_improvement(rec if a.cmd == "add" else it, json_path=a.json)
             print(json.dumps(render(data, a.out, a.max_bytes), ensure_ascii=False)); return 0
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"error: {exc}\n"); return 1
