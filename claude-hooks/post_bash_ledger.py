@@ -11,35 +11,33 @@ def _ctx():
     try: r = (os.environ.get('ORCA_ROOT') or '').strip() or (__import__('json').load(open(os.path.expanduser('~/.orca/local-profile.json'), encoding='utf-8')).get('orca_root') or '').strip()
     except Exception: r = (os.environ.get('ORCA_ROOT') or '').strip()
     r = os.path.abspath(os.path.expanduser(r)) if r else os.path.abspath(os.path.expanduser('~/.orca')); db = os.path.abspath(os.path.expanduser(d)) if d else os.path.join(r, 'state', 'work_ledger.sqlite'); audit = os.path.abspath(os.path.expanduser(a)) if a else os.path.join(os.path.dirname(db), 'work_ledger_audit.jsonl'); c = os.path.join(r, 'bots', 'shared-rules', 'work_ledger.py'); return r, db, s or (c if os.path.isfile(c) else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'shared-rules', 'work_ledger.py')), audit
-def _quoted_ok(s):
-    q=None;i=0
-    while i<len(s):
-        c=s[i];i+=1;q=None if q and c==q else (q or (c if c in ('"',"'") or (c=='\\' and i>=len(s)) else None));i+=i<len(s) and c=='\\' and (q is None or q=='"')
-    return not q
+def _body(s, M='(\n[ "$__pbg_e" = 1 ] && builtin set -e\nif [ "$__pbg_ok" = 1 ]; then exec >"$__pbg_log" 2>&1; fi\n', S='\n); __pbg_rc=$?; __pbg_done=1; ', T='if [ -n "$__pbg_old_exit" ]; then builtin eval "$__pbg_old_exit"; else builtin trap - EXIT; fi; '): i = s.find(M); k = s.find('\n', i + len(M)) if i >= 0 else -1; e = s.rfind(S); pre = s[i + len(M):k] if k >= 0 else ''; return s[k + 1:e] if (pre == ':' or (pre.startswith('builtin trap ') and pre.endswith(' EXIT'))) and e >= k + 1 and s[e + len(S):].startswith(T) else None
+def _resp_ok(o, r, t): return not (o.get('is_interrupt') is True or o.get('is_error') is True or o.get('error') not in (None, '', False) or t.get('run_in_background') not in (None, False, '', 'false', 'False')) and (isinstance(r, str) or (isinstance(r, dict) and r.get('is_error') is not True and r.get('exit_code') in (None, 0) and r.get('interrupted') in (None, False) and not r.get('backgroundTaskId') and not r.get('backgroundOutputPath') and r.get('timedOutAfterMs') is None))
 def main():
     try:
         raw = sys.stdin.read()
         if 'orca' not in raw and '\\u' not in raw and raw.lstrip().startswith('{') and raw.rstrip().endswith('}'): return
-        try: import os, _json; scan = _json.make_scanner(type('C', (), {'strict': True, 'object_hook': None, 'object_pairs_hook': None, 'parse_float': float, 'parse_int': int, 'parse_constant': lambda *a: None, 'memo': {}, 'parse_string': _json.scanstring, 'parse_object': None, 'parse_array': None})())
-        except Exception: scan = None
-        try: obj = scan(raw, 0)[0] if scan else __import__('json').loads(raw)
+        try: import os; obj = __import__('json').loads(raw)
         except Exception: _tel('hook', 'error', 'invalid_json'); return
-        if (not isinstance(obj, dict) or obj.get('tool_name') != 'Bash' or not isinstance((resp := obj.get('tool_response')), dict) or resp.get('is_error') is True or (resp.get('exit_code') not in (None, 0)) or not isinstance((cmd := (obj.get('tool_input') or {}).get('command') if isinstance(obj.get('tool_input'), dict) else None), str) or 'orca' not in cmd or cmd.lstrip().startswith('#')): return
-        try: toks = [t.strip('"\'') for t in cmd.split()[:3]] if _quoted_ok(cmd) else (_ for _ in ()).throw(ValueError('quote'))
+        if not isinstance(obj, dict) or obj.get('tool_name') != 'Bash' or not isinstance(ti := obj.get('tool_input'), dict) or not _resp_ok(obj, obj.get('tool_response'), ti): return
+        if not isinstance(cmd := ti.get('command'), str) or (s := cmd.lstrip()).startswith('#') or 'orca' not in s: return
+        if s.startswith('__pbg_log='):
+            if (s := _body(s)) is None: _tel('hook', 'error', 'wrapper_unparsed'); return
+            s = s.lstrip()
+            if s.startswith('#') or 'orca' not in s: return
+        try: lx = __import__('shlex').shlex(s, posix=True); lx.whitespace_split = True; toks = list(lx)
         except Exception: _tel('hook', 'error', 'shlex_error'); return
-        if not toks or toks[0].rsplit('/', 1)[-1] != 'orca' or not (len(toks) >= 2 and (toks[1] == 'orchestration' or (toks[1] == 'bot' and len(toks) >= 3 and toks[2] == 'item'))): return
+        if len(toks) < 2 or toks[0].rsplit('/', 1)[-1] != 'orca' or not (toks[1] == 'orchestration' or (toks[1] == 'bot' and len(toks) >= 3 and toks[2] == 'item')): return
         if (os.environ.get('ORCA_WORK_LEDGER_DISABLE') or '').strip().lower() in ('1', 'true', 'yes', 'on'): _tel('hook', 'skip', 'disabled'); return
         root, db, script, audit = _ctx(); import fcntl, select
         if (os.environ.get('ORCA_TEST_MODE') or '').strip().lower() in ('1', 'true', 'yes', 'on') and not (os.environ.get('ORCA_WORK_LEDGER_DB') or '').strip() and not (os.environ.get('ORCA_ROOT') or '').strip(): _tel('hook', 'skip', 'test_mode_no_db'); return
-        try: lf = open(db + '.ingest.lock', 'a+')
-        except Exception as exc: _tel('hook', 'error', 'lock_open_failed', error=type(exc).__name__); return
-        try: fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try: lf = open(db + '.ingest.lock', 'a+'); fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: _tel('hook', 'skip', 'lock_busy'); return
+        except Exception as exc: _tel('hook', 'error', 'lock_open_failed', error=type(exc).__name__); return
         env = dict(os.environ, ORCA_WORK_LEDGER_LOCK_HELD='1', WORK_LEDGER_AUDIT_LOG=audit, ORCA_WORK_LEDGER_SILENT='1', PYTHONDONTWRITEBYTECODE='1'); cache = os.path.join(os.path.dirname(db), '.work_ledger_pyc'); cmdline = [sys.executable, '-I', '-B', '-S', '-c', _CHILD, cache, script, 'ingest-orca', '--quick', '--db', db, '--audit-log', audit]; dn = os.open('/dev/null', os.O_RDWR)
         try: pid = os.posix_spawn(cmdline[0], cmdline, env, file_actions=[(os.POSIX_SPAWN_DUP2, dn, 0), (os.POSIX_SPAWN_DUP2, dn, 1), (os.POSIX_SPAWN_DUP2, dn, 2)])
         finally: os.close(dn)
-        try:
-            fd = os.pidfd_open(pid, 0); select.select([fd], [], [], 1.85)[0] or (_ for _ in ()).throw(TimeoutError); _, status = os.waitpid(pid, 0); rc = os.waitstatus_to_exitcode(status); os.close(fd)
+        try: fd = os.pidfd_open(pid, 0); select.select([fd], [], [], 1.85)[0] or (_ for _ in ()).throw(TimeoutError); _, status = os.waitpid(pid, 0); rc = os.waitstatus_to_exitcode(status); os.close(fd)
         except Exception:
             for f in (lambda: os.kill(pid, 9), lambda: os.waitpid(pid, 0)):
                 try: f()
