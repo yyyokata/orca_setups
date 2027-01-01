@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Minimal Item 460 SHADOW rules; never changes allow/deny, fail-open."""
+"""Item 460 SHADOW rules; never changes allow/deny, fail-open.
+
+Item 487 planner/broadcast/guard contracts live in _pre_bash_core.py. This
+module is intentionally small (~200 lines) and only observes SHADOW hits;
+shell AST analysis is lazily imported from _shell_ast.py when needed.
+"""
 import json, os, re, shlex, sys, time
 RULE_BARE_BOT_TO = "bare_bot_to_shadow"
 RULE_DUP_REPLY_MSGID = "dup_reply_msgid_shadow"
@@ -11,13 +16,22 @@ STATE_ENV = "ORCA_HOME_SHADOW_STATE"
 _BARE = frozenset({"bot:Planner", "bot:Utility", "bot:Utility"})
 _BOOL = frozenset({"--json", "--full", "--help", "-h"})
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_OWNER_RE = re.compile(r"(?:^|[;&|]\s*)ORCA_OWNER_OVERRIDE=1\b")
 _REDIR_RE = re.compile(r"^\d*(&>>|&>|>>|>\||<>|<<<|<<|>&|<&|>|<)(.*)$")
 _WRITE_REDIR = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _WRITE_ANY = frozenset({"mv", "tee", "truncate", "touch", "rm", "unlink", "shred", "chmod", "chown", "chgrp"})
 _WRITE_LAST = frozenset({"cp", "install", "rsync", "ln"})
 _PY = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _SEP = set(";&|()\n")
+
+
+def _shell_ast_mod():
+    try:
+        import _shell_ast as _sa
+        return _sa
+    except Exception:
+        return None
+
+
 def _home(): return os.path.normpath(os.environ.get("HOME") or os.path.expanduser("~"))
 def _protected(tok, home):
     raw = str(tok or "").strip().strip("'\"")
@@ -53,7 +67,7 @@ def _cmd_tokens(seg, exec_tokens):
     i = 0
     while i < len(ex) and (os.path.basename(ex[i]) == "env" or _ASSIGN.match(ex[i])): i += 1
     return ex[i:]
-def _flags(args, names):
+def _hsg_flags(args, names):
     found = {n: [] for n in names}; i = 0
     while i < len(args):
         tok = args[i]
@@ -70,7 +84,7 @@ def _flags(args, names):
     return found
 def _bare(args):
     if "--help" in args or "-h" in args: return None
-    f = _flags(args, ("--to", "--chat", "--item"))
+    f = _hsg_flags(args, ("--to", "--chat", "--item"))
     if f["--chat"] or f["--item"]: return None
     hit = next((str(v).strip() for v in f["--to"] if str(v).strip() in _BARE), None)
     return f"to={hit} missing --chat/--item" if hit else None
@@ -159,35 +173,49 @@ def observe(cmd, payload=None, sid="", *, tel=None, owner_override=None, strip_h
     hits = []
     try:
         if not isinstance(cmd, str) or not cmd: return hits
-        if os.environ.get("ORCA_OWNER_OVERRIDE") == "1" or _OWNER_RE.search(cmd): return hits
+        if os.environ.get("ORCA_OWNER_OVERRIDE") == "1": return hits
+        if "orchestration" not in cmd and ".claude/hooks/" not in cmd and ".orca/bots/bot-4/scripts/" not in cmd:
+            return hits
         if owner_override is not None:
             try:
                 if owner_override(cmd): return hits
             except Exception: pass
-        if "orchestration" not in cmd and ".claude/hooks/" not in cmd and ".orca/bots/bot-4/scripts/" not in cmd:
-            return hits
+        elif "ORCA_OWNER_OVERRIDE" in cmd:
+            ast = _shell_ast_mod()
+            if ast is not None:
+                try:
+                    if ast.owner_override_cmd(cmd): return hits
+                except Exception: pass
         session_id = sid
         if not session_id and isinstance(payload, dict): session_id = str(payload.get("session_id") or "")
         if not session_id: session_id = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "")
-        text = strip_heredocs(cmd) if strip_heredocs else cmd
-        segs = (lex_segments(text) or []) if lex_segments else _default_segments(text)
         home, now_ts = _home(), (float(now) if now is not None else time.time())
         reply_ids = []
-        for seg in segs:
-            if not seg: continue
-            ex = _cmd_tokens(seg, exec_tokens)
-            if len(ex) >= 3 and "orca" in os.path.basename(ex[0]).lower() and ex[1] == "orchestration":
-                sub, args = ex[2], ex[3:]
+        if "orchestration" in cmd:
+            ast = _shell_ast_mod()
+            invs = []
+            if ast is not None:
+                try: invs = ast.orca_invocations(cmd)
+                except Exception: invs = []
+            for group, sub, args in invs:
+                if group != "orchestration":
+                    continue
                 if sub == "send":
                     detail = _bare(args)
                     if detail:
                         hits.append(RULE_BARE_BOT_TO); _emit(RULE_BARE_BOT_TO, session_id, detail, tel, stream)
                 elif sub == "reply":
-                    mid = next((str(v).strip() for v in _flags(args, ("--id",))["--id"] if str(v).strip()), "")
+                    mid = next((str(v).strip() for v in _hsg_flags(args, ("--id",))["--id"] if str(v).strip()), "")
                     if mid: reply_ids.append(mid)
-            detail = _direct(seg, ex, home)
-            if detail:
-                hits.append(RULE_DIRECT_PROD_EDIT); _emit(RULE_DIRECT_PROD_EDIT, session_id, detail, tel, stream)
+        if ".claude/hooks/" in cmd or ".orca/bots/bot-4/scripts/" in cmd:
+            text = strip_heredocs(cmd) if strip_heredocs else cmd
+            segs = (lex_segments(text) or []) if lex_segments else _default_segments(text)
+            for seg in segs:
+                if not seg: continue
+                ex = _cmd_tokens(seg, exec_tokens)
+                detail = _direct(seg, ex, home)
+                if detail:
+                    hits.append(RULE_DIRECT_PROD_EDIT); _emit(RULE_DIRECT_PROD_EDIT, session_id, detail, tel, stream)
         if reply_ids:
             path = state_path or os.environ.get(STATE_ENV) or os.path.expanduser(DEFAULT_STATE)
             for mid in _record(path, session_id, reply_ids, now_ts):
