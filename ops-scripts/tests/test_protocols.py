@@ -119,7 +119,7 @@ def _compact(result):
 
 class TestConstants(unittest.TestCase):
     def test_protocol_version_and_protocol_enums(self):
-        self.assertEqual(PROTOCOL_VERSION, "2.0.0")
+        self.assertEqual(PROTOCOL_VERSION, "3.0.0")
         self.assertEqual(ACTION_KINDS, frozenset({"A0", "A1", "A2", "A3", "A4", "A5"}))
         self.assertEqual(SCOPE_KINDS, frozenset({"small", "medium", "large"}))
         self.assertEqual(WAIT_KINDS, frozenset({"in_flight", "external_merge", "owner_paused", "external_approval", "env_window", "owner_deferred", "ci_running"}))
@@ -138,6 +138,9 @@ class TestConstants(unittest.TestCase):
         self.assertEqual(ESCALATE_TARGETS, frozenset({"Planner", "Lead", "Utility", "惊舟", "测试员"}))
         self.assertEqual(BRIDGE_STATES, frozenset({"qa_closed", "item_synced", "needs_owner"}))
         self.assertEqual(BOT_ROUTE_TARGETS, frozenset({"Planner", "Lead", "Utility", "惊舟"}))
+        self.assertEqual(dict(P.LEGACY_BOT_ALIASES), {"Utility": "Utility"})
+        self.assertEqual(P.normalize_bot_name("Utility"), "Utility")
+        self.assertEqual(P.normalize_bot_name("Utility"), "Utility")
 
     def test_stage2_entity_enums_exact(self):
         expected = {
@@ -146,11 +149,11 @@ class TestConstants(unittest.TestCase):
             "ISSUE_STATUSES": {"open", "active", "done", "canceled"},
             "DEP_KINDS": {"blocks", "relates_to"},
             "TICKET_STATUSES": {"working", "waiting", "needs_you", "handed_off", "closed"},
-            "ACCEPTANCE_KINDS": {"mr_merge", "deploy_smoke", "ab_eval", "deliverable"},
+            "ACCEPTANCE_KINDS": {"mr_merge", "deploy_smoke", "ab_eval", "deliverable", "test_deliverable"},
             "ACCEPTANCE_STATUSES": {"pending", "in_progress", "passed", "failed", "waived"},
             "MR_STATES": {"open", "merged", "closed"},
             "MR_RELATIONS": {"deliverable", "review_target", "reference"},
-            "RUN_VERDICTS": {"running", "ok", "blocked", "paused", "error"},
+            "RUN_VERDICTS": {"running", "ok", "blocked", "paused", "error", "test_rejected"},
             "BROADCAST_ENTITY_TYPES": {"issue", "ticket", "mr", "acceptance"},
             "AUTHOR_ROLES": {"owner", "collaborator"},
             "SYSTEM_FROM_HANDLES": {"orca:items", "orca:background-tasks", "chat-bridge", "ci-watcher",
@@ -544,6 +547,7 @@ class TestLineParsers(unittest.TestCase):
             "[[ESCALATE:Planner]]": {"target": "Planner", "is_legacy_alias": False},
             "[[ESCALATE:Lead]]  \t": {"target": "Lead", "is_legacy_alias": False},
             "[[ESCALATE:Utility]]\nbody": {"target": "Utility", "is_legacy_alias": False},
+            "[[ESCALATE:Utility]]\nbody": {"target": "Utility", "is_legacy_alias": False},
             "[[ESCALATE:惊舟]]": {"target": "惊舟", "is_legacy_alias": False},
             "[[ESCALATE:测试员]]": {"target": "测试员", "is_legacy_alias": False},
             "[ESCALATE:Planner]": {"target": "Planner", "is_legacy_alias": True},
@@ -589,10 +593,12 @@ class TestLineParsers(unittest.TestCase):
             "/bot Planner 请核对 Stage 2 排期": {"bot": "Planner", "text": "请核对 Stage 2 排期", "is_legacy_prefix": False},
             "/bot Lead 请跟进": {"bot": "Lead", "text": "请跟进", "is_legacy_prefix": False},
             "/bot Utility": {"bot": "Utility", "text": "", "is_legacy_prefix": False},
+            "/bot Utility": {"bot": "Utility", "text": "", "is_legacy_prefix": False},
             "/bot 惊舟\n第二行": {"bot": "惊舟", "text": "第二行", "is_legacy_prefix": False},
             "/bot\tPlanner\thi": {"bot": "Planner", "text": "hi", "is_legacy_prefix": False},
             "/Planner 请核对": {"bot": "Planner", "text": "请核对", "is_legacy_prefix": True},
             "/Lead": {"bot": "Lead", "text": "", "is_legacy_prefix": True},
+            "/Utility\n第二行": {"bot": "Utility", "text": "第二行", "is_legacy_prefix": True},
             "/Utility\n第二行": {"bot": "Utility", "text": "第二行", "is_legacy_prefix": True},
             "/惊舟  hello  ": {"bot": "惊舟", "text": "hello", "is_legacy_prefix": True},
         }

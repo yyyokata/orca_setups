@@ -13,25 +13,54 @@ except Exception:  # pragma: no cover
 
 _HERE = Path(__file__).resolve().parent
 def _load_profile():
+    raw = os.environ.get('ORCA_LOCAL_PROFILE')
+    if raw and str(raw).strip(): path = Path(os.path.expanduser(str(raw).strip()))
+    else:
+        sibling = _HERE / 'local-profile.json'
+        path = sibling if sibling.is_file() else Path.home() / '.orca' / 'local-profile.json'
     try:
-        data = json.loads((Path.home() / '.orca' / 'local-profile.json').read_text(encoding='utf-8'))
+        data = json.loads(path.read_text(encoding='utf-8'))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError): return {}
 _PROFILE = _load_profile()
-_CFG = _PROFILE.get('review_pack') if isinstance(_PROFILE.get('review_pack'), dict) else {}
+def _cfg_section(profile):
+    sec = profile.get('prep_review_pack') if isinstance(profile, dict) else None
+    if not isinstance(sec, dict) and isinstance(profile, dict) and isinstance(profile.get('review_pack'), dict): sec = profile.get('review_pack')
+    return sec if isinstance(sec, dict) else {}
+_CFG = _cfg_section(_PROFILE)
 def _cfg_path(*keys):
-    cur = _CFG
     for key in keys:
-        if not isinstance(cur, dict): return None
-        cur = cur.get(key)
-    return cur
+        value = _CFG.get(key)
+        if value: return Path(os.path.expanduser(str(value)))
+    return None
 def _env_path(env_name, default):
     raw = os.environ.get(env_name)
     return Path(os.path.expanduser(str(raw).strip())) if raw and str(raw).strip() else Path(os.path.expanduser(str(default)))
+DEFAULT_PROFILE_FILES = {
+    'torch': ('serving-common.md', 'torch.md'),
+    'erdos': ('serving-common.md', 'erdos.md'),
+    'project-a': ('project-a.md',),
+    'skills': ('skills.md',),
+    'ops/bridge': ('ops.md',),
+    'ops': ('ops.md',),
+    'bridge': ('ops.md',),
+}
+DEFAULT_PROFILE_MATCHERS = ({'profile': 'skills', 'substrings': ['shared-skills', 'serving-common-skills'], 'tokens': []},
+    {'profile': 'project-a', 'substrings': [], 'tokens': ['project-a']}, {'profile': 'torch', 'substrings': [], 'tokens': ['torch', 'project-b']},
+    {'profile': 'erdos', 'substrings': ['org-a-erdos'], 'tokens': ['erdos']},
+    {'profile': 'ops/bridge', 'substrings': ['orca_setups', 'orca-setups', 'chat-bridge', 'ops-bridge', 'shared-rules'], 'tokens': []})
+def _sanitize_profile_matchers(raw):
+    out = []
+    for item in raw if isinstance(raw, (list, tuple)) else ():
+        if not isinstance(item, dict) or not isinstance(item.get('profile'), str) or not item['profile']: continue
+        subs = [str(v).lower() for v in (item.get('substrings') or []) if isinstance(v, str) and v] if isinstance(item.get('substrings'), (list, tuple)) else []
+        toks = [str(v).lower() for v in (item.get('tokens') or []) if isinstance(v, str) and v] if isinstance(item.get('tokens'), (list, tuple)) else []
+        if subs or toks: out.append({'profile': item['profile'], 'substrings': subs, 'tokens': toks})
+    return out
+PROFILE_FILES = dict(DEFAULT_PROFILE_FILES)
+PROFILE_MATCHERS = _sanitize_profile_matchers(_CFG.get('profile_matchers')) + _sanitize_profile_matchers(DEFAULT_PROFILE_MATCHERS)
 def _default_static_root():
-    cfg = _CFG.get('static_root')
-    if cfg: return Path(os.path.expanduser(str(cfg)))
-    cands = [Path.home() / '.agents' / 'skills' / 'python-static-review', Path.home() / 'Workspace' / 'skills' / 'shared-skills' / 'python-static-review']
+    cands = [Path.home() / 'Workspace' / '.agents' / 'skills' / 'python-static-review', Path.home() / '.agents' / 'skills' / 'python-static-review']
     linked = Path.home() / '.orca' / 'bot-linked-skills'
     if linked.is_dir():
         try: cands += sorted(linked.glob('*/skills/python-static-review'))
@@ -40,20 +69,19 @@ def _default_static_root():
         if (cand / 'scripts' / 'diff' / 'mr_fact_card.py').is_file(): return cand
     return cands[0]
 def _default_static_python():
-    cfg = _CFG.get('static_python')
-    if cfg: return Path(os.path.expanduser(str(cfg)))
     cand = Path.home() / '.orca' / 'venvs' / 'static-review-env' / 'bin' / 'python'
-    return cand if cand.is_file() else Path(sys.executable or 'python3')
+    return cand if cand.is_file() else Path(sys.executable or '/usr/bin/python3')
 REPOMAP = _env_path('ORCA_REPOMAP', _CFG.get('repomap') or (_HERE / 'repomap.py'))
 STATIC_PYTHON = _env_path('STATIC_REVIEW_PYTHON', _CFG.get('static_python') or _default_static_python())
 STATIC_ROOT = _env_path('STATIC_REVIEW_ROOT', _CFG.get('static_root') or _default_static_root())
-PROTOCOL_FILE = _env_path('ORCA_REVIEW_PROTOCOL', _cfg_path('protocol_file', 'protocol') or (_HERE / 'code-review-protocol.md'))
-REALITY_PROFILE_FILE = _env_path('ORCA_REALITY_PROFILE', _cfg_path('reality_profile_file', 'reality_profile') or (_HERE / 'production-reality-profile.md'))
+PRINCIPLES_FILE = _env_path('ORCA_ENGINEERING_PRINCIPLES', _cfg_path('principles_file', 'engineering_principles') or (_HERE / 'engineering-principles.md'))
+CHARTER_FILE = _env_path('ORCA_REVIEW_CHARTER', _cfg_path('charter_file', 'review_charter') or (_HERE / 'review-charter.md'))
+PROFILES_DIR = _env_path('ORCA_PROFILES_DIR', _cfg_path('profiles_dir', 'profiles') or (_HERE / 'profiles'))
 
 PACK_LIMIT = 32 * 1024; ARCH_RENDER_LIMIT = 4200; STATIC_RENDER_LIMIT = 1800; TOPO_RENDER_LIMIT = 2000; NEIGHBORS_RENDER_LIMIT = 1000
 TRIAGE_DIFF_LIMIT = 24000; TRIAGE_FILE_SUMMARY_LIMIT = 100; TRIAGE_MAX_TOKENS = 4096
 BLOAT_THRESHOLDS = {'small': 250, 'medium': 800, 'large': 2000}; SCENARIO_BLOAT_THRESHOLDS = {'ops/bridge': {'medium': 350}}
-DOC_SUFFIXES = {'.md', '.markdown', '.rst', '.adoc', '.org', '.txt', '.pdf'}
+DOC_SUFFIXES = {'.md', '.markdown', '.rst', '.adoc', '.org', '.pdf'}
 DOC_TXT_NAMES = {'README.TXT', 'LICENSE.TXT', 'CHANGELOG.TXT', 'NOTICE.TXT', 'AUTHORS.TXT', 'CONTRIBUTING.TXT'}
 DOC_DIR_RE = re.compile(r'(^|/)docs?/', re.I); PROD_TXT_RE = re.compile(r'(^|/)(?:cmakelists|requirements[^/]*|constraints[^/]*)\.txt$', re.I)
 DOC_STEMS = {'README', 'CHANGELOG', 'LICENSE', 'NOTICE', 'AUTHORS', 'CONTRIBUTING', 'HISTORY'}
@@ -63,12 +91,12 @@ AUDIT_PUBLIC_SAFETY_RE = re.compile(r'audit[-_]public[-_]safety', re.I); NORM_DO
 KEYWORD_RE = re.compile(r'(?:pthread_mutex|std::mutex|lock_guard|unique_lock|cudaStream|cudaEvent|cudaGraph|cuStream|threading\.|asyncio\.|Lock\(|RLock\(|multiprocessing|SharedMemory|atomic<|memory_order|volatile|fork\(|signal\(|SIGTERM|SIGKILL|os\.kill|shutil\.rmtree|os\.remove|open\(.*[\'"]w)')
 COMMENT_PREFIXES = ('//', '#', '/*', '*', '--')
 LEVEL_ORDER = ('no_code_diff', 'L0', 'L1', 'L2', 'L3'); LEVEL_RANK = {level: rank for rank, level in enumerate(LEVEL_ORDER)}
-ANCHOR_ORDER = {'a3': ('gate0', 'a3_find'), 'a4': ('gate0', 'a4_review'), 'single': ('gate0', 'single_review'), 'none': ()}
-SCENARIO_DESCRIPTIONS = {'torch': 'torch/project-b 线上推理 C++/CUDA 仓库（高并发/CUDA 生命周期敏感）', 'project-a': 'project-a 调优编排仓库', 'skills': 'shared-skills 技能文档/脚本仓库', 'ops/bridge': '本地环境/运维/hook/巡检/审查脚本仓库', 'unknown': '未识别仓库场景'}
+SCENARIO_DESCRIPTIONS = {'torch': 'torch/project-b 线上推理 C++/CUDA 仓库（高并发/CUDA 生命周期敏感）', 'project-a': 'project-a 调优编排仓库', 'skills': 'shared-skills 技能文档/脚本仓库', 'ops/bridge': '本地环境/运维/hook/巡检/审查脚本仓库（指标监控为刚需，聊天桥接守轻量边界）', 'erdos': 'org-a/erdos Pilot 推理服务仓库（单进程多卡/MPS 并行）', 'unknown': '未识别仓库场景'}
 OPS_BRIDGE_IDS = {'orca_setups', 'shared-rules', 'chat-bridge', 'chat_bridge', 'item244', 'item247', 'ops-scripts', 'ops_scripts'}
-SCENARIO_RULES = (('skills', {'shared-skills', 'serving-common-skills', 'skills'}), ('torch', {'torch', 'project-b'}), ('project-a', {'project-a'}), ('ops/bridge', OPS_BRIDGE_IDS))
+SCENARIO_RULES = (('skills', {'shared-skills', 'serving-common-skills', 'skills'}), ('torch', {'torch', 'project-b'}), ('project-a', {'project-a'}), ('erdos', {'erdos'}), ('ops/bridge', OPS_BRIDGE_IDS))
 BUSINESS_PATH_RULES = tuple((scenario, words - {'skills'}) for scenario, words in SCENARIO_RULES[:-1])
 ROW_SCENARIO_RULES = (('torch', re.compile(r'(?:^|/)csrc/inference/')), ('skills', re.compile(r'SKILL\.md(?:$|/)')),
+    ('erdos', re.compile(r'(?:^|/)pilot_gpu(?:/|$)')),
     ('ops/bridge', re.compile(r'(?:^|/)(?:hooks|ops-scripts|shared-rules)/|(?:^|/)(?:prep_review_pack|review_launch|ci_watch|mr_ledger|improvement_ledger)[^/]*\.py$|(?:^|/)cron_[^/]+\.py$')))
 OPS_STAGE_DIR_RE = re.compile(r'^(?:item\d+(?:-[a-z0-9_]+)*-(?:stage|staging|review-wt)|stage-item\d+(?:-[a-z0-9_]+)*)$')
 CPP_STATIC_EXTS = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.hh', '.hxx', '.cu', '.cuh'}; CPP_STATIC_ENGINE = 'cpp-static-review'
@@ -84,19 +112,21 @@ def _default_artifact_out(repo_root, base_sha, head_sha):
 def run(cmd, cwd=None, timeout=30):
     return subprocess.run([str(x) for x in cmd], cwd=str(cwd) if cwd else None, capture_output=True, timeout=timeout)
 def git(repo, *args):
-    return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, timeout=60).stdout
+    result = subprocess.run(['git', '--no-pager', '-C', str(repo), *args], capture_output=True, timeout=60)
+    if result.returncode: raise ValueError(result.stderr.decode('utf-8', 'replace').strip() or f'git failed rc={result.returncode}: {args[:2]}')
+    return result.stdout
 def text(data):
     return data.decode('utf-8', 'replace') if isinstance(data, (bytes, bytearray)) else str(data or '')
-
 def is_doc(path):
-    p = str(path or '').replace('\\', '/'); name = p.rsplit('/', 1)[-1]; stem, dot, ext = name.rpartition('.')
-    if dot and ('.' + ext.lower()) in DOC_SUFFIXES and name.upper() not in DOC_TXT_NAMES:
-        return False if PROD_TXT_RE.search(p) else True
-    if name.upper() in DOC_TXT_NAMES: return True
-    if DOC_DIR_RE.search(p) and (not dot or ('.' + ext.lower()) in DOC_SUFFIXES): return True
-    return (not dot) and name.upper() in DOC_STEMS
+    norm = str(path or '').replace('\\', '/'); name = norm.rsplit('/', 1)[-1]
+    if PROD_TXT_RE.search(norm): return False
+    suffix = Path(name).suffix.lower()
+    if suffix in DOC_SUFFIXES: return True
+    if suffix == '.txt': return bool(DOC_DIR_RE.search(norm)) or name.upper() in DOC_TXT_NAMES
+    return suffix == '' and name.upper() in DOC_STEMS
 def is_test(path):
     p = str(path or '').replace('\\', '/')
+    if PROD_TXT_RE.search(p): return False
     return bool(p) and bool(TEST_DIR_RE.search(p) or any(rx.search(p) for rx in TEST_FILE_RES))
 def _is_prod_path(path): return bool(path) and not is_doc(path) and not is_test(path)
 def classify_row(row):
@@ -216,6 +246,31 @@ def changed_files(repo, base, head):
     stats = {k: sum(r['kind'] == k for r in rows) for k in ('added', 'modified', 'renamed', 'deleted')}
     stats.update(files=len(rows), added_lines=adds, deleted_lines=deletes, changed_lines=adds + deletes, net_lines=adds - deletes)
     return rows, stats
+def _ast_drift(repo, base, head, prev_head=None):
+    origin = base
+    if prev_head:
+        try: origin = text(git(repo, 'rev-parse', '--verify', '--end-of-options', str(prev_head) + '^{commit}')).strip() or base
+        except (OSError, ValueError, subprocess.SubprocessError): origin = base
+    rows, _ = changed_files(repo, origin, head); unchanged = []
+    for row in rows:
+        path = row.get('path') or ''
+        if row.get('status') != 'M' or row.get('old_path') or not path.endswith('.py'): continue
+        try:
+            a = ast.parse(text(git(repo, 'show', f'{origin}:{path}')))
+            b = ast.parse(text(git(repo, 'show', f'{head}:{path}')))
+            if ast.dump(a, include_attributes=False) == ast.dump(b, include_attributes=False): unchanged.append(path)
+        except (OSError, ValueError, SyntaxError, subprocess.SubprocessError): continue
+    return {'ast_unchanged_files': unchanged, 'ast_no_semantic_drift': bool(rows) and len(unchanged) == len(rows)}
+def _tmp_test_compat(path):
+    if os.environ.get('ORCA_TEST_MODE') == '1': return True
+    if any((os.environ.get(k) or '').strip().lower() not in ('', '0', 'false', 'off') for k in ('PYTEST_CURRENT_TEST', 'UNITTEST')): return True
+    return bool(re.match(r'^/(?:private/)?tmp/tmp[A-Za-z0-9_]{8}(?:/|$)', str(path)))
+def _tmp_path_error(flag, value):
+    if value is None: return None
+    real = os.path.realpath(os.path.abspath(str(value)))
+    if (real == '/tmp' or real.startswith('/tmp/') or real == '/private/tmp' or real.startswith('/private/tmp/')) and not _tmp_test_compat(real):
+        return f'{flag} 位于禁止的物理 /tmp 路径: {real}；请改用 Workspace/.tmp 或默认 ~/.orca/review-artifacts'
+    return None
 def snapshot(repo, head, dest):
     entries, unsupported = [], []
     for record in git(repo, 'ls-tree', '-rz', '--full-tree', head).split(b'\0'):
@@ -257,13 +312,14 @@ def neighborhood(source, rows):
         path = source / directory; files = sorted(p.name + ('/' if p.is_dir() else '') for p in path.iterdir()) if path.is_dir() else []
         blocks.append(f'{directory.as_posix()}/ ({len(files)} entries): ' + ', '.join(files[:40]) + (f' ... +{len(files) - 40}' if len(files) > 40 else ''))
     return '\n'.join(blocks) or '(not triggered: no added/renamed file)'
-def topology(source, rows):
-    if not REPOMAP.is_file(): return 'skipped: repomap.py missing'
+def topology(source, rows, repomap=None):
+    repomap_path = Path(repomap) if repomap is not None else REPOMAP
+    if not repomap_path.is_file(): return 'skipped: repomap.py missing'
     blocks, directories = [], sorted({Path(r['path']).parent for r in rows})
     for directory in directories[:4]:
         if not (source / directory).is_dir(): continue
         try:
-            result = run([sys.executable, '-I', '-B', REPOMAP, '--root', source / directory, '--budget-tokens', '400', '--max-files', '80'], source, timeout=15)
+            result = run([sys.executable, '-I', '-B', str(repomap_path), '--root', source / directory, '--budget-tokens', '400', '--max-files', '80'], source, timeout=15)
             output = text(result.stdout if result.returncode == 0 else result.stderr).replace(str(source), 'HEAD'); output = re.sub(r' \| elapsed=\d+ms', '', output)
             blocks.append(f'{directory.as_posix()}:\n{output}')
         except (OSError, subprocess.TimeoutExpired) as exc: blocks.append(f'{directory.as_posix()}: degraded: {type(exc).__name__}')
@@ -465,11 +521,13 @@ def _has_inference_cpp_rows(rows):
             p = str(row.get(key) or ''); p = p[2:] if p.startswith('./') else p
             if p.startswith(BYTELINTER_SCOPE_PREFIX) and Path(p).suffix in CPP_STATIC_EXTS and not is_test(p): return True
     return False
-def _python_static_review(repo, source, out, base, head, rows, skip, unsupported):
-    card = STATIC_ROOT / 'scripts' / 'diff' / 'mr_fact_card.py'
+def _python_static_review(repo, source, out, base, head, rows, skip, unsupported, static_python=None, static_root=None):
+    static_python_path = Path(static_python) if static_python is not None else STATIC_PYTHON
+    static_root_path = Path(static_root) if static_root is not None else STATIC_ROOT
+    card = static_root_path / 'scripts' / 'diff' / 'mr_fact_card.py'
     if skip or not _has_python_rows(rows): return {'engine': 'python-static-review', 'status': 'skipped', 'exit_code': None, 'reason': '--skip-static or no Python changes', 'summary': 'skipped: --skip-static or no Python changes'}
-    if not STATIC_PYTHON.is_file() or not card.is_file():
-        missing = [str(p) for p, ok in ((STATIC_PYTHON, STATIC_PYTHON.is_file()), (card, card.is_file())) if not ok]
+    if not static_python_path.is_file() or not card.is_file():
+        missing = [str(p) for p, ok in ((static_python_path, static_python_path.is_file()), (card, card.is_file())) if not ok]
         return {'engine': 'python-static-review', 'status': 'rejected', 'exit_code': 2, 'summary': 'python-static-review unavailable (missing: ' + ', '.join(missing) + '); set STATIC_REVIEW_PYTHON/STATIC_REVIEW_ROOT'}
     hit = _unsupported_in_diff(unsupported, rows)
     if hit: return {'engine': 'python-static-review', 'status': 'rejected', 'exit_code': 2, 'summary': 'unsupported HEAD symlink/submodule in diff scope: ' + ', '.join(hit)}
@@ -477,7 +535,7 @@ def _python_static_review(repo, source, out, base, head, rows, skip, unsupported
     tmpdir = tempfile.mkdtemp(prefix='.static-review-', dir=str(out))
     try:
         facts = Path(tmpdir) / 'static-card'
-        command = [str(STATIC_PYTHON), '-I', '-B', str(card), '--repo', str(repo), '--base', base, '--head', head, '--source', str(source), '--source-root', '.', '--output', str(facts)]
+        command = [str(static_python_path), '-I', '-B', str(card), '--repo', str(repo), '--base', base, '--head', head, '--source', str(source), '--source-root', '.', '--output', str(facts)]
         try: result = run(command, Path(source).parent, timeout=300); rc, stdout, stderr = result.returncode, text(result.stdout), text(result.stderr)
         except (OSError, subprocess.TimeoutExpired) as exc: rc, stdout, stderr = 1, '', str(exc)
         card_file = facts / 'fact-card.md'
@@ -601,45 +659,140 @@ def _merge_static(py_res, cpp_res):
     exit_code = 2 if any(s == 'rejected' for s in statuses) else 1 if any(s == 'partial' for s in statuses) else 0
     return {'status': 'rejected' if exit_code == 2 else 'partial' if exit_code == 1 else 'complete', 'exit_code': exit_code,
             'summary': '; '.join(f"{k}={v.get('status')}: {v.get('summary', '')}" for k, v in engines.items() if isinstance(v, dict)), 'engines': engines}
-def static_review(repo, source, out, base, head, rows, skip, unsupported, patch_bytes=None, cpp_fact_card=None):
-    return _merge_static(_python_static_review(repo, source, out, base, head, rows, skip, unsupported),
+def static_review(repo, source, out, base, head, rows, skip, unsupported, patch_bytes=None, cpp_fact_card=None, static_python=None, static_root=None):
+    return _merge_static(_python_static_review(repo, source, out, base, head, rows, skip, unsupported, static_python=static_python, static_root=static_root),
                          _cpp_review_from_artifacts(out, rows, base, head, patch_bytes or b'', cpp_fact_card))
 
-# ---------- protocol / profile ----------
-def load_protocol(role, path):
-    info = {'path': str(path), 'sha256': None, 'anchors_loaded': [], 'missing_anchors': [], 'degraded': False, 'errors': [], 'sections': {}}
+# ---------- protocol / profile (physical full-file direct injection, zero anchors) ----------
+def _read_full_doc(path, label):
+    p = Path(path)
+    try: raw = p.read_bytes()
+    except OSError as exc: return None, f'{label} unavailable: {p} ({type(exc).__name__})'
+    try: content = raw.decode('utf-8')
+    except UnicodeDecodeError as exc: return None, f'{label} not valid UTF-8: {p} ({exc})'
+    if not content.strip(): return None, f'{label} empty: {p}'
+    return content, None
+
+def load_protocol(role, principles_path, charter_path=None):
+    principles_path = Path(principles_path)
+    charter_path = Path(charter_path) if charter_path is not None else CHARTER_FILE
+    info = {'role': role,
+            'principles': {'path': str(principles_path), 'content': None, 'sha256': None, 'bytes': 0},
+            'charter': {'path': str(charter_path), 'content': None, 'sha256': None, 'bytes': 0},
+            'degraded': False, 'errors': [], 'sections': {}}
     if role == 'none': return info
-    requested = ANCHOR_ORDER.get(role, ()); path = Path(path)
-    try: raw = path.read_bytes(); content = raw.decode('utf-8')
-    except (OSError, UnicodeDecodeError) as exc:
-        info.update(degraded=True, missing_anchors=list(requested), errors=[f'protocol file unavailable: {path} ({type(exc).__name__})']); return info
-    info['sha256'] = hashlib.sha256(raw).hexdigest()[:8]; positions, errors = {}, []
-    for name in requested:
-        starts = list(re.finditer(r'<!--\s*review:' + re.escape(name) + r':start\s*-->', content)); ends = list(re.finditer(r'<!--\s*review:' + re.escape(name) + r':end\s*-->', content))
-        if not starts and not ends: errors.append(f'missing anchor: {name}')
-        elif len(starts) != 1 or len(ends) != 1 or starts[0].end() > ends[0].start(): errors.append(f'invalid anchor: {name}')
-        else: positions[name] = (starts[0].end(), ends[0].start())
-    for name in requested:
-        if name in positions: info['sections'][name] = content[positions[name][0]:positions[name][1]]; info['anchors_loaded'].append(name)
-    info['missing_anchors'] = [name for name in requested if name not in info['sections']]; info.update(errors=errors, degraded=bool(info['missing_anchors'] or errors))
+    for key, path, label in (('principles', principles_path, 'engineering-principles.md'), ('charter', charter_path, 'review-charter.md')):
+        content, err = _read_full_doc(path, label)
+        if err:
+            info['errors'].append(err); continue
+        raw = content.encode('utf-8')
+        info[key].update(content=content, sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))
+        info['sections'][key] = content
+    info['degraded'] = bool(info['errors'])
     return info
-def load_reality_profile(profile_path, role, profile, repo, sections=None, matchers=None):
-    info = {'path': str(profile_path), 'profile': 'none', 'matched': False, 'sha256': None, 'section_sha256': None, 'degraded': False, 'errors': [], 'section': None}
-    if role not in ('a4', 'single') or profile == 'none': return info
-    resolved = 'default' if profile == 'auto' else str(profile); info['profile'] = resolved; path = Path(profile_path)
-    try: raw = path.read_bytes(); content = raw.decode('utf-8')
-    except (OSError, UnicodeDecodeError) as exc: info.update(degraded=True, errors=[f'reality profile unavailable: {path} ({type(exc).__name__})']); return info
-    info['sha256'] = hashlib.sha256(raw).hexdigest()[:8]
-    if content.strip(): info['section'] = content[:8000]; info['section_sha256'] = hashlib.sha256(content[:8000].encode('utf-8')).hexdigest()[:8]; info['matched'] = True
-    else: info['degraded'] = True
+
+def _matcher_name_hit(name, matcher):
+    if any(part in name for part in matcher.get('substrings') or ()): return True
+    tokens = {token for token in re.split(r'[^a-z0-9]+', name) if token}
+    return any(token in tokens for token in matcher.get('tokens') or ())
+def _git_profile_names(repo):
+    names = []
+    try:
+        result = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--git-common-dir'], capture_output=True, text=True, timeout=5, check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            common = Path(result.stdout.strip()); common = (common if common.is_absolute() else Path(repo) / common).resolve()
+            name = common.parent.name if common.name == '.git' else common.name
+            if name.endswith('.git'): name = name[:-4]
+            if name: names.append(name.lower())
+    except (OSError, subprocess.SubprocessError): pass
+    try:
+        result = subprocess.run(['git', '-C', str(repo), 'config', '--get', 'remote.origin.url'], capture_output=True, text=True, timeout=5, check=False)
+        url = result.stdout.strip() if result.returncode == 0 else ''
+        if url:
+            base = url.rstrip('/').rsplit('/', 1)[-1].rsplit(':', 1)[-1]
+            if base.endswith('.git'): base = base[:-4]
+            if base: names.append(base.lower())
+    except (OSError, subprocess.SubprocessError): pass
+    return names
+def _profile_from_names(names, matchers, sections=None):
+    for name in names:
+        for matcher in matchers:
+            profile = matcher.get('profile')
+            if profile in PROFILE_FILES and _matcher_name_hit(name, matcher): return profile
+    return None
+def detect_profile(repo, matchers=None, sections=None):
+    matchers = _sanitize_profile_matchers(PROFILE_MATCHERS if matchers is None else matchers)
+    repo = Path(repo)
+    matched = _profile_from_names(_git_profile_names(repo), matchers)
+    if matched: return matched
+    names = [repo.name.lower()]
+    if repo.parent and repo.parent.name: names.append(repo.parent.name.lower())
+    return _profile_from_names(names, matchers) or 'none'
+def _resolve_profile(profile, repo, rows=None, matchers=None):
+    requested = str(profile if profile is not None else 'auto')
+    if requested in ('none', ''): return 'none', None
+    if requested == 'auto':
+        resolved = detect_profile(repo, matchers=matchers)
+        if resolved == 'none':
+            scenario = detect_scenario(repo, rows)
+            if scenario in PROFILE_FILES: resolved = scenario
+        return (resolved if resolved in PROFILE_FILES else 'none'), None
+    if requested not in PROFILE_FILES:
+        return None, f"unknown profile {requested!r}; available: {', '.join(sorted(PROFILE_FILES))}"
+    return requested, None
+def load_reality_profile(profiles_dir, role, profile, repo, rows=None, matchers=None):
+    pdir = Path(profiles_dir)
+    info = {'profiles_dir': str(pdir), 'profile': 'none', 'requested': str(profile if profile is not None else 'auto'),
+            'files': [], 'degraded': False, 'errors': [], 'section': None, 'content': None, 'section_sha256': None}
+    if role == 'none': return info
+    resolved, err = _resolve_profile(profile, repo, rows=rows, matchers=matchers)
+    if err:
+        info.update(profile=str(profile), degraded=True, errors=[err]); return info
+    if resolved == 'none':
+        info['profile'] = 'none'; return info
+    info['profile'] = resolved
+    parts = []
+    for filename in PROFILE_FILES[resolved]:
+        path = pdir / filename
+        content, rerr = _read_full_doc(path, f'profile {resolved} ({filename})')
+        if rerr:
+            info['errors'].append(rerr); continue
+        raw = content.encode('utf-8')
+        info['files'].append({'name': filename, 'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)})
+        parts.append(content.rstrip('\n'))
+    if info['errors']:
+        info['degraded'] = True; return info
+    joined = '\n\n'.join(parts)
+    if not joined.strip():
+        info.update(degraded=True, errors=[f'profile {resolved} empty in {pdir}']); return info
+    info.update(section=joined, content=joined, section_sha256=hashlib.sha256(joined.encode('utf-8')).hexdigest())
     return info
 
 # ---------- bundle ----------
 BUNDLE_PART_LIMIT = 65536; BUNDLE_DATA_SUFFIXES = {'.json', '.jsonl', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.csv', '.tsv', '.xml', '.lock', '.txt'}
-def _bundle_static_section(title, content, limit=12240):
-    raw = str(content or ''); body = _utf8_prefix(raw, limit)
-    if _utf8_len(raw) > limit: body += f'\n[static fact card truncated at {limit} B]'
-    return f'### {title}\n{body}'
+def _bundle_static_section(title, content, limit=None):
+    raw = str(content or '')
+    if limit is not None and _utf8_len(raw) > limit:
+        raise ValueError(f'input_contract_incomplete: static fact card {title} exceeds {limit} B; refusing to truncate unique review input')
+    return f'### {title}\n{raw}'
+def _validate_bundle_input(patch_bytes, rows):
+    try:
+        patch_text = patch_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(f'input_contract_incomplete: BASE..HEAD diff is not valid UTF-8; cannot embed lossless full diff ({exc})')
+    if not rows: return patch_text
+    header_map = _row_header_map(rows); seen = set()
+    for line in patch_text.splitlines():
+        if line.startswith('diff --git '):
+            matched = _match_prod_path(line, header_map)
+            if matched: seen.add(matched)
+    missing = []
+    for row in rows:
+        path = str(row.get('path') or row.get('old_path') or '').replace('\\', '/')
+        if path and path not in seen: missing.append(path)
+    if missing:
+        raise ValueError('input_contract_incomplete: BASE..HEAD diff missing changed paths: ' + ', '.join(missing[:10]))
+    return patch_text
 def _extract_symbols(source, rows, patch_text):
     ranges, hunks, cur, n, h = {}, {}, None, 0, None
     for line in patch_text.splitlines():
@@ -679,19 +832,63 @@ def _extract_symbols(source, rows, patch_text):
                 m = re.search(r'(?:def|class|func|function|fn|struct)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})', hh[1])
                 syms.append((path, m.group(1) if m else '', a, b, '\n'.join(lines_[a - 1:b])))
     return syms, missed
+def _load_test_deliverables_file(path):
+    p = Path(str(path)).expanduser()
+    try: raw = p.read_text(encoding='utf-8')
+    except OSError as exc: raise ValueError(f'test-summary-file unavailable: {p} ({type(exc).__name__})')
+    try: data = json.loads(raw)
+    except ValueError as exc: raise ValueError(f'test-summary-file invalid JSON: {p}: {exc}')
+    if isinstance(data, list): items = data
+    elif isinstance(data, dict):
+        if 'test_deliverables' in data: items = data.get('test_deliverables')
+        elif 'deliverables' in data: items = data.get('deliverables')
+        elif any(k in data for k in ('id', 'title')): items = [data]
+        else: items = None
+    else: items = None
+    if not isinstance(items, list): raise ValueError(f'test-summary-file must contain a list of test_deliverables: {p}')
+    out = []
+    for item in items:
+        if not isinstance(item, dict): raise ValueError(f'test-summary-file item must be an object: {p}')
+        out.append(dict(item))
+    return out
+
+def _render_test_conclusions(test_deliverables, rows):
+    lines = []
+    items = [item for item in (test_deliverables or []) if isinstance(item, dict)]
+    if not items:
+        lines.append('(no passed test_deliverables supplied)')
+    for item in items:
+        lines.append(f"### Test deliverable: {item.get('id') or '-'} — {item.get('title') or '-'}")
+        for key in ('id', 'title', 'status', 'head_sha', 'env', 'rounds', 'passed', 'failed', 'evidence_ref'):
+            val = item.get(key)
+            if key == 'title' and not val: continue
+            lines.append(f"- {key}: {val if val is not None else '-'}")
+        crit = item.get('criteria')
+        if isinstance(crit, (dict, list)): lines.append('- criteria: ' + json.dumps(crit, ensure_ascii=False, sort_keys=True))
+        else: lines.append(f"- criteria: {crit if crit not in (None, '') else '-'}")
+        metrics = item.get('metrics')
+        if isinstance(metrics, (dict, list)): lines.append('- metrics: ' + json.dumps(metrics, ensure_ascii=False, sort_keys=True))
+        else: lines.append(f"- metrics: {metrics if metrics not in (None, '') else '-'}")
+        lines.append('')
+    test_files = [r for r in (rows or []) if classify_row(r) == 'test']
+    if not test_files:
+        lines.append('0 changed test files')
+    else:
+        lines.append(f'### Changed test files ({len(test_files)})')
+        for r in test_files:
+            lines.append(f"- {r.get('status') or r.get('kind') or 'M'} | {r.get('path')} | +{int(r.get('added', 0) or 0)}/-{int(r.get('deleted', 0) or 0)}")
+    return '\n'.join(lines).rstrip()
+
 def build_review_bundle(source, out, rows, patch_bytes, meta):
-    patch = text(patch_bytes); stats = meta.get('stats') or {}; sections = []
+    patch = _validate_bundle_input(patch_bytes, rows); stats = meta.get('stats') or {}; sections = []
+    sections.append(('0. 已通过测试结论（第 0 步首检输入）', _render_test_conclusions(meta.get('test_deliverables'), rows)))
     commits = str(meta.get('commits') or '').strip()
-    if commits: sections.append(('0. Commits (BASE..HEAD)', commits))
-    diff_cap = 24000 if meta.get('mode') == 'local-light' else 60000
-    diff_text = patch if _utf8_len(patch) <= diff_cap else _utf8_prefix(patch, diff_cap) + f'\n[diff truncated at {diff_cap} B; see repository BASE..HEAD]'
-    sections.append(('1. Diff', diff_text))
-    syms, missed = _extract_symbols(source, rows, patch); sym_cap = 6000 if meta.get('mode') == 'local-light' else 18000
-    sym_lines, used = [], 0
+    if commits: sections.append(('0.1 Commits (BASE..HEAD)', commits))
+    sections.append(('1. Diff', patch))
+    syms, missed = _extract_symbols(source, rows, patch)
+    sym_lines = []
     for path, name, a, b, code in sorted(syms, key=lambda s: (s[0], s[2], s[3])):
-        head = f'### {path}:{a}-{b}' + (f' `{name}`' if name else ''); full = head + '\n```\n' + code + '\n```\n'
-        if used + _utf8_len(full) > sym_cap: sym_lines.append(f'- [symbol budget reached; remaining see diff/source] {path}:{a}-{b}'); break
-        sym_lines.append(full); used += _utf8_len(full)
+        head = f'### {path}:{a}-{b}' + (f' `{name}`' if name else ''); sym_lines.append(head + '\n```\n' + code + '\n```\n')
     for p in dict.fromkeys(missed): sym_lines.append(f'- [omitted/no enclosing symbol: {p}]')
     sections.append(('2. Changed symbols', '\n'.join(sym_lines) or '(no symbols extracted)'))
     static_meta = meta.get('static_review') or {}; engines = static_meta.get('engines') if isinstance(static_meta, dict) and isinstance(static_meta.get('engines'), dict) else {}
@@ -701,28 +898,36 @@ def build_review_bundle(source, out, rows, patch_bytes, meta):
     if not cpp_text and isinstance(cpp_res, dict): cpp_text = f"status={cpp_res.get('status')}; summary={cpp_res.get('summary', '')}"
     static_parts.append(_bundle_static_section('4.2 C++ 静态事实卡', cpp_text or '(C++ static fact card unavailable)'))
     blt = meta.get('bytelinter')
-    if isinstance(blt, dict): static_parts.append(_bundle_static_section('4.3 ByteLinter 事实', f"{blt.get('summary', '')}\n{json.dumps(blt, ensure_ascii=False, indent=2)[:6000]}"))
+    if isinstance(blt, dict): static_parts.append(_bundle_static_section('4.3 ByteLinter 事实', f"{blt.get('summary', '')}\n{json.dumps(blt, ensure_ascii=False, indent=2)}"))
     sections.append(('4. 静态事实卡', '\n\n'.join(static_parts)))
+    ctx_parts = []
     if meta.get('mode') != 'local-light':
-        ctx_parts = ['### AGENTS/CLAUDE\n' + _utf8_prefix(str(meta.get('architecture') or ''), 3000), '### Topology\n' + _utf8_prefix(str(meta.get('topology') or ''), 2000), '### Neighborhood\n' + _utf8_prefix(str(meta.get('neighborhood') or ''), 1000)]
-        protocol = meta.get('protocol') or {}
-        for name, body in (protocol.get('sections') or {}).items(): ctx_parts.append(f'### Protocol {name}\n' + _utf8_prefix(body, 8000))
-        profile = meta.get('reality_profile') or {}
-        if profile.get('section'): ctx_parts.append('### Reality Profile\n' + _utf8_prefix(profile['section'], 4000))
-        sections.append(('5. 上下文与协议锚点', '\n\n'.join(ctx_parts)))
-    meta_lines = [f"# Review bundle ({str(meta.get('base', ''))[:12]}..{str(meta.get('head', ''))[:12]})",
+        ctx_parts += ['### AGENTS/CLAUDE\n' + str(meta.get('architecture') or ''), '### Topology\n' + str(meta.get('topology') or ''), '### Neighborhood\n' + str(meta.get('neighborhood') or '')]
+    protocol = meta.get('protocol') or {}
+    principles = (protocol.get('principles') or {}).get('content')
+    charter = (protocol.get('charter') or {}).get('content')
+    if principles: ctx_parts.append('### Engineering Principles（engineering-principles.md 整份直注）\n' + str(principles))
+    if charter: ctx_parts.append('### Review Charter（review-charter.md 整份直注）\n' + str(charter))
+    profile = meta.get('reality_profile') or {}
+    if profile.get('content'): ctx_parts.append(f"### Reality Profile（{profile.get('profile')} · profiles/*.md 整份直注）\n" + str(profile.get('content')))
+    if ctx_parts: sections.append(('5. 上下文与协议/画像（整份直注）', '\n\n'.join(ctx_parts)))
+    diff_sha = hashlib.sha256(patch.encode('utf-8')).hexdigest()
+    meta_lines = [f"# Review bundle ({str(meta.get('base', ''))[:12]}..{str(meta.get('head', ''))[:12]})"]
+    if meta.get('system_context'): meta_lines.append(f"- 系统定位与兜底: {meta.get('system_context')}")
+    meta_lines += [
         f"- BASE..HEAD: {meta.get('base')} .. {meta.get('head')}；{stats.get('files', len(rows))} files, +{stats.get('added_lines', 0)}/-{stats.get('deleted_lines', 0)} lines",
         f"- Gate: {meta.get('gate')} — {meta.get('gate_reason')}",
-        f"- Scenario: {meta.get('scenario')}；mode={meta.get('mode')}；role={meta.get('role')}；effective_level={meta.get('effective_level')}；floor={meta.get('floor_level')}",
+        f"- Scenario: {meta.get('scenario')}；profile={meta.get('profile', 'none')}；mode={meta.get('mode')}；role={meta.get('role')}；effective_level={meta.get('effective_level')}；floor={meta.get('floor_level')}",
         f"- Stats: prod_files={meta.get('prod_files_count')}, prod_added={meta.get('prod_added')}, prod_deleted={meta.get('prod_deleted')}, test_files={meta.get('test_files_count')}, test_added={meta.get('test_added')}, test_deleted={meta.get('test_deleted')}",
         f"- Triage: median={meta.get('dpsk_median_level')} called={meta.get('triage_called')} fallback={meta.get('triage_fallback')} skipped_by_flag={meta.get('triage_skipped_by_flag')} error_types={meta.get('triage_error_types')}",
-        '- 只读审查输入：禁止重跑全量 git diff；bundle 已含改动 diff、改动符号与静态事实卡。', '', '## TOC']
+        f"- Diff 完整性: {_utf8_len(patch)} B, sha256={diff_sha}（整份 BASE..HEAD diff，无截断）",
+        '- 只读审查输入：禁止重跑全量 git diff；bundle 已含完整改动 diff、全部改动符号与完整静态事实卡。', '', '## TOC']
     toc_header = len(meta_lines) + len(sections) + 2; offsets, cur_line = [], toc_header
     for sec_title, sec_body in sections: offsets.append(cur_line); cur_line += sec_body.count('\n') + 3
     doc = list(meta_lines) + [f'- L{off}: {sec_title}' for (sec_title, _), off in zip(sections, offsets)] + ['']
     for sec_title, sec_body in sections: doc.extend([f'## {sec_title}', sec_body, ''])
     body = '\n'.join(doc).rstrip('\n') + '\n'; out_path = Path(out) / 'review_bundle.md'; out_path.write_text(body, encoding='utf-8')
-    return {'bundle_path': str(out_path), 'bundle_bytes': _utf8_len(body), 'bundle_lines': body.count('\n')}
+    return {'bundle_path': str(out_path), 'bundle_bytes': _utf8_len(body), 'bundle_lines': body.count('\n'), 'diff_sha256': diff_sha, 'diff_bytes': _utf8_len(patch)}
 
 # ---------- main API ----------
 @dataclass
@@ -735,8 +940,9 @@ class PrepResult:
     dpsk_reason: str = ''; dpsk_triggers: list = field(default_factory=list); triage_fallback: bool = False; triage_skipped_by_flag: bool = False; triage_error_types: list = field(default_factory=list)
     fallback_floor: str | None = None; triage_called: bool = False; diff_truncated: bool = False; keyword_hints: list = field(default_factory=list)
     static_review: dict = field(default_factory=dict); bytelinter: dict | None = None; protocol: dict = field(default_factory=dict); reality_profile: dict = field(default_factory=dict)
+    test_deliverables: list = field(default_factory=list)
     bundle_path: str = ''; bundle_bytes: int = 0; bundle_lines: int = 0; commits: str = ''; ast_unchanged_files: list = field(default_factory=list)
-    ast_no_semantic_drift: bool = True; prev_head: str | None = None
+    ast_no_semantic_drift: bool = False; prev_head: str | None = None; system_context: str = ''
     def to_dict(self):
         data = asdict(self); data['repo'] = str(self.repo)
         sr = json.loads(json.dumps(data.get('static_review') or {}))
@@ -749,14 +955,25 @@ class PrepResult:
     def __getitem__(self, key): return getattr(self, key)
 
 def prepare_review_pack(repo, base, head='HEAD', out=None, *, mode='full', scope=None, max_net=None, no_bloat_gate=False, min_level=None, level='auto', role='none',
-                        no_llm_triage=False, triage_timeout=60.0, triage_model=None, skip_static=False, cpp_fact_card=None, profile='auto', protocol_file=None,
-                        profile_file=None, repomap=None, static_python=None, static_root=None, prev_head=None) -> PrepResult:
-    global REPOMAP, STATIC_PYTHON, STATIC_ROOT, PROTOCOL_FILE, REALITY_PROFILE_FILE
-    if repomap is not None: REPOMAP = Path(repomap)
-    if static_python is not None: STATIC_PYTHON = Path(static_python)
-    if static_root is not None: STATIC_ROOT = Path(static_root)
-    if protocol_file is not None: PROTOCOL_FILE = Path(protocol_file)
-    if profile_file is not None: REALITY_PROFILE_FILE = Path(profile_file)
+                        no_llm_triage=False, triage_timeout=60.0, triage_model=None, skip_static=False, cpp_fact_card=None, profile='auto',
+                        principles_file=None, charter_file=None, profiles_dir=None, test_deliverables=None, test_summary_file=None,
+                        repomap=None, static_python=None, static_root=None, prev_head=None, system_context=None, single_if_light=False) -> PrepResult:
+    tmp_problem = _tmp_path_error('--repo', repo) or _tmp_path_error('--out', out)
+    if tmp_problem: raise ValueError(tmp_problem)
+    repomap_path = Path(repomap).expanduser() if repomap is not None else REPOMAP
+    static_python_path = Path(static_python).expanduser() if static_python is not None else STATIC_PYTHON
+    static_root_path = Path(static_root).expanduser() if static_root is not None else STATIC_ROOT
+    principles_path = Path(principles_file).expanduser() if principles_file is not None else PRINCIPLES_FILE
+    charter_path = Path(charter_file).expanduser() if charter_file is not None else CHARTER_FILE
+    profiles_dir_path = Path(profiles_dir).expanduser() if profiles_dir is not None else PROFILES_DIR
+    deliverables = []
+    if test_deliverables is not None:
+        if not isinstance(test_deliverables, (list, tuple)): raise ValueError('test_deliverables must be a list of dicts')
+        for item in test_deliverables:
+            if not isinstance(item, dict): raise ValueError('test_deliverables item must be a dict')
+            deliverables.append(dict(item))
+    if test_summary_file is not None:
+        deliverables.extend(_load_test_deliverables_file(test_summary_file))
     if mode not in ('full', 'incremental', 'local-light'): raise ValueError(f'invalid mode: {mode!r}')
     if scope not in (None, 'small', 'medium', 'large'): raise ValueError(f'invalid scope: {scope!r}')
     repo_path = Path(str(repo)).expanduser().resolve()
@@ -786,39 +1003,50 @@ def prepare_review_pack(repo, base, head='HEAD', out=None, *, mode='full', scope
     elif not rows: gate, reason = 'REJECT_EMPTY', 'BASE..HEAD contains no changed files'
     elif not no_bloat_gate and effective_max_net is not None and net_prod > effective_max_net:
         gate = 'REJECT_BLOAT'; reason = f'net_prod={net_prod} > effective_max_net={effective_max_net} (scope={scope}, prod_added={prod_added}, prod_deleted={prod_deleted})；一键打回 A2 瘦身/拆分后再提审'
+    protocol_full = load_protocol(role, principles_path, charter_path)
+    profile_full = load_reality_profile(profiles_dir_path, role, profile, root, rows=rows)
+    if gate == 'PASS' and role != 'none':
+        if protocol_full.get('degraded'):
+            gate, reason = 'REJECT_PROTOCOL', '; '.join(protocol_full.get('errors') or []) or 'protocol degraded'
+        elif profile_full.get('degraded'):
+            gate, reason = 'REJECT_PROFILE', '; '.join(profile_full.get('errors') or []) or 'reality profile degraded'
     floor = compute_code_floor(rows, stats); keyword_hints = scan_keyword_hints(patch, rows) if rows else []
     min_level_val = max_level(min_level, None if level in (None, 'auto') else level)
     commits = ''
     try:
         cl = [ln for ln in text(git(root, 'log', '--no-decorate', '--format=- %h %s', f'{base_sha}..{head_sha}')).strip().splitlines() if ln]
-        more_c = len(cl) > 20; commits = '\n'.join(cl[:20]); more = '\n- ... (more commits omitted)'
-        if _utf8_len(commits) > 2048 - _utf8_len(more): commits = _utf8_prefix(commits, 2048 - _utf8_len(more)); more_c = True
-        if more_c: commits += more
+        commits = '\n'.join(cl)
     except Exception: commits = ''
     arch = topo = neighbors = ''; static = {'status': 'skipped', 'exit_code': None, 'summary': 'pre-entry gate rejected', 'engines': {}}; bytelinter = None
-    protocol_full = load_protocol(role, PROTOCOL_FILE); profile_full = load_reality_profile(REALITY_PROFILE_FILE, role, profile, root)
     source_ctx = tempfile.TemporaryDirectory(prefix='review-head-', dir=str(out_path)) if gate == 'PASS' else None
     try:
         source = Path(source_ctx.name) if source_ctx is not None else root
         if gate == 'PASS':
             unsupported = snapshot(root, head_sha, source)
-            if mode != 'local-light': arch, topo, neighbors = architecture(source, rows), topology(source, rows), neighborhood(source, rows)
-            static = static_review(root, source, out_path, base_sha, head_sha, rows, skip_static, unsupported, patch_bytes=patch, cpp_fact_card=cpp_fact_card)
+            if mode != 'local-light': arch, topo, neighbors = architecture(source, rows), topology(source, rows, repomap=repomap_path), neighborhood(source, rows)
+            static = static_review(root, source, out_path, base_sha, head_sha, rows, skip_static, unsupported, patch_bytes=patch, cpp_fact_card=cpp_fact_card,
+                                   static_python=static_python_path, static_root=static_root_path)
             bytelinter = _bytelinter_summary(out_path, rows, cpp_fact_card, base_sha, head_sha, patch, source=source)
             if isinstance(static, dict) and static.get('exit_code') == 2: gate, reason = 'REJECT_STATIC_EXIT2', str(static.get('summary') or '')
         if gate == 'PASS':
             triage = run_dpsk_triage(root, base_sha, head_sha, rows, floor, argparse.Namespace(no_llm_triage=no_llm_triage, triage_timeout=triage_timeout, triage_model=triage_model), keyword_hints, scenario)
         else:
             triage = _skipped_triage('skipped: gate ' + gate, scenario)
-        if gate in ('REJECT_BLOAT', 'REJECT_MISSING_SCOPE'): final_level = None
+        if gate in ('REJECT_BLOAT', 'REJECT_MISSING_SCOPE', 'REJECT_PROTOCOL', 'REJECT_PROFILE'): final_level = None
         elif floor['level'] == 'no_code_diff': final_level = 'no_code_diff'
         else: final_level = max_level(floor['level'], triage.get('dpsk_median_level') or triage.get('fallback_floor'), min_level_val)
-        meta = {'base': base_sha, 'head': head_sha, 'stats': stats, 'commits': commits, 'mode': mode, 'gate': gate, 'gate_reason': reason, 'scenario': scenario, 'role': role,
-                'effective_level': final_level, 'floor_level': floor['level'], 'prod_files_count': cls['prod_files_count'], 'prod_added': prod_added, 'prod_deleted': prod_deleted,
+        bundle_role = role
+        if single_if_light and gate == 'PASS' and role == 'a3' and final_level in ('L0', 'L1') and mode == 'full':
+            bundle_role = 'single'
+        ctx_text = str(system_context).strip() if system_context is not None else ''
+        if not ctx_text: ctx_text = SCENARIO_DESCRIPTIONS.get(scenario, SCENARIO_DESCRIPTIONS['unknown'])
+        ast_info = _ast_drift(root, base_sha, head_sha, prev_head)
+        meta = {'base': base_sha, 'head': head_sha, 'stats': stats, 'commits': commits, 'mode': mode, 'gate': gate, 'gate_reason': reason, 'scenario': scenario, 'role': bundle_role,
+                'profile': profile_full.get('profile', 'none'), 'effective_level': final_level, 'floor_level': floor['level'], 'prod_files_count': cls['prod_files_count'], 'prod_added': prod_added, 'prod_deleted': prod_deleted,
                 'test_files_count': cls['test_files_count'], 'test_added': test_added, 'test_deleted': test_deleted, 'dpsk_median_level': triage.get('dpsk_median_level'),
                 'triage_called': bool(triage.get('called')), 'triage_fallback': bool(triage.get('triage_fallback')), 'triage_skipped_by_flag': bool(triage.get('triage_skipped_by_flag')),
                 'triage_error_types': list(triage.get('triage_error_types') or []), 'static_review': static, 'bytelinter': bytelinter, 'architecture': arch, 'topology': topo,
-                'neighborhood': neighbors, 'protocol': protocol_full, 'reality_profile': profile_full}
+                'neighborhood': neighbors, 'protocol': protocol_full, 'reality_profile': profile_full, 'system_context': ctx_text, 'test_deliverables': deliverables}
         if gate == 'PASS':
             bundle = build_review_bundle(source, out_path, rows, patch, meta)
         else:
@@ -832,12 +1060,13 @@ def prepare_review_pack(repo, base, head='HEAD', out=None, *, mode='full', scope
     return PrepResult(repo=str(root), base_sha=base_sha, head_sha=head_sha, merge_base=merge_base, out_dir=str(out_path), mode=mode, scope=scope, gate=gate, gate_reason=reason,
         rows=rows, stats=stats, cls={k: v for k, v in cls.items() if not k.endswith('_files')}, prod_added=prod_added, prod_deleted=prod_deleted, test_added=test_added, test_deleted=test_deleted,
         net_prod=net_prod, effective_max_net=effective_max_net, scenario=scenario, code_floor=floor, level_hint=level_hint, level_escalation=level_escalation, effective_level=final_level,
-        role=role, profile=profile_full.get('profile', 'none'), dpsk_level=triage.get('dpsk_level'), dpsk_median_level=triage.get('dpsk_median_level'), dpsk_votes=triage.get('dpsk_votes') or [],
+        role=bundle_role, profile=profile_full.get('profile', 'none'), dpsk_level=triage.get('dpsk_level'), dpsk_median_level=triage.get('dpsk_median_level'), dpsk_votes=triage.get('dpsk_votes') or [],
         dpsk_reason=str(triage.get('dpsk_reason') or ''), dpsk_triggers=triage.get('dpsk_triggers') or [], triage_fallback=bool(triage.get('triage_fallback')),
         triage_skipped_by_flag=bool(triage.get('triage_skipped_by_flag')), triage_error_types=list(triage.get('triage_error_types') or []), fallback_floor=triage.get('fallback_floor'),
         triage_called=bool(triage.get('called')), diff_truncated=bool(triage.get('diff_truncated')), keyword_hints=keyword_hints, static_review=static, bytelinter=bytelinter,
-        protocol=protocol_full, reality_profile=profile_full, bundle_path=bundle['bundle_path'], bundle_bytes=bundle['bundle_bytes'], bundle_lines=bundle['bundle_lines'],
-        commits=commits, ast_unchanged_files=[], ast_no_semantic_drift=True, prev_head=prev_head)
+        protocol=protocol_full, reality_profile=profile_full, test_deliverables=deliverables,
+        bundle_path=bundle['bundle_path'], bundle_bytes=bundle['bundle_bytes'], bundle_lines=bundle['bundle_lines'],
+        commits=commits, ast_unchanged_files=ast_info['ast_unchanged_files'], ast_no_semantic_drift=ast_info['ast_no_semantic_drift'], prev_head=prev_head, system_context=ctx_text)
 
 def _min_level_arg(value):
     lv = str(value).strip().upper()
@@ -851,17 +1080,23 @@ def main(argv=None):
     parser.add_argument('--no-llm-triage', '--no-triage', dest='no_llm_triage', action='store_true'); parser.add_argument('--triage-timeout', type=float, default=60.0)
     parser.add_argument('--triage-model', default=None); parser.add_argument('--min-level', type=_min_level_arg, default=None); parser.add_argument('--scope', choices=['small', 'medium', 'large'], default=None)
     parser.add_argument('--max-net', type=int, default=None); parser.add_argument('--no-bloat-gate', action='store_true'); parser.add_argument('--role', choices=['none', 'single', 'a3', 'a4'], default='none')
-    parser.add_argument('--profile', default='auto'); parser.add_argument('--protocol-file', '--protocol', dest='protocol_file', type=Path, default=None); parser.add_argument('--profile-file', type=Path, default=None)
+    parser.add_argument('--profile', default='auto'); parser.add_argument('--principles-file', type=Path, default=None); parser.add_argument('--charter-file', type=Path, default=None)
+    parser.add_argument('--profiles-dir', type=Path, default=None); parser.add_argument('--test-summary-file', type=Path, default=None)
     parser.add_argument('--repomap', type=Path, default=None); parser.add_argument('--static-python', type=Path, default=None); parser.add_argument('--static-root', type=Path, default=None); parser.add_argument('--cpp-fact-card', type=Path, default=None)
+    parser.add_argument('--system-context', default=None)
     args = parser.parse_args(argv)
+    for flag, value in (('--repo', args.repo), ('--out', args.out)):
+        problem = _tmp_path_error(flag, value)
+        if problem: print(f'ERROR: {problem}', file=sys.stderr); return 2
     try:
         result = prepare_review_pack(args.repo, args.base, args.head, out=args.out, mode=args.mode, scope=args.scope, max_net=args.max_net, no_bloat_gate=args.no_bloat_gate,
             min_level=args.min_level, level=args.level, role=args.role, no_llm_triage=args.no_llm_triage, triage_timeout=args.triage_timeout, triage_model=args.triage_model,
-            skip_static=args.skip_static, cpp_fact_card=args.cpp_fact_card, profile=args.profile, protocol_file=args.protocol_file, profile_file=args.profile_file,
-            repomap=args.repomap, static_python=args.static_python, static_root=args.static_root, prev_head=args.prev_head)
+            skip_static=args.skip_static, cpp_fact_card=args.cpp_fact_card, profile=args.profile, principles_file=args.principles_file, charter_file=args.charter_file,
+            profiles_dir=args.profiles_dir, test_summary_file=args.test_summary_file, repomap=args.repomap, static_python=args.static_python, static_root=args.static_root,
+            prev_head=args.prev_head, system_context=args.system_context)
         payload = result.to_dict()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f'ERROR: {exc}', file=sys.stderr); return 1
+        print(f'ERROR: {exc}', file=sys.stderr); return 2
     if args.json: print(json.dumps(payload, ensure_ascii=False))
     else: print(f"{payload['gate']}: {payload['bundle_path']}")
     return 0 if payload['gate'] == 'PASS' else 2

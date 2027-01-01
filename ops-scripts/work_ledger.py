@@ -293,6 +293,38 @@ def _upgrade_v2_to_v3(conn):
         conn.execute('PRAGMA foreign_keys=ON')
 
 
+def _ensure_worker_runs_verdict_check(conn):
+    '''Idempotent lossless CHECK upgrade for worker_runs.verdict; preserves rows/columns/indexes/FKs and never changes user_version.'''
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='worker_runs'").fetchone()
+    cur_sql = (row[0] if row else '') or ''
+    if not cur_sql or "'test_rejected'" in cur_sql or '"test_rejected"' in cur_sql: return False
+    if 'verdict' not in cur_sql: return False
+    pat = re.compile(r"verdict\s+TEXT\s+CHECK\s*\(\s*verdict\s+IS\s+NULL\s+OR\s+verdict\s+IN\s*\([^)]*\)\s*\)")
+    new_check = f"verdict TEXT CHECK (verdict IS NULL OR verdict IN ({_in(RUN_VERDICTS)}))"
+    new_sql, count = pat.subn(new_check, cur_sql, count=1)
+    if count != 1: raise WorkLedgerError('worker_runs verdict CHECK DDL not recognized for lossless upgrade')
+    tmp = 'worker_runs__verdict_upgrade'
+    new_ddl = re.sub(r'^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?worker_runs["`\]]?', f'CREATE TABLE {tmp}', new_sql, count=1, flags=re.I)
+    extras = [r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE tbl_name='worker_runs' AND type IN ('index','trigger') AND sql IS NOT NULL").fetchall()]
+    cols = [r[1] for r in conn.execute('PRAGMA table_info(worker_runs)').fetchall()]
+    def _rebuild():
+        conn.execute(f'DROP TABLE IF EXISTS {tmp}')
+        conn.execute(new_ddl)
+        collist = ','.join('"' + str(c).replace('"', '""') + '"' for c in cols)
+        conn.execute(f'INSERT INTO {tmp} (rowid,{collist}) SELECT rowid,{collist} FROM worker_runs')
+        conn.execute('DROP TABLE worker_runs')
+        conn.execute(f'ALTER TABLE {tmp} RENAME TO worker_runs')
+        for sql in extras:
+            try: conn.execute(sql)
+            except sqlite3.OperationalError: pass
+        bad = conn.execute('PRAGMA foreign_key_check').fetchall()
+        if bad: raise WorkLedgerError(f'worker_runs verdict CHECK upgrade foreign_key_check failed: {len(bad)} row(s)')
+    if conn.in_transaction: _rebuild()
+    else:
+        with tx(conn, check=False): _rebuild()
+    return True
+
+
 def init_db(db_path=None):
     path = _abs(db_path or default_db_path()); parent = os.path.dirname(path)
     if parent: os.makedirs(parent, exist_ok=True)
@@ -313,6 +345,7 @@ def init_db(db_path=None):
                 for stmt in SCHEMA_STATEMENTS:
                     if stmt.startswith('CREATE TABLE IF NOT EXISTS ingest_dedupe') or stmt.startswith('CREATE TRIGGER IF NOT EXISTS') or stmt.startswith('CREATE INDEX IF NOT EXISTS') or stmt.startswith('CREATE UNIQUE INDEX IF NOT EXISTS'):
                         conn.execute(stmt)
+        _ensure_worker_runs_verdict_check(conn)
         return {'db': path, 'schema_version': SCHEMA_VERSION}
     finally: conn.close()
 def _one(conn, sql, params=()):
@@ -1405,7 +1438,7 @@ def record_worker_done(conn, *, dispatch_id=None, run_id=None, outcome='succeede
             p0 = int(verdict_data.get('p0', 0) or 0); p1 = int(verdict_data.get('p1', 0) or 0)
             p2 = int(verdict_data.get('p2_count', 0) or 0); blocking = bool(verdict_data.get('blocking'))
             fields.update(p0=p0, p1=p1, p2_count=p2, blocking=1 if blocking else 0,
-                          metrics_json=json.dumps(verdict_data, ensure_ascii=False, sort_keys=True))
+                          metrics_json=_merge_wl_metrics(run.get('metrics_json'), verdict_data))
             if verdict_data.get('stage'): fields['stage'] = verdict_data['stage']
         _update(conn, 'worker_runs', {'id': run['id']}, fields)
         run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (run['id'],))
@@ -1457,7 +1490,7 @@ def record_escalation(conn, *, dispatch_id=None, ticket_id=None, issue_id=None, 
                 conn.execute('UPDATE worker_runs SET verdict=?, finished_at=?, summary=? WHERE id=?', (newv, now, f'escalation:{category or ""} {text}'.strip(), run['id']))
                 ent = f'worker_run:{dispatch_id or run["id"]}'; status = newv; targets.append('worker_runs')
             else:
-                conn.execute('UPDATE worker_runs SET summary=?, metrics_json=? WHERE id=?', (f'escalation:{category or ""} {text}'.strip(), json.dumps({'escalation_category': category}, ensure_ascii=False), run['id']))
+                conn.execute('UPDATE worker_runs SET summary=?, metrics_json=? WHERE id=?', (f'escalation:{category or ""} {text}'.strip(), _merge_wl_metrics(run.get('metrics_json'), {'escalation_category': category}), run['id']))
                 targets.append('worker_runs')
         targets.append('tickets')
         return _outcome(True, None, anchor_level, ent, status, targets, ticket_status='needs_you', run_running=run_was_running)
@@ -1523,9 +1556,14 @@ def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_
         issue_key = issue['id'] if issue is not None else (str(issue_id) if issue_id is not None else '')
         mr_key = f'{repo}#{mr_iid}' if repo and mr_iid is not None else str(repo or '')
         dkey = f'review_launch:{mr_key}:{issue_key}:{level}:R{rn}:{stage}:{action}:{bot_name}:{head_sha or ""}'
+        hist_prefix = dkey + ':A'
+        hist = _all(conn, 'SELECT rowid AS _rowid, * FROM worker_runs WHERE dedupe_key=? OR substr(dedupe_key,1,?)=? ORDER BY attempt_no, _rowid', (dkey, len(hist_prefix), hist_prefix))
+        max_attempt = max([int(r.get('attempt_no') or 1) for r in hist] or [0])
         existing = None
         if dispatch_id: existing = _one(conn, 'SELECT * FROM worker_runs WHERE dispatch_id=?', (dispatch_id,))
-        if existing is None and not dispatch_id: existing = _one(conn, 'SELECT * FROM worker_runs WHERE dedupe_key=?', (dkey,))
+        if existing is None and not dispatch_id and hist:
+            latest = hist[-1]
+            if latest.get('verdict') != 'test_rejected': existing = latest
         if existing is not None:
             exact = (not dispatch_id) or existing.get('dedupe_key') == dkey
             if not exact:
@@ -1565,7 +1603,9 @@ def record_review_launch_start(conn, *, repo='', mr_iid=None, level='L3', round_
             return _outcome(True, None, 'L2', f'worker_run:{dispatch_id or existing["id"]}', 'running', targets,
                             launch_state='reused', run_id=existing['id'], dispatch_id=existing.get('dispatch_id') or dispatch_id)
         rid = _next_id(conn, 'worker_runs', 'RUN-')
-        _insert(conn, 'worker_runs', {'id': rid, 'ticket_id': ticket['id'] if ticket else None, 'issue_id': issue['id'] if issue else None, 'dispatch_id': dispatch_id, 'bot_name': bot_name, 'action': action, 'review_level': level, 'model': model or '', 'effort': effort, 'round_no': rn, 'review_round': rn, 'head_sha': head_sha or '', 'stage': stage or '', 'resumed_from': None, 'attempt_no': 1, 'p0': None, 'p1': None, 'p2_count': None, 'blocking': None, 'session_scope': session_id, 'dedupe_key': dkey, 'verdict': 'running', 'summary': f'review_launch {level} R{rn} {stage or action}', 'metrics_json': None, 'started_at': now, 'finished_at': None})
+        attempt_no = (max_attempt + 1) if hist else 1
+        new_dkey = dkey if attempt_no == 1 else f'{dkey}:A{attempt_no}'
+        _insert(conn, 'worker_runs', {'id': rid, 'ticket_id': ticket['id'] if ticket else None, 'issue_id': issue['id'] if issue else None, 'dispatch_id': dispatch_id, 'bot_name': bot_name, 'action': action, 'review_level': level, 'model': model or '', 'effort': effort, 'round_no': rn, 'review_round': rn, 'head_sha': head_sha or '', 'stage': stage or '', 'resumed_from': None, 'attempt_no': attempt_no, 'p0': None, 'p1': None, 'p2_count': None, 'blocking': None, 'session_scope': session_id, 'dedupe_key': new_dkey, 'verdict': 'running', 'summary': f'review_launch {level} R{rn} {stage or action}', 'metrics_json': None, 'started_at': now, 'finished_at': None})
         run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (rid,))
         binding = _review_binding_for_run(run)
         _update(conn, 'worker_runs', {'id': run['id']}, {'metrics_json': _merge_wl_metrics(extra_metrics, {'review_binding': binding})})
@@ -3035,7 +3075,7 @@ def check_test_deliverable_gate(conn, *, issue_id, head_sha=None, env=None, allo
             'reasons': reasons, 'acceptances': checks}
 
 
-def review_submit(conn, *, run_id=None, dispatch_id=None, p0=None, p1=None, p2=None, blocking=None, summary=None, outcome=None, findings_file=None, redundant_dead_branch_only=None, affected_lines=None):
+def review_submit(conn, *, run_id=None, dispatch_id=None, p0=None, p1=None, p2=None, blocking=None, summary=None, outcome=None, findings_file=None, redundant_dead_branch_only=None, affected_lines=None, verdict=None, bounce_to_test=False):
     now = now_iso()
     with tx(conn):
         run = _one(conn, 'SELECT * FROM worker_runs WHERE id=?', (str(run_id),)) if run_id else None
@@ -3043,6 +3083,41 @@ def review_submit(conn, *, run_id=None, dispatch_id=None, p0=None, p1=None, p2=N
         if run is None: raise WorkLedgerError('run_not_found', run_id=run_id, dispatch_id=dispatch_id)
         if run.get('verdict') != 'running':
             raise WorkLedgerError(f"run_not_running: verdict={run.get('verdict')}", run_id=run['id'], verdict=run.get('verdict'))
+        req_verdict = str(verdict).strip().lower() if verdict is not None else None
+        if req_verdict not in (None, 'test_rejected'):
+            raise WorkLedgerError(f"invalid verdict: {verdict!r}; only 'test_rejected' is supported")
+        if req_verdict == 'test_rejected' or bounce_to_test:
+            summary_txt = str(summary or '').strip()
+            if not summary_txt: raise WorkLedgerError('summary is required for test_rejected bounce (--summary <缺何端到端测试>)')
+            _ensure_worker_runs_verdict_check(conn)
+            old_metrics = _review_metrics(run)
+            bounce_metrics = dict(old_metrics)
+            bounce_metrics.update({'bounce_to_test': True, 'verdict': 'test_rejected', 'summary': summary_txt, 'submitted_via': 'review-submit', 'bounced_at': now})
+            fields = {'verdict': 'test_rejected', 'blocking': 1, 'finished_at': now, 'summary': summary_txt,
+                      'metrics_json': json.dumps(bounce_metrics, ensure_ascii=False, sort_keys=True)}
+            _update(conn, 'worker_runs', {'id': run['id']}, fields)
+            issue_id = run.get('issue_id')
+            if issue_id is None and run.get('ticket_id'):
+                t = _one(conn, 'SELECT issue_id FROM tickets WHERE id=?', (run['ticket_id'],))
+                issue_id = t['issue_id'] if t else None
+            invalidated = []
+            if issue_id is not None:
+                run_head = str(run.get('head_sha') or '').strip().lower()
+                for acc in _all(conn, "SELECT * FROM acceptances WHERE issue_id=? AND kind='test_deliverable' ORDER BY rowid", (str(issue_id),)):
+                    m = _json_obj(acc.get('metrics_json'))
+                    m_head = str(m.get('head_sha') or '').strip().lower()
+                    if acc.get('status') == 'passed' or (run_head and m_head == run_head):
+                        m2 = dict(m)
+                        m2.update({'bounced_by_run_id': run['id'], 'bounce_reason': summary_txt, 'bounced_at': now})
+                        _update(conn, 'acceptances', {'id': acc['id']}, {
+                            'status': 'failed',
+                            'metrics_json': json.dumps(m2, ensure_ascii=False, sort_keys=True),
+                            'verified_at': None,
+                            'updated_at': now})
+                        invalidated.append(acc['id'])
+            return {'ok': True, 'run_id': run['id'], 'dispatch_id': run.get('dispatch_id'), 'verdict': 'test_rejected',
+                    'bounce_to_test': True, 'blocking': True, 'summary': summary_txt, 'issue_id': issue_id,
+                    'invalidated_test_deliverables': invalidated}
         old_metrics = _review_metrics(run)
         if outcome is not None or findings_file is not None:
             if outcome not in ('succeeded', 'failed'):
@@ -3166,12 +3241,16 @@ def review_round_status(conn, *, issue_id=None, head_sha=None, round_no=None, wi
         params.extend([str(issue_id), str(issue_id)])
     if head_sha:
         where.append('head_sha=?'); params.append(str(head_sha))
-    rows = _all(conn, "SELECT * FROM worker_runs WHERE " + ' AND '.join(where) + ' ORDER BY started_at, id', params)
-    window_rows = []
-    for r in rows:
+    rows_all = _all(conn, "SELECT * FROM worker_runs WHERE " + ' AND '.join(where) + ' ORDER BY started_at, id', params)
+    raw_window_rows = []
+    for r in rows_all:
         ts = _iso_epoch(r.get('started_at'))
         if now_s - ts < window_s:
-            window_rows.append(r)
+            raw_window_rows.append(r)
+    test_rejected_count = sum(1 for r in raw_window_rows if r.get('verdict') == 'test_rejected')
+    test_rejected_total = sum(1 for r in rows_all if r.get('verdict') == 'test_rejected')
+    rows = [r for r in rows_all if r.get('verdict') != 'test_rejected']
+    window_rows = [r for r in raw_window_rows if r.get('verdict') != 'test_rejected']
     def rnum(r):
         val = r.get('review_round') if r.get('review_round') is not None else r.get('round_no')
         try: return int(val)
@@ -3212,6 +3291,7 @@ def review_round_status(conn, *, issue_id=None, head_sha=None, round_no=None, wi
                          'started_at': r.get('started_at'), 'finished_at': r.get('finished_at')}
     return {'issue_id': issue_id, 'head_sha': head_sha, 'now': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now_s)),
             'window_hours': window_hours, 'round_cap': cap, 'rows_total': len(rows),
+            'test_rejected_count': test_rejected_count, 'test_rejected_total': test_rejected_total,
             'window_rows': [compact(r) for r in window_rows], 'window_rounds': win_rounds,
             'rounds_in_window': len(win_rounds), 'target_round': target, 'target_round_already_counted': target_counted,
             'round_cap_exceeded': cap_exceeded, 'passed_rounds': passed_rounds,
@@ -3322,7 +3402,7 @@ def _build_cli():
     q = ps.add_parser('update'); _add_common(q, True); q.add_argument('id'); _opts(q, ('--issue', 'issue_id'), ('--milestone', 'milestone_id'), '--kind', '--title', '--criteria', '--status', '--required', '--mr-repo', ('--mr-iid', 'mr_iid', int), '--baseline-a', '--measured-b', '--metrics-json', '--evidence-ref', '--due-at', '--verified-at'); _add_null(q); _bind(q, True, acceptance_update, 'id', fields=ACCEPTANCE_UPD, nullable=('issue_id', 'milestone_id', 'mr_repo', 'mr_iid', 'baseline_a', 'measured_b', 'metrics_json', 'evidence_ref', 'due_at', 'verified_at'))
     q = ps.add_parser('record-test'); _add_common(q, True); _arg(q, '--issue', '--issue-id', req=True, dest='issue_id'); _arg(q, '--head', '--head-sha', req=True, dest='head_sha'); _arg(q, '--env', req=True); _arg(q, '--rounds', type=int, req=True); _arg(q, '--passed', type=int, req=True); _arg(q, '--failed', type=int, req=True); _arg(q, '--cmd', default=''); _arg(q, '--evidence', default=''); _arg(q, '--acceptance-id'); q.set_defaults(fn=lambda a: _run(a, True, lambda c: record_test_deliverable(c, issue_id=a.issue_id, head_sha=a.head_sha, env=a.env, rounds=a.rounds, passed=a.passed, failed=a.failed, cmd=a.cmd, evidence=a.evidence, acceptance_id=a.acceptance_id)))
     q = ps.add_parser('check-test'); _add_common(q, True); _arg(q, '--issue', '--issue-id', req=True, dest='issue_id'); _arg(q, '--head', '--head-sha', dest='head_sha'); _arg(q, '--env'); q.set_defaults(fn=_cmd_acceptance_check_test)
-    p = sub.add_parser('review-submit'); _add_common(p, True); _arg(p, '--run-id'); _arg(p, '--dispatch-id'); _arg(p, '--p0', type=int); _arg(p, '--p1', type=int); _arg(p, '--p2', type=int); _arg(p, '--blocking'); _arg(p, '--summary'); _arg(p, '--outcome'); _arg(p, '--findings-file'); _arg(p, '--redundant-dead-branch-only'); _arg(p, '--affected-lines', type=int); p.set_defaults(fn=lambda a: _run(a, True, lambda c: review_submit(c, run_id=a.run_id, dispatch_id=a.dispatch_id, p0=a.p0, p1=a.p1, p2=a.p2, blocking=a.blocking, summary=a.summary, outcome=a.outcome, findings_file=a.findings_file, redundant_dead_branch_only=a.redundant_dead_branch_only, affected_lines=a.affected_lines)))
+    p = sub.add_parser('review-submit'); _add_common(p, True); _arg(p, '--run-id'); _arg(p, '--dispatch-id'); _arg(p, '--p0', type=int); _arg(p, '--p1', type=int); _arg(p, '--p2', type=int); _arg(p, '--blocking'); _arg(p, '--summary'); _arg(p, '--outcome'); _arg(p, '--findings-file'); _arg(p, '--redundant-dead-branch-only'); _arg(p, '--affected-lines', type=int); _arg(p, '--verdict'); _arg(p, '--bounce-to-test', action='store_true'); p.set_defaults(fn=lambda a: _run(a, True, lambda c: review_submit(c, run_id=a.run_id, dispatch_id=a.dispatch_id, p0=a.p0, p1=a.p1, p2=a.p2, blocking=a.blocking, summary=a.summary, outcome=a.outcome, findings_file=a.findings_file, redundant_dead_branch_only=a.redundant_dead_branch_only, affected_lines=a.affected_lines, verdict=a.verdict, bounce_to_test=a.bounce_to_test)))
     p = sub.add_parser('review_round_status'); _add_common(p, True); _arg(p, '--issue', '--issue-id', dest='issue_id'); _arg(p, '--head', '--head-sha', dest='head_sha'); _arg(p, '--round-no', '--round', type=int, dest='round_no'); _arg(p, '--window-hours', type=float, default=24.0); _arg(p, '--now'); p.set_defaults(fn=lambda a: _run(a, False, lambda c: review_round_status(c, issue_id=a.issue_id, head_sha=a.head_sha, round_no=a.round_no, window_hours=a.window_hours, now=a.now)))
     p = sub.add_parser('review_dispatch_info'); _add_common(p, True); _arg(p, '--dispatch-id', '--dispatch', req=True, dest='dispatch_id'); p.set_defaults(fn=lambda a: _run(a, False, lambda c: review_dispatch_info(c, a.dispatch_id)))
     p = sub.add_parser('mr'); _add_common(p, True); ps = p.add_subparsers(dest='sub', required=True)
