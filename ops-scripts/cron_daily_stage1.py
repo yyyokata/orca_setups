@@ -1535,22 +1535,25 @@ def gate_g4(brief_text: str, full_text: str, ledger_data: dict[str, Any] | None,
 SSOT_STEPS = ('扫描', '代码优先过筛', '反向减法字节', '清理动作')
 
 def _extract_ssot_value(label: str, sel_lines: list[str]) -> tuple[bool, str]:
-    candidates: list[str] = []
+    anchored: list[str] = []
+    fallback: list[str] = []
     for (i, raw) in enumerate(sel_lines):
         line = raw.strip()
-        if label not in line:
-            continue
         if line.startswith('|'):
             cells = _split_md_row(line)
             if _is_sep_row(cells) or (i + 1 < len(sel_lines) and sel_lines[i + 1].strip().startswith('|') and _is_sep_row(_split_md_row(sel_lines[i + 1]))):
                 continue
-            for (ci, cell) in enumerate(cells):
-                if label in cell:
-                    rest = cell.replace(label, '', 1).strip(' :：|-—*'); parts = ([rest] if rest else []) + ([cells[ci + 1]] if ci + 1 < len(cells) else []); candidates.append(cells[1].strip() if ci == 0 and len(cells) > 1 else ' '.join(parts).strip()); break
-        else:
-            after = line.split(label, 1)[1].strip(' :：|-—*')
-            if after or line.startswith(label) or line.startswith('-' + label) or line.startswith('*' + label):
-                candidates.append(after)
+            if cells and cells[0].strip() == label:
+                anchored.append(cells[1].strip() if len(cells) > 1 else '')
+            continue
+        if label not in line:
+            continue
+        after = line.split(label, 1)[1].strip(' :：|-—*')
+        if line.startswith(label) or line.startswith('-' + label) or line.startswith('*' + label) or line.startswith('+' + label):
+            anchored.append(after)
+        elif after:
+            fallback.append(after)
+    candidates = anchored or fallback
     nonempty = [c for c in candidates if c]
     if not candidates:
         return (False, f'ssot_step_missing:{label}')
