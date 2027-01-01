@@ -23,11 +23,14 @@ Features:
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import fcntl
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -179,7 +182,115 @@ MODEL_LINE_RE = re.compile(
 TAG_LINE_RE = re.compile(
     r"^-\s+(?P<prefix>patrol:)?\[tier:(?P<tier>[^|\]]+)\|bucket:(?P<bucket>[^|\]]+)\|m:(?P<arm>[^\]]+)\]:\s*(?P<count>\d+)"
 )
-USD_RE = re.compile(r"≈?\$([0-9]+(?:\.[0-9]+)?)")
+MAGPIE_CSV_REQUIRED_COLUMNS = ("provider", "cost_usd")
+MAGPIE_CSV_TIMEOUT_SEC = 20
+MAGPIE_CSV_LAST = f"{A1_WINDOW_HOURS:g}h"
+
+
+def _resolve_magpie_bin(env: dict[str, str]) -> str | None:
+    candidates = [
+        env.get("MAGPIE_CLI"),
+        _CFG.get("magpie"),
+        shutil.which("magpie", path=env.get("PATH")),
+        shutil.which("magpie.com", path=env.get("PATH")),
+    ]
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return None
+
+
+def parse_magpie_usage_csv(csv_text: str) -> dict[str, Any]:
+    """Parse ``magpie usage --csv`` strictly by header/column names."""
+    if not csv_text or not csv_text.strip():
+        raise ValueError("magpie usage --csv returned empty output")
+    reader = csv.reader(io.StringIO(csv_text.lstrip("\ufeff")))
+    try:
+        header = next(reader)
+    except StopIteration:
+        raise ValueError("magpie usage --csv returned empty output")
+    columns = [c.strip() for c in header]
+    if not columns or any(not c for c in columns):
+        raise ValueError("magpie usage --csv returned malformed header")
+    if len(set(columns)) != len(columns):
+        raise ValueError("magpie usage --csv returned duplicate header columns")
+    missing = [c for c in MAGPIE_CSV_REQUIRED_COLUMNS if c not in columns]
+    if missing:
+        raise ValueError(f"magpie usage --csv missing required columns: {','.join(missing)}")
+    prov_idx = columns.index("provider")
+    cost_idx = columns.index("cost_usd")
+    rows = 0
+    cost_rows = 0
+    empty_cost_rows = 0
+    matched_rows = 0
+    total = 0.0
+    for line_no, row in enumerate(reader, start=2):
+        if not row or all(not c.strip() for c in row):
+            continue
+        if len(row) != len(columns):
+            raise ValueError(f"magpie usage --csv malformed row {line_no}: expected {len(columns)} columns, got {len(row)}")
+        rows += 1
+        is_match = row[prov_idx].strip() == PRIMARY_POOL_MATCH
+        if is_match:
+            matched_rows += 1
+        raw_cost = row[cost_idx].strip()
+        if raw_cost == "":
+            empty_cost_rows += 1
+            continue
+        try:
+            cost = float(raw_cost)
+        except ValueError:
+            raise ValueError(f"magpie usage --csv invalid cost_usd at row {line_no}: {raw_cost!r}")
+        if cost != cost or cost in (float("inf"), float("-inf")) or cost < 0:
+            raise ValueError(f"magpie usage --csv invalid cost_usd at row {line_no}: {raw_cost!r}")
+        cost_rows += 1
+        if is_match:
+            total += cost
+    if rows == 0:
+        raise ValueError("magpie usage --csv returned no data rows")
+    return {
+        "primaryUsd": round(total, 3),
+        "rows": rows,
+        "costRows": cost_rows,
+        "emptyCostRows": empty_cost_rows,
+        "matchedRows": matched_rows,
+        "columns": columns,
+    }
+
+
+def run_cmd_default(
+    cmd: list[str],
+    timeout: int = 90,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def read_magpie_primary_usd(
+    env: dict[str, str],
+    cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
+) -> dict[str, Any]:
+    """Read-only ``magpie usage --csv`` numeric aggregation (never edits quota/fees)."""
+    magpie_bin = _resolve_magpie_bin(env)
+    if not magpie_bin:
+        raise RuntimeError("magpie CLI not found (MAGPIE_CLI/magpie/magpie.com)")
+    cmd = [magpie_bin, "usage", "--csv", "--last", MAGPIE_CSV_LAST]
+    rc, out, err = cmd_runner(cmd, timeout=MAGPIE_CSV_TIMEOUT_SEC, env=env)
+    if rc != 0:
+        raise RuntimeError(f"magpie usage --csv failed rc={rc}: {(err or out).strip()[:200]}")
+    parsed = parse_magpie_usage_csv(out)
+    parsed["command"] = cmd
+    return parsed
 
 
 def build_cron_env(strip_session_id: bool = True) -> dict[str, str]:
@@ -207,24 +318,6 @@ def get_orca_bin(env: dict[str, str]) -> str:
     return env.get("ORCA_CLI_COMMAND") or os.path.join(ORCA_ROOT, "cli", "bin", "orca")
 
 
-def run_cmd_default(
-    cmd: list[str],
-    timeout: int = 90,
-    env: dict[str, str] | None = None,
-) -> tuple[int, str, str]:
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-    except Exception as exc:
-        return -1, "", str(exc)
-
-
 def parse_canary_output(stdout: str) -> dict[str, Any]:
     """Parse structured text emitted by calibrate_canary.py."""
     if not stdout or not stdout.strip():
@@ -242,11 +335,6 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
     }
 
     section = "header"
-    in_accounts = False
-    in_models = False
-    primary_account_usd: float | None = None
-    primary_models_usd = 0.0
-    saw_primary_model = False
 
     # Deduplicate non-patrol vs patrol counts per (bucket, arm)
     bucket_arms: dict[str, dict[str, dict[str, int]]] = defaultdict(
@@ -276,8 +364,6 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
             continue
         if line == "MAGPIE_4H:":
             section = "magpie_4h"
-            in_accounts = False
-            in_models = False
             continue
         if line == "MAGPIE_QUOTAS:":
             section = "magpie_quotas"
@@ -314,37 +400,12 @@ def parse_canary_output(stdout: str) -> dict[str, Any]:
                 if bucket in G_THRESHOLDS:
                     key = "patrol" if mt.group("prefix") else "direct"
                     bucket_arms[bucket][arm][key] += cnt
-        elif section == "magpie_4h":
-            low = line.lower()
-            if low == "accounts":
-                in_accounts = True
-                in_models = False
-                continue
-            if low == "models":
-                in_models = True
-                in_accounts = False
-                continue
-            if low in ("agents",) or low.startswith("sessions"):
-                in_accounts = False
-                in_models = False
-                continue
-            if in_accounts and low.startswith(PRIMARY_POOL_MATCH):
-                mu = USD_RE.search(line)
-                if mu:
-                    primary_account_usd = (primary_account_usd or 0.0) + float(mu.group(1))
-            elif in_models and low.startswith(PRIMARY_POOL_MATCH + "/"):
-                mu = USD_RE.search(line)
-                if mu:
-                    saw_primary_model = True
-                    primary_models_usd += float(mu.group(1))
+        elif section in ("magpie_4h", "magpie_quotas"):
+            # Human table text is ignored; spend is read from structured CSV instead.
+            continue
 
     if parsed["status"] is None or parsed["windowCalls"] is None or parsed["overallHitPct"] is None:
         raise RuntimeError("calibrate_canary.py output missing required STATUS/NOW header")
-
-    if primary_account_usd is not None:
-        parsed[METRIC_KEY] = round(primary_account_usd, 3)
-    elif saw_primary_model:
-        parsed[METRIC_KEY] = round(primary_models_usd, 3)
 
     for bucket, arms in bucket_arms.items():
         dedup = {arm: max(counts["direct"], counts["patrol"]) for arm, counts in arms.items()}
@@ -815,6 +876,19 @@ def execute_canary_gate(
         except Exception as exc:
             summary["ok"] = False
             summary["errors"].append(f"parse_canary: {exc}")
+        if metrics is not None:
+            try:
+                magpie_info = read_magpie_primary_usd(run_env, cmd_runner)
+                metrics[METRIC_KEY] = magpie_info["primaryUsd"]
+                metrics["magpieCsv"] = {
+                    "rows": magpie_info["rows"],
+                    "costRows": magpie_info["costRows"],
+                    "emptyCostRows": magpie_info["emptyCostRows"],
+                    "matchedRows": magpie_info["matchedRows"],
+                }
+            except Exception as exc:
+                summary["ok"] = False
+                summary["errors"].append(f"magpie_csv: {exc}")
 
     trigger_metrics = metrics if metrics is not None else {"windowCalls": 0, "overallHitPct": 0.0, "models": [], "buckets": {}}
     triggers = evaluate_canary_redlines(trigger_metrics, now_cst=now_dt, a1_metrics=a1_metrics)

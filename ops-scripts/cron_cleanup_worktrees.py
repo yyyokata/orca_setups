@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import fcntl
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -170,29 +171,13 @@ LINK_FIELDS = (
     "linkedAzureDevOpsPR",
     "linkedGiteaPR",
 )
-DEV_BRANCH_RE = re.compile(r"(?:^|/)(?:feat|fix|perf|chore|ci|refactor)/", re.I)
-DEV_A2_RE = re.compile(r"(?:^|[-_/])a2(?:$|[-_/])", re.I)
-AGENT_A2_RE = re.compile(r"\[action:A2\]", re.I)
-REVIEW_AGENT_RE = re.compile(r"\[(?:action:A[134]|review:L[0-3])\]", re.I)
-_EXTRA_REVIEW_TOKENS = [
-    str(t).strip()
-    for t in (_WC_CFG.get("extra_review_seat_tokens") or [])
-    if isinstance(t, str) and t.strip()
-]
-_EXTRA_REVIEW_ALT = "|".join(re.escape(t) for t in _EXTRA_REVIEW_TOKENS)
-_EXTRA_REVIEW_TAIL = ""
-if _EXTRA_REVIEW_ALT:
-    _EXTRA_REVIEW_TAIL = f"|{_EXTRA_REVIEW_ALT}"
-REVIEW_NAME_RE = re.compile(
-    r"(?:^|[-_/])("
-    r"a1|a3|a4|readonly|read-only|snapshot|review|evidence|facts|trace|"
-    r"r[1-9]-review-[a-c]|"
-    r"review-(?:a|b|c|gpt|context" + _EXTRA_REVIEW_TAIL + r")|"
-    r"verify-(?:a4|gpt" + _EXTRA_REVIEW_TAIL + r")|"
-    r"find-(?:a3|gpt" + _EXTRA_REVIEW_TAIL + r")|evidence-context|facts-a1"
-    r")(?:$|[-_/])",
-    re.I,
-)
+WORKTREE_META_FILENAME = ".orca-worktree-meta.json"
+WORKTREE_META_PURPOSES = frozenset({"review", "development"})
+REVIEW_DISPATCH_ACTIONS = frozenset({"A1", "A3", "A4"})
+DEVELOPMENT_DISPATCH_ACTIONS = frozenset({"A2"})
+ORCHESTRATION_DB_PATH = os.path.abspath(os.path.expanduser(
+    os.environ.get("ORCA_ORCHESTRATION_DB") or str(_WC_CFG.get("orchestration_db") or os.path.join(ORCA_ROOT, "orchestration.db"))
+))
 ACTION_KEYS = ("action1_git_worktree", "action2_workspace_metadata", "action3a_prune", "action3b_scratch_worktree", "action4_repo_hide", "action5_completed_cleanup")
 
 
@@ -488,26 +473,168 @@ def effective_last_ts(wt, ps, include_dir_mtime=True):
     return max((int(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0), default=0)
 
 
-def is_review_worktree(wt, ps, path, detached, branch_hint=""):
-    branches = [str(wt.get("branch") or "")]
-    if branch_hint:
-        branches.append(str(branch_hint))
-    branch_lowers = [b.lower() for b in branches if b]
-    fields = [
-        str(v).lower()
-        for v in (wt.get("displayName"), wt.get("branch"), branch_hint, os.path.basename(path.rstrip("/")))
-        if v
+def _load_protocols_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("ORCA_PROTOCOLS_PATH"),
+        os.path.join(os.path.dirname(os.path.dirname(here)), "shared-rules", "common", "protocols.py"),
+        os.path.expanduser("~/.orca/bots/shared-rules/common/protocols.py"),
     ]
-    agent_texts = [str(a.get(k) or "") for a in iter_agents(ps) for k in ("taskTitle", "displayName")]
-    if (any(DEV_BRANCH_RE.search(b) for b in branch_lowers) or any(DEV_A2_RE.search(f) for f in fields)
-            or any(AGENT_A2_RE.search(t) for t in agent_texts)):
-        return False
-    if detached or any(REVIEW_AGENT_RE.search(t) for t in agent_texts):
-        return True
-    return any(
-        "review-read-only-pack" in f or "review read only pack" in f or REVIEW_NAME_RE.search(f)
-        for f in fields
-    )
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("_item616_worktree_protocols", path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "parse_headers") and hasattr(mod, "ACTION_KINDS"):
+                return mod
+        except Exception:
+            continue
+    return None
+
+
+def _worktree_id_keys(worktree_id):
+    raw = str(worktree_id or "").strip()
+    if not raw:
+        return [], None
+    keys = [raw]
+    path = None
+    if "::" in raw:
+        head, tail = raw.split("::", 1)
+        if head:
+            keys.append(head)
+        if tail.startswith("/"):
+            path = tail
+    elif raw.startswith("/"):
+        path = raw
+    return list(dict.fromkeys(keys)), path
+
+
+def _purpose_from_actions(actions):
+    known = [a for a in actions if a in REVIEW_DISPATCH_ACTIONS or a in DEVELOPMENT_DISPATCH_ACTIONS]
+    if not known or len(known) != len(actions):
+        return "unknown"
+    if all(a in REVIEW_DISPATCH_ACTIONS for a in known):
+        return "review"
+    if all(a in DEVELOPMENT_DISPATCH_ACTIONS for a in known):
+        return "development"
+    return "unknown"
+
+
+def load_worktree_dispatch_metadata(env=None, db_path=None):
+    path = db_path or (env or {}).get("ORCA_ORCHESTRATION_DB") or ORCHESTRATION_DB_PATH
+    path = os.path.abspath(os.path.expanduser(str(path)))
+    meta = {"dbPath": path, "available": False, "error": None, "byPath": {}, "byId": {}}
+    if not os.path.isfile(path):
+        meta["error"] = "orchestration_db_missing"
+        return meta
+    protocols = _load_protocols_module()
+    if protocols is None:
+        meta["error"] = "protocols_unavailable"
+        return meta
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            con.execute("PRAGMA query_only=ON")
+            wd_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(worker_dispatches)").fetchall()}
+            if "action" in wd_cols:
+                rows = con.execute(
+                    "SELECT dispatch_id, worktree_id, action FROM worker_dispatches"
+                ).fetchall()
+                has_direct_action = True
+            else:
+                rows = con.execute(
+                    "SELECT wd.dispatch_id, wd.worktree_id, t.task_title "
+                    "FROM worker_dispatches wd "
+                    "JOIN dispatch_contexts dc ON dc.id = wd.dispatch_id "
+                    "JOIN tasks t ON t.id = dc.task_id"
+                ).fetchall()
+                has_direct_action = False
+        finally:
+            con.close()
+    except Exception as exc:
+        meta["error"] = f"orchestration_db_error: {type(exc).__name__}: {exc}"
+        return meta
+    meta["available"] = True
+    records_by_path = {}
+    for dispatch_id, worktree_id, action_or_title in rows:
+        if has_direct_action:
+            if isinstance(action_or_title, (list, tuple)):
+                actions = [str(a).strip() for a in action_or_title if isinstance(a, str) and str(a).strip()]
+            elif isinstance(action_or_title, str) and action_or_title.strip():
+                actions = [action_or_title.strip()]
+            else:
+                actions = []
+        else:
+            actions = protocols.parse_headers(action_or_title or "")["actions"]
+        purpose = _purpose_from_actions(actions)
+        rec = {
+            "purpose": purpose,
+            "actions": list(actions),
+            "dispatchId": str(dispatch_id or ""),
+            "worktreeId": str(worktree_id or ""),
+            "source": "orchestration.worker_dispatches",
+        }
+        keys, path_hint = _worktree_id_keys(worktree_id)
+        for key in keys:
+            prev = meta["byId"].get(key)
+            if prev is None:
+                meta["byId"][key] = rec
+            elif prev.get("purpose") != purpose:
+                merged = dict(prev)
+                merged["purpose"] = "unknown"
+                merged["conflict"] = True
+                meta["byId"][key] = merged
+        if path_hint:
+            rp = _real(path_hint)
+            prev = records_by_path.get(rp)
+            if prev is None:
+                records_by_path[rp] = rec
+            else:
+                merged = dict(prev)
+                if prev.get("purpose") != purpose:
+                    merged["purpose"] = "unknown"
+                    merged["conflict"] = True
+                records_by_path[rp] = merged
+    meta["byPath"] = records_by_path
+    return meta
+
+
+def resolve_worktree_purpose(path, worktree_id="", metadata=None, env=None):
+    """Return (purpose, source, detail) using explicit metadata only; unknown protects."""
+    meta_file = os.path.join(path, WORKTREE_META_FILENAME)
+    if os.path.exists(meta_file):
+        try:
+            with open(meta_file, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except Exception as exc:
+            return "unknown", "worktree_meta", f"invalid_json:{type(exc).__name__}"
+        if not isinstance(doc, dict):
+            return "unknown", "worktree_meta", "not_object"
+        purpose = doc.get("purpose")
+        if not isinstance(purpose, str) or purpose not in WORKTREE_META_PURPOSES:
+            return "unknown", "worktree_meta", f"invalid_purpose:{purpose!r}"
+        return purpose, "worktree_meta", f"purpose={purpose}"
+    if metadata is None:
+        metadata = load_worktree_dispatch_metadata(env)
+    if not metadata.get("available"):
+        return "unknown", "orchestration_db", metadata.get("error") or "unavailable"
+    rec = metadata.get("byPath", {}).get(_real(path))
+    if rec is None:
+        keys, _ = _worktree_id_keys(worktree_id)
+        for key in keys:
+            rec = metadata.get("byId", {}).get(key)
+            if rec is not None:
+                break
+    if rec is None:
+        return "unknown", "orchestration.worker_dispatches", "no_structured_metadata"
+    purpose = rec.get("purpose")
+    if purpose not in WORKTREE_META_PURPOSES:
+        return "unknown", rec.get("source") or "orchestration.worker_dispatches", f"purpose={purpose}:actions={','.join(rec.get('actions') or [])}"
+    return purpose, rec.get("source") or "orchestration.worker_dispatches", f"actions={','.join(rec.get('actions') or [])}"
 
 
 def wl_guard_reason(wt, ps):
@@ -636,11 +763,11 @@ def empty_summary(live, review_ttl, general_ttl, max_remove, completed_ttl=None)
     }
 
 
-def mark_protected(s, path, reason, idle_h=None, source="orca_worktree", wid=None, name=None):
+def mark_protected(s, path, reason, idle_h=None, source="orca_worktree", wid=None, name=None, detail=None):
     rec = {"path": path, "reason": reason, "source": source}
     if idle_h is not None:
         rec["idle_hours"] = round(idle_h, 2)
-    rec.update({k: v for k, v in (("id", wid), ("displayName", name)) if v})
+    rec.update({k: v for k, v in (("id", wid), ("displayName", name), ("detail", detail)) if v})
     s["protected_active_or_recent"].append(rec)
 
 
@@ -677,7 +804,7 @@ def add_candidate(s, key, item, live, env, budget, bkey, limit):
 
 def process_orca_worktrees(
     s, wl, ps_by_id, repos_by_id, env, orca, now_ms, review_ttl, general_ttl, max_remove, live, budget, extra_roots,
-    completed_ttl=None, duplicate_repo_ids=(),
+    completed_ttl=None, duplicate_repo_ids=(), metadata=None,
 ):
     if completed_ttl is None:
         completed_ttl = GRACE_WORKTREE_H
@@ -787,15 +914,11 @@ def process_orca_worktrees(
             skip(s, "skipped_other", path, id=wid, reason="unpushed_check_failed", idle_hours=ih)
             continue
         unpushed = None if detached else cnt
-        merged_names = [str(w.get("displayName") or "") for w in entries if w.get("displayName")]
-        merged_branches = [str(w.get("branch") or "") for w in entries if w.get("branch")]
-        merged_agents = []
-        for p in group_ps:
-            if isinstance(p, dict):
-                merged_agents.extend(p.get("agents") or [])
-        merged_wt = {"displayName": "/".join(merged_names), "branch": "/".join(merged_branches)}
-        merged_ps = {"agents": merged_agents} if merged_agents else None
-        review = is_review_worktree(merged_wt, merged_ps, path, detached, branch_hint=branch or "")
+        purpose, meta_source, meta_detail = resolve_worktree_purpose(path, wid, metadata=metadata, env=env)
+        if purpose == "unknown":
+            mark_protected(s, path, "worktree_metadata_unknown", idle, wid=wid, name=name, source=meta_source, detail=meta_detail)
+            continue
+        review = purpose == "review"
         repo_aliases = []
         for w in entries:
             alias = _repo_alias_for_repo(repos_by_id.get(str(w.get("repoId") or ""), {}))
@@ -846,7 +969,7 @@ def parse_porcelain(out):
     return entries
 
 
-def process_native_repos(s, wl_paths, env, now_ms, review_ttl, max_remove, live, budget, general_ttl=24.0, extra_roots=(), active_paths=(), completed_ttl=None):
+def process_native_repos(s, wl_paths, env, now_ms, review_ttl, max_remove, live, budget, general_ttl=24.0, extra_roots=(), active_paths=(), completed_ttl=None, metadata=None):
     if completed_ttl is None:
         completed_ttl = GRACE_WORKTREE_H
     for repo in MAIN_REPOS:
@@ -961,8 +1084,11 @@ def process_native_repos(s, wl_paths, env, now_ms, review_ttl, max_remove, live,
             if not detached and cnt is None:
                 skip(s, "skipped_other", path, reason="unpushed_check_failed", idle_hours=ih, source="native_external"); continue
             unpushed = None if detached else cnt
-            wt_view = {"displayName": name, "branch": branch}
-            review = is_review_worktree(wt_view, None, path, detached, branch_hint=branch)
+            purpose, meta_source, meta_detail = resolve_worktree_purpose(path, "", metadata=metadata, env=env)
+            if purpose == "unknown":
+                mark_protected(s, path, "worktree_metadata_unknown", idle, source="native_external", name=name, detail=meta_detail)
+                continue
+            review = purpose == "review"
             repo_alias = _repo_alias_for_repo({"path": path, "displayName": name, "name": name})
             completion = classify_completion(path, branch, repo_alias, (name,))
             if not review:
@@ -1215,17 +1341,18 @@ def run_cleanup(args, env):
     extra_roots = list(dict.fromkeys(extra_roots))
     global _LOCKED_WT_PATHS, _WORKTREE_PATHS; _WORKTREE_PATHS, _LOCKED_WT_PATHS = _worktree_protection_sets(env, wl); _load_completion_maps()
     now_ms, budget = int(time.time() * 1000), {"shared": 0, "action4": 0, "action5": 0}
+    metadata = load_worktree_dispatch_metadata(env)
     process_orca_worktrees(
         s, wl, ps_by_id, repos_by_id, env, orca, now_ms,
         args.review_ttl_hours, args.general_ttl_hours, args.max_remove, live, budget, extra_roots,
-        completed_ttl=completed_ttl, duplicate_repo_ids=duplicate_repo_ids,
+        completed_ttl=completed_ttl, duplicate_repo_ids=duplicate_repo_ids, metadata=metadata,
     )
     wl_paths = {_real(str(w.get("path") or "")) for w in wl if isinstance(w, dict)}
     active_paths = {_real(str(w.get("path") or "")) for w in wl if isinstance(w, dict) and w.get("path") and (w.get("isActive") or w.get("isPinned") or wl_guard_reason(w, ps_by_id.get(str(w.get("id") or ""))))}
     process_native_repos(
         s, wl_paths, env, now_ms, args.review_ttl_hours, args.max_remove, live, budget,
         general_ttl=args.general_ttl_hours, extra_roots=extra_roots, active_paths=active_paths,
-        completed_ttl=completed_ttl,
+        completed_ttl=completed_ttl, metadata=metadata,
     )
     process_completed_cleanup(s, wl, ps_by_id, repos_by_id, env, orca, now_ms, live, budget, extra_roots)
     process_duplicate_repos(

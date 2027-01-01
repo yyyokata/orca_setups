@@ -15,18 +15,11 @@ Pure Python stdlib, fail-open (exit 0 with `{}`).
 
 from __future__ import annotations
 
-import hashlib
-import importlib.util
 import json
 import os
-import re
-import shutil
-import sqlite3
-import stat
-import subprocess
 import sys
 import time
-from pathlib import Path
+
 
 HOME_SIZE_BYTES = 4 * 1024 * 1024
 WORKER_SIZE_BYTES = 5 * 1024 * 1024
@@ -48,23 +41,96 @@ HOME_TAIL_MARKER = "<!-- home-tail-carryover -->"
 HANDOFF_SCRIPT = "~/.orca/bots/shared-rules/extract_handoff_card.py"
 COMPACT_NEEDLE = b'"compact_boundary"'
 SKILL_ROOT = "~/Workspace/performance/.claude/skills"
-SKILL_RULES = (
-    ("local-debug-helper", r"local-debug-helper|开发机起服|nova_serving_toolbox|构建\s*Snapshot"), ("serving-performance", r"serving-performance|实机压测|对称压测|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])(?:GPU[467]|n017)(?![A-Za-z0-9_])"),
-    ("metrics-guide", r"metrics-guide|指标前缀|线上指标|打点口径"), ("vendor-pilot-diff", r"pilot[\s_-]*diff|Pilot\s+job|test_platform|pass\s+rule|score\s+diff"),
-    ("perf_platform-cli", r"(?<![A-Za-z0-9_-])perf_platform-cli(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])PilotBench(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Perf\s+(?:Dataset|Task)(?![A-Za-z0-9_])"), ("snapshot-optimization-selector", r"snapshot-optimization|Snapshot\s*优化|Snapshot\s*开关|MLU\s+Snapshot\s+bitmap"),
-    ("tune-component-a-serving", r"tune-component-a|component-a\s*调优|serving\s+tuning|maximum\s+stable\s+QPS|(?<![A-Za-z0-9_])infcli(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])Pareto(?![A-Za-z0-9_])"),
-)
-SKILL_RES = [(n, re.compile(p, re.I)) for n, p in SKILL_RULES]; _perf_platformPERF_RE = re.compile(r"(?<![A-Za-z0-9_])perf_platformperf(?![A-Za-z0-9_])", re.I)
-_PILOTBENCH_RE = re.compile(r"(?<![A-Za-z0-9_])PilotBench(?![A-Za-z0-9_])", re.I)
-_perf_platform_CLI_BASE_RE = re.compile(r"(?<![A-Za-z0-9_-])perf_platform-cli(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])Perf\s+(?:Dataset|Task)(?![A-Za-z0-9_])", re.I)
-_perf_platform_PERF_INTENT_RE = re.compile(r"压测|发压|吞吐|(?<![A-Za-z0-9_])(?:P99|QPS|timelines?|OpenPerf)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])perf[\s_-]+(?:tasks?|jobs?|runs?|datasets?)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])perf_platform\s+Perf(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])benchmarks?(?![A-Za-z0-9_])|性能对比", re.I)
-def _perf_platform_cli_allowed(text: str) -> bool:
-    if _perf_platformPERF_RE.search(text):
-        return False
-    if _perf_platform_CLI_BASE_RE.search(text):
-        return True
-    return bool(_PILOTBENCH_RE.search(text) and _perf_platform_PERF_INTENT_RE.search(text))
-ALL_SKILLS = tuple(n for n, _ in SKILL_RULES); SKILL_REAL = {n: os.path.realpath(f"{SKILL_ROOT}/{n}/SKILL.md") for n in ALL_SKILLS}
+_BENCH_RUNNER_PATH = "~/Workspace/performance/common/tools/bench_runner.py"
+_PROTOCOLS_MOD = None
+_PROTOCOLS_LOADED = False
+
+
+def _protocols_candidate_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("ORCA_PROTOCOLS_PATH"),
+        os.path.join(os.path.dirname(here), "shared-rules", "common", "protocols.py"),
+        os.path.expanduser("~/.orca/bots/shared-rules/common/protocols.py"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def _load_protocols_module():
+    """Load shared-rules/common/protocols.py read-only; fail closed when unavailable."""
+    global _PROTOCOLS_MOD, _PROTOCOLS_LOADED
+    if _PROTOCOLS_LOADED:
+        return _PROTOCOLS_MOD
+    _PROTOCOLS_LOADED = True
+    for path in (_protocols_candidate_path(),):
+        if not path:
+            continue
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_pcp_protocols", path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "parse_headers") and hasattr(mod, "SKILL_KINDS"):
+                _PROTOCOLS_MOD = mod
+                return mod
+        except Exception:
+            continue
+    return None
+
+
+def _load_skill_kinds():
+    """Read exact SKILL_KINDS from protocols SSOT, with a tiny mtime-keyed cache for hook latency."""
+    if _PROTOCOLS_LOADED and _PROTOCOLS_MOD is None:
+        return None
+    if _PROTOCOLS_MOD is not None:
+        vals = getattr(_PROTOCOLS_MOD, "SKILL_KINDS", None)
+        return tuple(vals) if vals else None
+    path = _protocols_candidate_path()
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        cache_path = os.path.join(_cache_dir(), ".pcp_skill_kinds.json")
+        with open(cache_path, encoding="utf-8") as fh:
+            c = json.loads(fh.read())
+        if (isinstance(c, dict) and c.get("path") == path and c.get("mtime_ns") == st.st_mtime_ns
+                and c.get("size") == st.st_size and isinstance(c.get("skills"), list)):
+            skills = tuple(x for x in c["skills"] if isinstance(x, str))
+            if skills:
+                return skills
+    except Exception:
+        pass
+    mod = _load_protocols_module()
+    vals = getattr(mod, "SKILL_KINDS", None) if mod is not None else None
+    if not vals:
+        return None
+    skills = tuple(sorted(vals))
+    try:
+        os.makedirs(_cache_dir(), exist_ok=True)
+        with open(os.path.join(_cache_dir(), ".pcp_skill_kinds.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"path": path, "mtime_ns": st.st_mtime_ns, "size": st.st_size, "skills": list(skills)}, ensure_ascii=False))
+    except Exception:
+        pass
+    return skills
+
+
+def _all_skills() -> tuple[str, ...]:
+    mod = _load_protocols_module()
+    vals = getattr(mod, "SKILL_KINDS", ()) if mod is not None else ()
+    return tuple(sorted(vals))
+
+
+def _skill_real_map() -> dict[str, str]:
+    return {n: os.path.realpath(f"{SKILL_ROOT}/{n}/SKILL.md") for n in _all_skills()}
+
+
+ALL_SKILLS = ()
+SKILL_REAL = {}
 
 
 def _tel(action: str, detail: str = "", **extra) -> None:
@@ -102,6 +168,7 @@ def _tel(action: str, detail: str = "", **extra) -> None:
 
 def _load_handoff_module():
     try:
+        import importlib.util
         spec = importlib.util.spec_from_file_location("_pcp_handoff_card", os.path.expanduser(HANDOFF_SCRIPT))
         if spec is None or spec.loader is None:
             return None
@@ -121,9 +188,6 @@ def _is_home_carryover_only(transcript_path: str) -> bool:
         return False
 
 
-_TAG_LINE_RE = re.compile(r"^(?:\s*\[[^\]\n]+\])+\s*$")
-_TAG_LEAD_RE = re.compile(r"^(?:\s*\[[^\]\n]+\])+\s*")
-_CONT_RE = re.compile(r"^\s*This session is being continued from a previous conversation", re.I)
 _META_PREFIXES = (
     "Base directory for this skill:",
     "Reload of /",
@@ -133,266 +197,134 @@ _META_PREFIXES = (
     "[Orca rules update:",
     "<task-notification>",
 )
-_FROM_HEAD_RE = re.compile(r"^\s*(?:────|----)\s+From: .*?\(([^()\n]+)\)\s*(?:────|----)\s*", re.I)
-_chat_BRIDGE_HEAD_RE = re.compile(
-    r"^\s*(?:────|----)\s+From:\s*chat-BRIDGE\s+\(chat-bridge\)\s+\(handoff\)\s+(?:────|----)[ \t]*(?:\r?\n|\Z)",
-    re.I,
-)
-_READONLY_GUEST_LINE_RE = re.compile(r"^permission_mode:[ \t]*readonly_guest[ \t]*\r?$", re.M)
 _WORKER_PREAMBLE = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker."
-_QUOTED_LINE_RE = re.compile(r"^\s*>", re.M)
-_INJECT_LINE_RE = re.compile(r"^\s*(?:\[Your [^\n]*|\[Orca:[^\n]*|\[perf-skill-route\][^\n]*|──── From:[^\n]*)$", re.M)
-_FENCE_RE = re.compile(r"```.*?```", re.S)
-_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-# High-confidence structured review / final-verdict / retro / governance markers only.
-# Generic task verbs must not be used here: they appear in ordinary Skill requests.
-_TASK_REJECT_RE = re.compile(
-    r"\[review:\s*(?:l[0-3]?|design|auto)\s*\]"
-    r"|\baction:\s*a[34]\b"
-    r"|\brole:\s*a[34]\b"
-    r"|final[- ]?review|review\s*pack|纯只读|只读(?:审查|核查|诊断|源码|根因|轻量|复核|对照|方案)"
-    r"|最终裁决|盲审|终裁|独立审查|审查报告|评审人收口|最终核验|裁定|强审|裁决|审查|审阅|复核|评审|评审人"
-    r"|复盘|每日全天效率|整改|审计|抽查|回溯|归零|窄修|治理|收口|结项|基线重建|Rollover|清零"
-    r"|续接|重启后|重启完成|精确一次|止损关闭|整单止损",
-    re.I,
-)
-_TASK_TAG_RE = re.compile(r"\[(?:scope|tier|action|review|role|bucket|m)\s*:[^\]\n]*\]", re.I)
-_REVIEW_NONE_RE = re.compile(r"\[review:\s*none\s*\]", re.I)
-_LOAD_REQUEST_RE = re.compile(
-    r"(?:执行|完成|进行|做|跑)[^\n]{0,80}(?:实机压测|对称(?:压测|[46四六]\s*臂)|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])|实测|采集|清场)"
-    r"|机械执行|数据采集|实机压测|远端压测|对称压测|对称\s*[46四六]\s*臂"
-    r"|(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])",
-    re.I,
-)
-_FLAME_COLLECT_RE = re.compile(r"(?:采集|抓取|导出|生成|跑)[^\n]{0,20}火焰图", re.I)
-_PERF_STRONG_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])ABBA(?![A-Za-z0-9_-])"
-    r"|(?<![A-Za-z0-9_])ABCCBA(?![A-Za-z0-9_])"
-    r"|GPU\s*(?:[4-9]|1[0-9])(?![0-9])"
-    r"|bench_runner"
-    r"|jump-remote-session|jump_session\.py"
-    r"|serving-performance"
-    r"|实机压测|远端压测|实机实测|远端实测|实机采集|远端采集"
-    r"|对称\s*(?:压测|[46四六]\s*臂)"
-    r"|(?:[46四六]\s*臂|ABBA|ABCCBA)[^\n]{0,30}(?:实测|压测|采集|清场)"
-    r"|(?:实测|压测|采集|清场)[^\n]{0,30}(?:[46四六]\s*臂|ABBA|ABCCBA)"
-    r"|nsys",
-    re.I,
-)
-_SERVING_PERF_EXTRA_RE = re.compile(r"压测[^\n]{0,80}(?:qps|p99|吞吐|profiler)", re.I)
-_ARCH_DESIGN_RZ_RE = re.compile(
-    r"架构[^\n]{0,16}(?:设计|方案)|方案设计|设计方案|Mermaid", re.I
-)
-_ARCH_SERVING_PERF_KEEP_RE = re.compile(
-    r"nsys|bench_runner|jump-remote-session|jump_session\.py"
-    r"|(?<![A-Za-z0-9_-])serving-performance(?![A-Za-z0-9_-])",
-    re.I,
-)
-_ARCH_SERVING_METRICS_KEEP_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])metrics-guide(?![A-Za-z0-9_-])", re.I
-)
-_L20_RE = re.compile(r"(?<![A-Za-z0-9_])L20(?![A-Za-z0-9_])", re.I)
-_L20_PERF_INTENT_RE = re.compile(
-    r"压测|实测|采集|bench(?:mark|_runner)?|serving|吞吐|p99|qps|过载|延迟", re.I
-)
-_DRAFT_PREVIEW_RE = re.compile(r"播报|出稿|预览稿|预采包", re.I)
-_LOCAL_SERVING_RE = re.compile(
-    r"local-debug-helper|开发机起服|nova_serving_toolbox|构建\s*Snapshot|推理部署"
-    r"|部署(?:推理|服务)|起服(?:部署|实测|压测)",
-    re.I,
-)
-_BENCH_RUNNER_PATH = "~/Workspace/performance/common/tools/bench_runner.py"
 
 
-
-def _strip_quoted(text: str) -> str:
-    text = _REMINDER_RE.sub(" ", text)
-    text = _FENCE_RE.sub(" ", text)
-    text = _INJECT_LINE_RE.sub(" ", text)
-    lines = [ln for ln in text.splitlines() if not _QUOTED_LINE_RE.match(ln)]
-    return "\n".join(lines)
+def _is_from_header_line(line: str) -> bool:
+    return (line or "").lstrip().startswith(("──── From:", "---- From:"))
 
 
-def _title_zone(text: str) -> tuple[str, str]:
-    """Return (reject_zone, intent_zone) from already quote/injection-cleaned text."""
-    lines = text.splitlines()
-    reject_lines, intent_lines = [], []
-    seen_content = False
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            if seen_content:
-                break
-            continue
-        if _TAG_LINE_RE.match(line):
-            reject_lines.append(line)
-            continue
-        stripped = _TAG_LEAD_RE.sub("", line).strip()
-        if not stripped:
-            reject_lines.append(line)
-            continue
-        reject_lines.append(line)
-        intent_lines.append(stripped)
-        seen_content = True
-        if len("\n".join(intent_lines)) > 900:
-            break
-    return "\n".join(reject_lines).strip(), "\n".join(intent_lines).strip()
-
-
-def _first_content_line(rz: str) -> str:
-    for raw in rz.splitlines():
-        line = _TAG_LEAD_RE.sub("", raw.strip()).strip()
-        if not line or line.rstrip("：:") in ("任务", "目标", "Task"):
-            continue
-        return line
-    return ""
-
-
-def _tagged_skill_allowed(name: str, first_content: str) -> bool:
-    if not first_content:
-        return False
-    if name == "serving-performance":
-        return bool(_LOAD_REQUEST_RE.search(first_content))
-    if name == "local-debug-helper":
-        head = first_content.lower()
-        return bool(_LOCAL_SERVING_RE.search(first_content)) or (
-            "mps" in head and "numa" in head and "component-a" in head
-        )
-    rx = next(r for n, r in SKILL_RES if n == name)
-    extra = (
-        name == "metrics-guide"
-        and re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", first_content.lower())
-        and "模型" in first_content
-    )
-    if not (extra or rx.search(first_content)):
-        return False
-    return name != "perf_platform-cli" or _perf_platform_cli_allowed(first_content)
-
-
-def _actionable_prompt(prompt: str) -> tuple[str, str] | None:
-    """Return (reject_zone, intent_text) for actionable entries; ignore history/injections/meta."""
-    if not isinstance(prompt, str):
-        return None
-    text = prompt.strip()
-    if not text or _CONT_RE.match(text):
-        return None
-    if text.startswith(_META_PREFIXES):
-        return None
-    if _WORKER_PREAMBLE in text and "=== TASK ===" in text:
-        task = text.split("=== TASK ===", 1)[1].strip()
-        if not task:
-            return None
-        clean = _strip_quoted(task)
-        if not clean.strip():
-            return None
-        rz, iz = _title_zone(clean)
-        return rz, "".join((iz + "\n" + clean)[:4000])
-    stripped = _strip_prompt_preambles(text)
-    if not stripped:
-        return None
-    if _WORKER_PREAMBLE in stripped and "=== TASK ===" in stripped:
-        task = stripped.split("=== TASK ===", 1)[1].strip()
-        if not task:
-            return None
-        clean = _strip_quoted(task)
-        if not clean.strip():
-            return None
-        rz, iz = _title_zone(clean)
-        return rz, "".join((iz + "\n" + clean)[:4000])
-    fm = _FROM_HEAD_RE.match(stripped)
-    if fm:
-        mtype = fm.group(1).strip().lower()
-        if mtype != "handoff":
-            return None
-        if _chat_BRIDGE_HEAD_RE.match(stripped):
-            zone = stripped[fm.end():]
-            cut = zone.find("<<<chat_MESSAGE_BEGIN")
-            if cut >= 0:
-                zone = zone[:cut]
-            else:
-                zone = re.split(r"\r?\n[ \t]*\r?\n", zone.lstrip(), 1)[0]
-            if _READONLY_GUEST_LINE_RE.search(zone):
-                return None
-        body = stripped[fm.end():].strip()
-        if body.lower().startswith("subject:"):
-            body = body.split(":", 1)[1].lstrip()
-        body = body.lstrip()
-        clean = _strip_quoted(body)
-        if not clean.strip():
-            return None
-        rz, iz = _title_zone(clean)
-        return rz, "".join((iz + "\n" + clean)[:4000])
-    clean = _strip_quoted(stripped)
-    if not clean.strip():
-        return None
-    rz, iz = _title_zone(clean)
-    return rz, "".join((iz + "\n" + clean)[:4000])
-
-
-def _l20_perf_hit(intent: str, rz: str) -> bool:
-    if not _L20_RE.search(intent):
-        return False
-    if _L20_RE.search(rz) and _L20_PERF_INTENT_RE.search(rz):
-        return True
-    for line in intent.splitlines():
-        if _L20_RE.search(line) and _L20_PERF_INTENT_RE.search(line):
+def _is_chat_bridge_header(line: str) -> bool:
+    s = (line or "").strip().lower()
+    for dash in ("────", "----"):
+        prefix = f"{dash} from: chat-bridge (chat-bridge) (handoff)"
+        if s.startswith(prefix) and s[len(prefix):].strip() in ("────", "----"):
             return True
     return False
 
 
-def _match_skills(prompt: str) -> list[str]:
-    ap = _actionable_prompt(prompt)
-    if not ap:
-        return []
-    rz, intent = ap
-    if _TASK_REJECT_RE.search(rz):
-        return []
-    if _DRAFT_PREVIEW_RE.search(rz) and not _LOAD_REQUEST_RE.search(rz):
-        return []
-    arch_doc = bool(_ARCH_DESIGN_RZ_RE.search(rz))
-    hit_perf = (
-        bool(_PERF_STRONG_RE.search(intent))
-        or bool(_FLAME_COLLECT_RE.search(intent))
-        or bool(_SERVING_PERF_EXTRA_RE.search(intent))
-        or _l20_perf_hit(intent, rz)
-    )
-    head = intent[: len(rz) + 1200] if rz else intent[:1200]
-    hit_local = bool(_LOCAL_SERVING_RE.search(intent)) or (
-        "mps" in head.lower() and "numa" in head.lower() and "component-a" in head.lower()
-    )
-    hits = []
-    for n, rx in SKILL_RES:
-        if n == "serving-performance":
-            if hit_perf:
-                hits.append(n)
-        elif n == "local-debug-helper":
-            if hit_local:
-                hits.append(n)
+def _strip_system_reminders(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    open_tag, close_tag = "<system-reminder>", "</system-reminder>"
+    while True:
+        start = text.find(open_tag, pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        end = text.find(close_tag, start + len(open_tag))
+        if end < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        pos = end + len(close_tag)
+    return "".join(out)
+
+
+def _is_more_changed_line(line: str) -> bool:
+    if not line.startswith("("):
+        return False
+    digits = ""
+    for ch in line[1:]:
+        if ch.isdigit():
+            digits += ch
         else:
-            extra = (
-                n == "metrics-guide"
-                and re.search(r"(?<![A-Za-z0-9_])grafana(?![A-Za-z0-9_])", intent.lower())
-                and "模型" in intent
-            )
-            if extra or rx.search(intent):
-                if n != "perf_platform-cli" or _perf_platform_cli_allowed(intent):
-                    hits.append(n)
-    if arch_doc:
-        keep_perf = bool(
-            _LOAD_REQUEST_RE.search(intent)
-            or _FLAME_COLLECT_RE.search(intent)
-            or _ARCH_SERVING_PERF_KEEP_RE.search(intent)
-        )
-        keep_metrics = bool(_ARCH_SERVING_METRICS_KEEP_RE.search(intent))
-        hits = [
-            n for n in hits
-            if (n != "serving-performance" or keep_perf)
-            and (n != "metrics-guide" or keep_metrics)
-        ]
-    if _TASK_TAG_RE.search(rz) and not _REVIEW_NONE_RE.search(rz):
-        fc = _first_content_line(rz)
-        hits = [n for n in hits if _tagged_skill_allowed(n, fc)]
+            break
+    return bool(digits) and line[1 + len(digits):].startswith(" more changed")
+
+
+def _skill_header_zone(prompt: str) -> str:
+    """Extract only the explicit protocol header zone (never free-text body)."""
+    if not isinstance(prompt, str):
+        return ""
+    text = prompt.strip()
+    if not text:
+        return ""
+    stripped = _strip_prompt_preambles(text)
+    marker = "=== TASK ==="
+    midx = text.find(marker)
+    if midx >= 0 and _WORKER_PREAMBLE in text[:midx]:
+        text = text[midx + len(marker):].strip()
+    elif stripped.startswith(marker):
+        text = stripped[len(marker):].strip()
+    else:
+        text = stripped
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    zone: list[str] = []
+    start = 0
+    if lines[0].startswith(("──── From:", "---- From:")):
+        zone.append(lines[0])
+        start = 1
+        if start < len(lines) and lines[start].startswith("Subject:"):
+            zone.append(lines[start])
+            start += 1
+    for line in lines[start:]:
+        if not line.startswith("[") or line.startswith(("[Agent mail", "[Payload:")):
+            break
+        is_tag_only = line.endswith("]")
+        zone.append(line)
+        if not is_tag_only:
+            break
+    return "\n".join(zone)
+
+
+def _explicit_skills(zone: str, allowed) -> list[str]:
+    """Extract explicit [skill:<name>] tags in header zone; payload must be exact SKILL_KINDS."""
+    hits: list[str] = []
+    i, n = 0, len(zone)
+    while i < n:
+        j = zone.find("[", i)
+        if j < 0:
+            break
+        if j > 0 and zone[j - 1] == "[":
+            i = j + 1
+            continue
+        k = j + 1
+        if k >= n or not (("a" <= zone[k] <= "z") or ("A" <= zone[k] <= "Z")):
+            i = j + 1
+            continue
+        k += 1
+        while k < n and (("a" <= zone[k] <= "z") or ("A" <= zone[k] <= "Z") or ("0" <= zone[k] <= "9") or zone[k] in "_-"):
+            k += 1
+        kind = zone[j + 1:k]
+        if k >= n or zone[k] != ":":
+            i = j + 1
+            continue
+        end = zone.find("]", k + 1)
+        nl = zone.find("\n", k + 1)
+        if end < 0 or (nl >= 0 and nl < end):
+            i = j + 1
+            continue
+        payload = zone[k + 1:end]
+        if kind == "skill" and "[" not in payload and payload in allowed and payload not in hits:
+            hits.append(payload)
+        i = end + 1
     return hits
+
+
+def _match_skills(prompt: str) -> list[str]:
+    """Match only explicit [skill:<name>] protocol headers validated by protocols.SKILL_KINDS."""
+    if not isinstance(prompt, str) or "[skill:" not in prompt.lower():
+        return []
+    zone = _skill_header_zone(prompt)
+    if not zone:
+        return []
+    kinds = _load_skill_kinds()
+    if not kinds:
+        return []
+    return _explicit_skills(zone, set(kinds))
 
 
 def _perf_hint(hits: list[str]) -> str:
@@ -402,21 +334,26 @@ def _perf_hint(hits: list[str]) -> str:
     return "[perf-skill-route] 命中压测/服务 Skill，实操前先 Read：\n" + "\n".join(lines)
 
 
-def _scan_read_line(line: bytes, found: set[str], names: tuple[str, ...] = ALL_SKILLS) -> None:
+def _scan_read_line(line: bytes, found: set[str], names: tuple[str, ...] | None = None) -> None:
+    if names is None:
+        names = _all_skills()
     if b'"tool_use"' not in line: return
     if not ((b'"Read"' in line and b"skill.md" in line.lower()) or b'"Skill"' in line): return
     try: obj = json.loads(line)
     except Exception: return
     msg = obj.get("message") if isinstance(obj, dict) else None; blocks = (msg.get("content") if isinstance(msg, dict) else None) or (obj.get("content") if isinstance(obj, dict) else None)
+    skill_real = _skill_real_map()
     for b in blocks if isinstance(blocks, list) else ():
         if not isinstance(b, dict) or b.get("type") != "tool_use": continue
         inp = b.get("input") if isinstance(b.get("input"), dict) else {}
         if b.get("name") == "Read" and isinstance(fp := inp.get("file_path"), str) and fp:
-            rp = os.path.realpath(fp); found.update(n for n in names if rp == SKILL_REAL.get(n) or f"/{n}/skill.md" in fp.lower())
+            rp = os.path.realpath(fp); found.update(n for n in names if rp == skill_real.get(n) or f"/{n}/skill.md" in fp.lower())
         elif b.get("name") == "Skill" and isinstance(s := inp.get("skill"), str) and (n := s.rsplit(":", 1)[-1].strip()) in names: found.add(n)
 
-def _read_skills(transcript_path: str, names: tuple[str, ...] = ALL_SKILLS, *, any_one: bool = False) -> set[str]:
+def _read_skills(transcript_path: str, names: tuple[str, ...] | None = None, *, any_one: bool = False) -> set[str]:
     found: set[str] = set()
+    if names is None:
+        names = _all_skills()
     if not names: return found
     try:
         with open(transcript_path, "rb") as fh:
@@ -432,23 +369,23 @@ def _orca_root() -> str:
     )
 
 
-_RELAY_JS = (
-    "const{DatabaseSync}=require('node:sqlite'),db=new DatabaseSync(process.env.PCP_ORCH_DB,{readOnly:true});"
-    "try{db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=1000');}catch(e){}"
-    "const runs={};for(const r of db.prepare('SELECT id,coordinator_orca_session_id c FROM runs').all())if(r.id&&r.c)runs[String(r.id).trim().toLowerCase()]=String(r.c).trim().toLowerCase();"
-    "const sidOf=h=>{h=String(h||'').trim().toLowerCase();return h.startsWith('orca_session_id:')?h.slice(16).trim():(h.startsWith('run:')?runs[h.slice(4).trim()]||'':'');};"
-    "const re=/\\[rollover-relay(?::[^\\]]*)?\\]/;"
-    "const rows=db.prepare(\"SELECT m.from_handle fh,m.to_handle th,m.subject s,m.body b FROM messages m JOIN bot_requests br ON br.message_id=m.id WHERE br.from_bot_id=br.to_bot_id AND br.from_bot_id IS NOT NULL AND br.from_bot_id!='' AND br.purpose='handoff' AND (m.body LIKE '%[rollover-relay%' OR m.subject LIKE '%[rollover-relay%') ORDER BY m.created_at DESC,m.sequence DESC\").all();"
-    "const sid=String(process.env.PCP_SID||'').trim().toLowerCase();let out={};"
-    "for(const r of rows){if(!re.test(String(r.s||''))&&!re.test(String(r.b||'')))continue;const old=sidOf(r.fh),nw=sidOf(r.th);if(old===sid&&nw&&nw!==old){out={new_sid:nw,subject:String(r.s||'')};break;}}"
-    "process.stdout.write(JSON.stringify(out));"
-)
+def _cache_dir() -> str:
+    return os.environ.get("ORCA_PCP_CACHE_DIR") or WORKER_CARD_DIR
+
+
+def _relay_db_timeout() -> float:
+    try:
+        return max(0.05, min(2.0, float(os.environ.get("ORCA_PCP_RELAY_TIMEOUT") or 0.5)))
+    except ValueError:
+        return 0.5
 
 
 def _relay_title_open(adb: str, cand: str) -> str | None:
     try:
+        import sqlite3
         conn = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=0.5)
         try:
+            conn.execute("PRAGMA query_only=ON")
             q = "SELECT 1 FROM agent_session_tabs WHERE lower(session_id)=? UNION ALL SELECT 1 FROM agent_session_background WHERE lower(session_id)=? LIMIT 1"
             if not conn.execute(q, (cand, cand)).fetchone(): return None
             row = conn.execute("SELECT json_extract(record_json, '$.conversationName') FROM agent_session_records WHERE lower(session_id)=? LIMIT 1", (cand,)).fetchone()
@@ -458,13 +395,58 @@ def _relay_title_open(adb: str, cand: str) -> str | None:
 
 
 def _relay_cache_read(sid: str, adb: str) -> tuple[str, str] | None:
+    path = os.path.join(_cache_dir(), f".pcp_relay_{sid[:8]}.json")
     try:
-        with open(f"/tmp/claude-out/.pcp_relay_{sid[:8]}.json", encoding="utf-8") as fh: c = json.load(fh)
+        with open(path, encoding="utf-8") as fh: c = json.loads(fh.read())
         ns = str(c.get("new_sid") or "").strip().lower()
         title = _relay_title_open(adb, ns) if ns and ns != sid else None
         if title is not None: return ns, title or str(c.get("subject") or "").strip() or "新子对话"
-        if ns: os.remove(f"/tmp/claude-out/.pcp_relay_{sid[:8]}.json")
+        if ns: os.remove(path)
     except Exception: pass
+    return None
+
+
+def _relay_detect_native(odb: str, sid: str) -> dict | None:
+    """Read-only native SQLite lookup of an explicit protocols rollover-relay handoff."""
+    mod = _load_protocols_module()
+    if mod is None or not odb or not os.path.isfile(odb): return None
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{odb}?mode=ro", uri=True, timeout=_relay_db_timeout())
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            runs = {}
+            for rid, csid in conn.execute("SELECT id, coordinator_orca_session_id FROM runs"):
+                if rid is not None and csid:
+                    runs[str(rid).strip().lower()] = str(csid).strip().lower()
+            rows = conn.execute(
+                "SELECT m.from_handle, m.to_handle, m.subject, m.body FROM messages m "
+                "JOIN bot_requests br ON br.message_id=m.id "
+                "WHERE br.from_bot_id=br.to_bot_id AND br.from_bot_id IS NOT NULL AND br.from_bot_id!='' "
+                "AND br.purpose='handoff' AND (m.body LIKE '%[rollover-relay%' OR m.subject LIKE '%[rollover-relay%') "
+                "ORDER BY m.created_at DESC, m.sequence DESC"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    def sid_of(handle) -> str:
+        h = str(handle or "").strip().lower()
+        if h.startswith("orca_session_id:"): return h[16:].strip()
+        if h.startswith("run:"): return runs.get(h[4:].strip(), "")
+        return ""
+    def is_relay(text) -> bool:
+        try:
+            return bool(mod.parse_headers(str(text or "")).get("rollover_relays"))
+        except Exception:
+            return False
+    for fh, th, subject, body in rows:
+        subj = str(subject or "")
+        if not (is_relay(subj) or is_relay(body)):
+            continue
+        old, new = sid_of(fh), sid_of(th)
+        if old == sid and new and new != old:
+            return {"new_sid": new, "subject": subj}
     return None
 
 
@@ -477,48 +459,85 @@ def _relay_detect_open() -> tuple[str, str] | None:
     odb = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.join(root, "orchestration.db")
     cached = _relay_cache_read(sid, adb)
     if cached: return cached
-    node = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/bin/node")
-    if not odb or not os.path.isfile(odb) or not node or (os.path.sep in node and not os.path.isfile(node)): return None
-    try:
-        proc = subprocess.run([node, "-e", _RELAY_JS], capture_output=True, text=True, timeout=1.5, env=dict(os.environ, PCP_ORCH_DB=odb, PCP_SID=sid))
-        found = json.loads(proc.stdout or "{}") if proc.returncode == 0 else {}
-    except Exception: return None
+    found = _relay_detect_native(odb, sid)
     new_sid = str(found.get("new_sid") or "").strip().lower() if isinstance(found, dict) else ""
     if not new_sid or new_sid == sid: return None
     title = _relay_title_open(adb, new_sid)
     if title is None: return None
     res = (new_sid, title or str(found.get("subject") or "").strip() or "新子对话")
     try:
-        os.makedirs("/tmp/claude-out", exist_ok=True)
-        with open(f"/tmp/claude-out/.pcp_relay_{sid[:8]}.json", "w", encoding="utf-8") as fh: json.dump({"new_sid": new_sid, "subject": str(found.get("subject") or "")}, fh)
+        cache_dir = _cache_dir()
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(os.path.join(cache_dir, f".pcp_relay_{sid[:8]}.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"new_sid": new_sid, "subject": str(found.get("subject") or "")}, ensure_ascii=False))
     except Exception: pass
     return res
 
 _IDENTITY_CACHE: dict = {}
+_IDENTITY_FILE_TTL = 3600.0
+
+
+def _identity_cache_path(sid: str) -> str:
+    key = "".join(ch for ch in sid if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "_-")[:64] or "x"
+    return os.path.join(_cache_dir(), f".pcp_identity_{key}.json")
+
+
+def _identity_cache_read(sid: str, db: str):
+    try:
+        with open(_identity_cache_path(sid), encoding="utf-8") as fh:
+            c = json.loads(fh.read())
+        if (isinstance(c, dict) and c.get("sid") == sid and c.get("db") == db
+                and time.time() - float(c.get("ts") or 0) < _IDENTITY_FILE_TTL):
+            role = c.get("role")
+            bot_dir = str(c.get("bot_dir") or "")
+            if role in ("home", "bot_subchat", "repo_worker"):
+                if role == "repo_worker":
+                    return (False, "", "repo_worker")
+                if bot_dir and os.path.isdir(bot_dir):
+                    return (role == "home", bot_dir, role)
+    except Exception:
+        pass
+    return None
 
 
 def _session_identity() -> tuple[bool, str, str]:
-    """Return (is_home, bot_dir, role) via one agent_session_records PK lookup."""
+    """Return (is_home, bot_dir, role) via one agent_session_records PK lookup (cached)."""
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
     db = os.environ.get("ORCA_AGENT_SESSION_DB") or os.path.join(_orca_root(), "agent-session-domain.db")
     if not sid or not os.path.isfile(db): return False, "", "repo_worker"
     key = (sid, db)
     if key in _IDENTITY_CACHE: return _IDENTITY_CACHE[key]
+    cached = _identity_cache_read(sid, db)
+    if cached is not None:
+        _IDENTITY_CACHE[key] = cached
+        return cached
     result: tuple[bool, str, str] = (False, "", "repo_worker")
+    found_row = False
     try:
+        import sqlite3
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
         try:
+            conn.execute("PRAGMA query_only=ON")
             row = conn.execute(
                 "SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.launchDirectory') "
                 "FROM agent_session_records WHERE session_id IN (?, ?) LIMIT 1", (sid, sid.lower()),
             ).fetchone()
         finally: conn.close()
+        found_row = row is not None
         real_dir = os.path.realpath(str(row[1])) if row and row[1] else ""
         if real_dir.startswith(os.path.join(_orca_root(), "bots") + os.sep):
             if str(row[0] or "") == "Home": result = (True, real_dir, "home")
             elif os.path.isfile(os.path.join(real_dir, "bot.json")): result = (False, real_dir, "bot_subchat")
     except Exception: pass
     _IDENTITY_CACHE[key] = result
+    if found_row:
+        try:
+            os.makedirs(_cache_dir(), exist_ok=True)
+            with open(_identity_cache_path(sid), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"sid": sid, "db": db, "ts": int(time.time()),
+                                     "is_home": result[0], "bot_dir": result[1], "role": result[2]}, ensure_ascii=False))
+        except Exception:
+            pass
     return result
 
 
@@ -530,17 +549,20 @@ def _home_bot_dir() -> str:
 def _ensure_subchat_card(bot_dir: str, transcript_path: str, event: str) -> str:
     """Write an isolated rollover card directly via parse_transcript/render_card (throttled), or reuse it."""
     sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip()
-    stem = (sid or Path(transcript_path).stem)[:8].lower()
-    card_path = os.path.join(bot_dir, "memory", "handoff-cards", f"subchat-{stem}.md") if bot_dir else os.path.join(WORKER_CARD_DIR, f"handoff-worker-{stem}.md")
+    stem = (sid or os.path.splitext(os.path.basename(transcript_path))[0])[:8].lower()
+    card_path = os.path.join(bot_dir, "memory", "handoff-cards", f"subchat-{stem}.md") if bot_dir else os.path.join(_cache_dir(), f"handoff-worker-{stem}.md")
     try: st = os.stat(transcript_path)
     except OSError: return card_path
     if event != "SessionStart":
         try:
+            import re
             with open(card_path, encoding="utf-8", errors="replace") as fh:
                 m = re.match(r"^<!--\s*jsonl:(.*?)\s*\|\s*sz:(\d+)\s*\|\s*mt:(\d+)\s*-->$", fh.readline().strip())
             if m and os.path.realpath(m.group(1)) == os.path.realpath(transcript_path) and time.time() - os.path.getmtime(card_path) < 600 and st.st_size - int(m.group(2)) < 1048576: return card_path
         except OSError: pass
     try:
+        import hashlib
+        from pathlib import Path
         mod = _load_handoff_module()
         body = mod.render_card(mod.parse_transcript(Path(transcript_path)), Path(transcript_path), scene="rollover", goal_override="", max_lines=40)
         lines = [f"<!-- jsonl:{transcript_path} | sz:{st.st_size} | mt:{st.st_mtime_ns} -->", body.rstrip("\n")]
@@ -562,12 +584,15 @@ def _transcript_stats(transcript_path: str, *, skip_scan_above: int | None = Non
     except OSError:
         return 0, 0, 0
     size_bytes = st.st_size
-    cache_dir = WORKER_CARD_DIR
-    key = re.sub(r"[^a-zA-Z0-9_-]", "", os.path.basename(transcript_path))[:48] or "x"
+    cache_dir = _cache_dir()
+    key = "".join(
+        ch for ch in os.path.basename(transcript_path)
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "_-"
+    )[:48] or "x"
     cache_path = os.path.join(cache_dir, f".pcp_compact_{key}.json")
     try:
         with open(cache_path, encoding="utf-8") as cf:
-            c = json.load(cf)
+            c = json.loads(cf.read())
         if c.get("p") == transcript_path and c.get("sz") == size_bytes and c.get("mt") == st.st_mtime_ns and "c" in c:
             return size_bytes, int(c.get("n") or 0), int(c.get("c") or 0)
     except Exception:
@@ -606,7 +631,7 @@ def _transcript_stats(transcript_path: str, *, skip_scan_above: int | None = Non
         calls = len(seen_ids) + no_id
         os.makedirs(cache_dir, exist_ok=True)
         with open(cache_path, "w", encoding="utf-8") as cf:
-            json.dump({"p": transcript_path, "sz": size_bytes, "mt": st.st_mtime_ns, "n": compacts, "c": calls}, cf)
+            cf.write(json.dumps({"p": transcript_path, "sz": size_bytes, "mt": st.st_mtime_ns, "n": compacts, "c": calls}, ensure_ascii=False))
     except OSError:
         pass
     return size_bytes, compacts, calls
@@ -658,7 +683,7 @@ def _build_message(
                 return msg, f"relay_already_open:{new_sid8}"
             bot_name = "<你的Bot名>"
             try:
-                with open(os.path.join(bot_dir, "bot.json"), encoding="utf-8") as fh: bdata = json.load(fh)
+                with open(os.path.join(bot_dir, "bot.json"), encoding="utf-8") as fh: bdata = json.loads(fh.read())
                 if isinstance(bdata, dict) and str(bdata.get("name") or "").strip(): bot_name = str(bdata["name"]).strip()
             except Exception: pass
             sid = str(os.environ.get("ORCA_AGENT_SESSION_ID") or "").strip().lower()
@@ -759,7 +784,7 @@ def _strip_orca_preambles(text: str) -> str:
         elif soul:
             while i < n:
                 cur = lines[i].strip()
-                if cur.startswith(_PREAMBLE_PREFIXES + _PREAMBLE_NOISE_PREFIXES) or _FROM_HEAD_RE.match(cur):
+                if cur.startswith(_PREAMBLE_PREFIXES + _PREAMBLE_NOISE_PREFIXES) or _is_from_header_line(cur):
                     break
                 if cur.startswith("<<<"):
                     i = skip_fence(i)
@@ -774,7 +799,7 @@ def _strip_orca_preambles(text: str) -> str:
             while i < n:
                 cur = lines[i].strip()
                 if (not cur or cur.startswith(("Changed:", "Added:", "Removed:", "New:", "Deleted:"))
-                        or re.match(r"^\(\d+ more changed", cur)):
+                        or _is_more_changed_line(cur)):
                     i += 1
                 elif cur.startswith("<<<"):
                     i = skip_fence(i)
@@ -812,7 +837,7 @@ def _strip_orca_preambles(text: str) -> str:
 
 def _strip_prompt_preambles(prompt: str) -> str:
     """Strip leading Orca system preamble blocks and injected system-reminders from a prompt."""
-    text = _REMINDER_RE.sub("", prompt or "").strip()
+    text = _strip_system_reminders(prompt or "").strip()
     return _strip_orca_preambles(text)
 
 
@@ -822,14 +847,16 @@ _NEEDS_YOU_TITLE_MAX = 36
 
 def _is_owner_direct_prompt(prompt: str) -> bool:
     raw = (prompt or "").strip()
-    if not raw or _CONT_RE.match(raw) or raw.startswith(_META_PREFIXES) or _WORKER_PREAMBLE in raw:
+    if (not raw
+            or raw.lower().startswith("this session is being continued from a previous conversation")
+            or raw.startswith(_META_PREFIXES) or _WORKER_PREAMBLE in raw):
         return False
     stripped = _strip_prompt_preambles(raw)
     if not stripped or stripped.startswith(_META_PREFIXES) or _WORKER_PREAMBLE in stripped:
         return False
-    if _FROM_HEAD_RE.match(stripped) or stripped.startswith(("──── From:", "---- From:")):
+    if _is_from_header_line(stripped):
         return False
-    if _chat_BRIDGE_HEAD_RE.match(stripped) or "<<<chat_MESSAGE_BEGIN" in stripped:
+    if _is_chat_bridge_header(stripped) or "<<<chat_MESSAGE_BEGIN" in stripped:
         return False
     if "ORCA:SIDE-CHAT" in stripped or "[自动换新]" in stripped:
         return False
@@ -847,7 +874,7 @@ def _owner_bot_id(bot_dir: str) -> str:
     bot_id = ""
     try:
         with open(os.path.join(bot_dir, "bot.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = json.loads(fh.read())
         if isinstance(data, dict):
             bot_id = str(data.get("id") or "").strip()
     except Exception:
@@ -861,7 +888,9 @@ def _needs_you_items_for_session(sid: str, bot_dir: str) -> list[tuple[object, o
     if not db or not os.path.isfile(db):
         return []
     try:
+        import sqlite3
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+        conn.execute("PRAGMA query_only=ON")
         try:
             owner_id = _owner_bot_id(bot_dir)
             if owner_id:
@@ -918,8 +947,10 @@ def _needs_you_guard_message(items: list[tuple[object, object]]) -> tuple[str, s
 
 def _consume_home_tail(bot_dir: str, transcript_path: str, prompt: str) -> tuple[str | None, str]:
     """One-shot consume memory/last-home-tail.md for the new Home session."""
+    import re
     tail_path = os.path.join(bot_dir, "memory", "last-home-tail.md")
     try:
+        import stat
         st = os.lstat(tail_path)
         if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= 4096) or time.time() - st.st_mtime >= 86400:
             return None, ""

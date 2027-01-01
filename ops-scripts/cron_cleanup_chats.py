@@ -138,7 +138,6 @@ OVERLIMIT_SUBCHAT_BYTES, OVERLIMIT_SUBCHAT_COMPACTS, OVERLIMIT_SUBCHAT_IDLE_MS =
 CLOSE_BATCH_SIZE = 100
 RELAY_CLOSE_GRACE_MS = 5 * 60 * 1000
 RELAY_SCAN_WINDOW_MS = 48 * 60 * 60 * 1000
-RELAY_MARKER_RE = re.compile(r"\[rollover-relay(?::[^\]]*)?\]")
 TERMINAL_AUTOMATION_RUN_STATUSES = frozenset(
     {
         "completed",
@@ -171,7 +170,6 @@ BOT_PREFIX_RE = re.compile(r"^(?:" + "|".join(re.escape(x) for x in _BOT_PREFIX_
 _BOT_HANDOFF_NAMES = [str(x) for x in dict.fromkeys(list(_BOTS_MAP.values()) + _BOT_PREFIX_NAMES + DEFAULT_BOTS) if x and x != "your owner's agent"]
 BOT_HANDOFF_PREFIX_RE = re.compile(r"^(" + "|".join(re.escape(x) for x in _BOT_HANDOFF_NAMES) + r")\s*[:：]\s*", re.IGNORECASE)
 REVIEW_TAG_RE = re.compile(r"\[review\s*:", re.IGNORECASE)
-AGENT_MAIL_RE = re.compile(r"^────\s*From:\s*(?:ORCA_SESSION_ID|STRUCTWORKER_)", re.IGNORECASE)
 OWNER_AGENT_PREFIX = "your owner's agent"
 BRIDGE_CHAT_PREFIX = "fei" + "shu-bridge:"
 BRIDGE_SENDER_ADDRESS = "fei" + "shu-bridge"
@@ -191,21 +189,9 @@ MR_BANG_RE = re.compile(r"(?:^|[^\w])!(\d{2,6})\b")
 MR_WORD_RE = re.compile(r"\bMR\s*#?\s*(\d{2,6})\b", re.IGNORECASE)
 MR_URL_RE = re.compile(r"/merge_requests/(\d+)")
 
-BOT_SYNC_KEYWORDS = (
-    "规范同步",
-    "规则同步",
-    "规则扩展",
-    "补充指令",
-    "索引化瘦身",
-    "复盘自省",
-    "复盘征集",
-    "复盘事实征集",
-    "轻量同步",
-)
 OWNER_BOTS = set(str(x) for x in (_CFG.get("owner_bots") or ["utility", "planner"]))
 INTERNAL_COLLAB_BOTS = set(str(x) for x in (_CFG.get("internal_collab_bots") or ["lead", "worker"]))
 PLANNER_BOT = str(_BOTS_MAP.get("planner") or "planner")
-OWNER_PROSE_HINTS = ("我", "你", "一下", "么", "吗", "？", "?", "吧", "说来", "好奇", "刚才", "咱们")
 
 
 def build_cron_env(strip_session_id: bool = False) -> dict[str, str]:
@@ -357,17 +343,29 @@ def extract_targeted_automation_chats(auto_result: dict[str, Any]) -> set[str]:
     return targeted
 
 
-def _iter_session_ids(obj: Any) -> set[str]:
+def extract_automation_session_ids(auto: dict[str, Any]) -> set[str]:
+    """Read only schema-targeted automation session/chat fields; never recurse arbitrary keys."""
     out: set[str] = set()
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k == "sessionId" and isinstance(v, str) and v.strip():
-                out.add(v.strip())
-            else:
-                out |= _iter_session_ids(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            out |= _iter_session_ids(v)
+    if not isinstance(auto, dict):
+        return out
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val.strip():
+            out.add(val.strip())
+    _add(auto.get("sessionId"))
+    bot_obj = auto.get("bot")
+    if isinstance(bot_obj, dict):
+        runs_in = str(bot_obj.get("runsIn") or "")
+        if runs_in.startswith("chat:"):
+            _add(runs_in.split(":", 1)[1])
+        chat_obj = bot_obj.get("chat")
+        if isinstance(chat_obj, dict):
+            _add(chat_obj.get("sessionId"))
+            _add(chat_obj.get("id"))
+    for key in ("runContext", "sourceContext", "target"):
+        ctx = auto.get(key)
+        if isinstance(ctx, dict):
+            for field in ("sessionId", "chatId", "targetChatId"):
+                _add(ctx.get(field))
     return out
 
 
@@ -678,13 +676,11 @@ def is_cross_bot_handoff_title(bot: str, title: str) -> bool:
     return bool(m and m.group(1).strip().lower() != (bot or "").strip().lower())
 
 
-def is_project_subchat_chat(title: str, last_asked: str = "") -> bool:
+def is_project_subchat_chat(title: str) -> bool:
     t = (title or "").strip()
     if not t or t.lower().startswith(OWNER_AGENT_PREFIX) or t.lower().startswith(BRIDGE_CHAT_PREFIX):
         return False
-    if REVIEW_TAG_RE.search(t) or ITEM_REF_RE.search(t):
-        return True
-    return bool(AGENT_MAIL_RE.match((last_asked or "").strip()))
+    return bool(REVIEW_TAG_RE.search(t) or ITEM_REF_RE.search(t))
 
 
 def _is_bridge_sender(sender: Any) -> bool:
@@ -758,8 +754,179 @@ def load_chat_journal_participation(
     return bot_ids, human_ids
 
 
-def is_excluded_from_text_item_protection(title: str) -> bool:
-    """Periodic/one-shot runs, one-way bot/cron notifications, sync & tmp chats never get text-based item protection."""
+def _record_asker_kinds(record: Any) -> set[str]:
+    if isinstance(record, str):
+        try:
+            record = json.loads(record)
+        except Exception:
+            return set()
+    if not isinstance(record, dict):
+        return set()
+    kinds: set[str] = set()
+    for key in ("askers", "askedBy"):
+        vals = record.get(key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, dict) and isinstance(item.get("kind"), str):
+                    kind = item["kind"].strip().lower()
+                    if kind:
+                        kinds.add(kind)
+    return kinds
+
+
+def load_orchestration_chat_participation(
+    chats: list[dict[str, Any]], *, orch_db_path: str | None = None
+) -> set[str]:
+    """Read-only structured owner participation from orchestration.db messages/bot_requests."""
+    cids = {str(c.get("id") or "").strip() for c in (chats or []) if isinstance(c, dict) and c.get("id")}
+    cids.discard("")
+    if not cids:
+        return set()
+    db_path = orch_db_path or ORCHESTRATION_DB
+    if not os.path.isfile(db_path):
+        return set()
+    run_to_sid: dict[str, str] = {}
+    rows: list[tuple] = []
+    try:
+        con = _open_orca_sqlite_ro(db_path)
+        try:
+            for rid, coord in con.execute("SELECT id, coordinator_orca_session_id FROM runs").fetchall():
+                if coord:
+                    run_to_sid[str(rid)] = str(coord).strip()
+            rows = con.execute(
+                "SELECT m.from_handle, m.to_handle, m.type, br.record "
+                "FROM messages m LEFT JOIN bot_requests br ON br.message_id = m.id "
+                "WHERE m.from_handle = 'chat-bridge'"
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return set()
+    human_ids: set[str] = set()
+    for from_handle, to_handle, msg_type, record in rows:
+        if str(from_handle or "").strip().lower() != "chat-bridge":
+            continue
+        if not isinstance(msg_type, str) or not msg_type.strip():
+            continue
+        if "owner" not in _record_asker_kinds(record):
+            continue
+        target = str(to_handle or "").strip()
+        cid = ""
+        if target.startswith("orca_session_id:"):
+            cid = target[len("orca_session_id:"):].strip()
+        elif target.startswith("run:"):
+            cid = run_to_sid.get(target[4:], "")
+        if cid and cid in cids:
+            human_ids.add(cid)
+    return human_ids
+
+
+def _orchestration_table_columns(con: Any, table: str) -> list[str]:
+    return [str(row[1]) for row in con.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
+def load_bot_status_only_chat_ids(
+    chats: list[dict[str, Any]], *, orch_db_path: str | None = None,
+    human_participated_chat_ids: set[str] | None = None,
+) -> set[str]:
+    """Read-only narrow set of chats whose orchestration traffic is pure status sync.
+
+    Uses only structural schema fields messages.type / bot_requests.purpose (plus
+    explicit owner asker kinds and message sender classification).  Any schema
+    mismatch raises RuntimeError with the real observed columns instead of
+    silently falling back to a guessed classification.
+    """
+    chat_by_id = {
+        str(c.get("id") or "").strip(): c for c in (chats or [])
+        if isinstance(c, dict) and c.get("id") and not c.get("closed")
+    }
+    if not chat_by_id:
+        return set()
+    db_path = orch_db_path or ORCHESTRATION_DB
+    if not db_path or not os.path.isfile(db_path):
+        raise RuntimeError(f"orchestration_db_unavailable: {db_path}")
+    try:
+        con = _open_orca_sqlite_ro(db_path)
+    except Exception as exc:
+        raise RuntimeError(f"orchestration_db_unreadable: {type(exc).__name__}: {exc}") from exc
+    try:
+        required = {
+            "messages": ("id", "from_handle", "to_handle", "type"),
+            "bot_requests": ("message_id", "purpose", "record"),
+            "runs": ("id", "coordinator_orca_session_id"),
+        }
+        actual_cols: dict[str, list[str]] = {}
+        for table, cols in required.items():
+            actual = _orchestration_table_columns(con, table)
+            actual_cols[table] = actual
+            missing = [c for c in cols if c not in actual]
+            if missing:
+                raise RuntimeError(
+                    f"orchestration_schema_conflict: table={table} missing_columns={missing} actual_columns={actual}"
+                )
+        run_to_sid: dict[str, str] = {}
+        for rid, coord in con.execute("SELECT id, coordinator_orca_session_id FROM runs").fetchall():
+            if rid and coord:
+                run_to_sid[str(rid)] = str(coord).strip()
+        rows = con.execute(
+            "SELECT m.id, m.from_handle, m.to_handle, m.type, br.purpose, br.record "
+            "FROM messages m LEFT JOIN bot_requests br ON br.message_id = m.id"
+        ).fetchall()
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"orchestration_schema_conflict: query_failed={type(exc).__name__}: {exc}") from exc
+    finally:
+        con.close()
+
+    human_ids = {str(x).strip() for x in (human_participated_chat_ids or set()) if str(x).strip()}
+    seen_ids: set[str] = set()
+    disqualified: set[str] = set()
+    for _mid, from_handle, to_handle, msg_type, purpose, record in rows:
+        target = str(to_handle or "").strip()
+        cid = ""
+        if target.startswith("orca_session_id:"):
+            cid = target[len("orca_session_id:"):].strip()
+        elif target.startswith("run:"):
+            cid = run_to_sid.get(target[len("run:"):].strip(), "")
+        if not cid or cid not in chat_by_id:
+            continue
+        seen_ids.add(cid)
+        fh = str(from_handle or "").strip().lower()
+        typ = str(msg_type or "").strip().lower()
+        purp = str(purpose or "").strip().lower()
+        kinds = _record_asker_kinds(record)
+        pure = True
+        if typ != "status":
+            pure = False
+        if purp and purp != "status":
+            pure = False
+        if kinds & {"owner", "human"}:
+            pure = False
+        if fh == "chat-bridge" or not fh:
+            pure = False
+        if pure:
+            cls = classify_orchestration_message(from_handle, msg_type, record)
+            if cls[0] != "async":
+                pure = False
+        if not pure:
+            disqualified.add(cid)
+
+    eligible: set[str] = set()
+    for cid in seen_ids:
+        if cid in disqualified or cid in human_ids:
+            continue
+        title = str((chat_by_id.get(cid) or {}).get("title") or "")
+        if is_fast_notify_chat(title):
+            continue
+        eligible.add(cid)
+    return eligible
+
+
+def is_excluded_from_text_item_protection(
+    title: str, chat_id: str = "", bot_status_only_chat_ids: set[str] | None = None,
+) -> bool:
+    """Only periodic/one-shot runs, one-way notifications, tmp- and narrow pure-status sync chats are excluded."""
     t = (title or "").strip()
     grp, _ = periodic_group_key(t)
     if grp is not None:
@@ -768,7 +935,7 @@ def is_excluded_from_text_item_protection(title: str) -> bool:
         return True
     if t.lower().startswith("tmp-"):
         return True
-    if any(kw in t for kw in BOT_SYNC_KEYWORDS):
+    if chat_id and chat_id in (bot_status_only_chat_ids or set()):
         return True
     return False
 
@@ -784,12 +951,12 @@ def is_owner_participated_chat(
     if cid in person_session_ids:
         return True
     title = str(chat.get("title") or "").strip()
-    if title.lower().startswith(BRIDGE_CHAT_PREFIX) and cid in (human_participated_chat_ids or set()):
+    human_ids = human_participated_chat_ids or set()
+    if title.lower().startswith(BRIDGE_CHAT_PREFIX) and cid in human_ids:
         return True
     if bot not in OWNER_BOTS:
         return False
 
-    last_asked = str(chat.get("lastAsked") or "").strip()
     grp, _ = periodic_group_key(title)
     if grp is not None:
         return False
@@ -797,23 +964,12 @@ def is_owner_participated_chat(
         return False
     if title.lower().startswith("tmp-"):
         return False
-    if any(kw in title for kw in BOT_SYNC_KEYWORDS):
-        return False
-    if cid in (human_participated_chat_ids or set()):
-        # Explicit human journal evidence is authoritative over latest automation run
-        # state, while pure bot/automation chats (no human journal input) stay non-owner.
+    if cid in human_ids:
+        # Explicit structured human evidence (journal typedBy/bridge sender or
+        # orchestration chat-bridge owner request) is authoritative.
         return True
     if cid in automation_session_ids:
         return False
-
-    # Plain human message in lastAsked (not agent mail, automatic reminder, or periodic/automation prompt)
-    if last_asked and not last_asked.startswith("──── From:") and not last_asked.startswith(LONG_SESSION_REMINDER_PREFIX):
-        if not re.match(r"^(?:执行|每\s*\d+|初期|单次|跟进|检查|读取执行卡|\[tier:)", last_asked):
-            return True
-
-    # Conversational Owner-initiated thread title on planner/utility
-    if any(h in title for h in OWNER_PROSE_HINTS):
-        return True
     return False
 
 
@@ -875,14 +1031,18 @@ def match_open_item_reason(
     item_index: dict[str, Any],
     *,
     age_ms: int | None = None,
+    bot_status_only_chat_ids: set[str] | None = None,
 ) -> str | None:
     cid = str(chat.get("id") or "")
     is_direct = cid in item_index["directChatIds"]
     title = str(chat.get("title") or "")
-    # Never let periodic/one-shot run chats, one-way notifications, cron self-heal, sync or tmp chats
-    # inherit permanent protection merely by mentioning an Item or MR number in prose.
-    if is_excluded_from_text_item_protection(title):
-        return "open_item_direct_chat" if is_direct else None
+    # Never let periodic/one-shot run chats, one-way notifications, tmp or narrow status-only sync
+    # chats inherit text item protection merely by mentioning an Item or MR number in prose.
+    excluded = is_excluded_from_text_item_protection(
+        title, chat_id=cid, bot_status_only_chat_ids=bot_status_only_chat_ids,
+    )
+    if excluded and not is_direct:
+        return None
 
     last_asked = str(chat.get("lastAsked") or "")
     chat_act = int(chat.get("lastActivityAt") or 0)
@@ -949,6 +1109,7 @@ def classify_bot_chats(
     broadcast_meta: dict[str, dict[str, Any]] | None = None, broadcast_guard_fail_closed: bool = False,
     bot_initiated_chat_ids: set[str] | None = None,
     human_participated_chat_ids: set[str] | None = None,
+    bot_status_only_chat_ids: set[str] | None = None,
     long_wait_archive_blocked_ids: set[str] | None = None,
     long_wait_archive_gate_ok: bool = True,
     time_scale: float = 1.0,
@@ -967,6 +1128,7 @@ def classify_bot_chats(
     broadcast_unread_max_protect_ms = int(BROADCAST_UNREAD_MAX_PROTECT_MS * ts)
     open_chats = [c for c in chats if isinstance(c, dict) and not c.get("closed")]
     initiated_ids = bot_initiated_chat_ids or set()
+    status_only_ids = bot_status_only_chat_ids or set()
     archive_blocked_ids = long_wait_archive_blocked_ids or set()
     chats_by_id = {str(c.get("id") or ""): c for c in open_chats if c.get("id")}
     item_index = build_open_item_index(bot, items, all_open_item_numbers, chats_by_id)
@@ -1043,7 +1205,10 @@ def classify_bot_chats(
         if is_archive_chat:
             reasons.append("long_wait_archive_whitelist")
         # Redline 4: Open Item
-        item_reason = match_open_item_reason(bot, c, item_index, age_ms=age_ms)
+        item_reason = match_open_item_reason(
+            bot, c, item_index, age_ms=age_ms,
+            bot_status_only_chat_ids=status_only_ids,
+        )
         if item_reason:
             reasons.append(item_reason)
         # Redline 5: Owner participated (>=1h idle flows to rule3_owner_chat_idle_1h)
@@ -1074,7 +1239,10 @@ def classify_bot_chats(
         plan_a_candidate = (
             long_wait_archive_gate_ok
             and item_reason == "open_item_direct_chat"
-            and (age_ms <= general_idle_ms or match_open_item_reason(bot, c, item_index, age_ms=0) == "open_item_direct_chat")
+            and (age_ms <= general_idle_ms or match_open_item_reason(
+                bot, c, item_index, age_ms=0,
+                bot_status_only_chat_ids=status_only_ids,
+            ) == "open_item_direct_chat")
             and cid not in archive_blocked_ids
             and cid not in active_latest_periodic_ids
             and bool(chat_items)
@@ -1098,7 +1266,9 @@ def classify_bot_chats(
 
         # Not protected -> evaluate cleanup rules
         is_fast_notify = is_fast_notify_chat(title)
-        is_sync_or_tmp = title.lower().startswith("tmp-") or any(kw in title for kw in BOT_SYNC_KEYWORDS)
+        is_sync_or_tmp = (
+            title.lower().startswith("tmp-") or cid in status_only_ids
+        ) and cid not in (human_participated_chat_ids or set()) and cid not in person_session_ids
         close_rule: str | None = None
         if cid in old_periodic_ids:
             close_rule = "rule1_old_periodic_run"
@@ -1106,14 +1276,14 @@ def classify_bot_chats(
             if age_ms >= one_shot_run_idle_ms:
                 close_rule = "rule1_inactive_or_oneshot_run_30m"
         elif cid not in active_latest_periodic_ids:
-            if is_sync_or_tmp and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
-                close_rule = "rule2_bot_sync_or_tmp_15m"
-            elif is_fast_notify:
+            if is_fast_notify:
                 if age_ms >= fast_notify_idle_ms:
                     close_rule = "rule2_bot_notify_or_cron_30m"
+            elif is_sync_or_tmp and age_ms >= bot_collab_idle_ms:
+                close_rule = "rule2_bot_sync_or_tmp_15m"
             elif is_cross_bot_handoff_title(bot, title) and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_cross_bot_or_project_15m"
-            elif is_project_subchat_chat(title, str(c.get("lastAsked") or "")) and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
+            elif is_project_subchat_chat(title) and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_cross_bot_or_project_15m"
             elif bot in INTERNAL_COLLAB_BOTS and cid in initiated_ids and age_ms >= bot_collab_idle_ms:
                 close_rule = "rule2_bot_internal_collab_15m"
@@ -1500,33 +1670,12 @@ def _open_orca_sqlite_ro(path: str):
     return con
 
 
-def _sqlite_rows_node(path: str, sql: str, args: tuple = ()) -> list[tuple]:
-    node = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.expanduser("~/.local/bin/node")
-    code = ("const{DatabaseSync}=require('node:sqlite');const fs=require('fs');"
-            "const d=JSON.parse(fs.readFileSync(0,'utf8'));"
-            "const db=new DatabaseSync(d.p,{readOnly:true});"
-            "try{db.exec('PRAGMA busy_timeout=2000');}catch(e){}"
-            "const rows=db.prepare(d.q).all(...d.a);db.close();"
-            "process.stdout.write(JSON.stringify(rows.map(r=>Object.values(r))));")
-    proc = subprocess.run([node, "-e", code], input=json.dumps({"p": path, "q": sql, "a": list(args)}),
-                          capture_output=True, text=True, timeout=5)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "node sqlite failed").strip()[:300])
-    return [tuple(r) for r in json.loads(proc.stdout or "[]")]
-
-
 def _sqlite_rows(path: str, sql: str, args: tuple = ()) -> list[tuple]:
+    con = _open_orca_sqlite_ro(path)
     try:
-        con = _open_orca_sqlite_ro(path)
-        try:
-            return con.execute(sql, args).fetchall()
-        finally:
-            con.close()
-    except Exception as exc:
-        try:
-            return _sqlite_rows_node(path, sql, args)
-        except Exception:
-            raise exc
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
 
 
 def load_broadcast_chat_metadata(
@@ -1673,68 +1822,300 @@ def _default_session_meta_resolver(session_db_path: str | None = None) -> Callab
     return resolve
 
 
+def _query_dict_rows(con, sql: str, args: tuple = ()) -> list[dict[str, Any]]:
+    cur = con.execute(sql, args)
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def _nullish(d: dict[str, Any], key: str) -> Any:
+    return d.get(key) if d.get(key) is not None else None
+
+
 def load_orchestration_blocker_snapshot(orch_db_path: str | None = None, session_db_path: str | None = None, profile_db_path: str | None = None, relay_scan_only: bool = False) -> dict[str, Any] | None:
-    """Single read-only DB snapshot for zombie classification, Home safety checks, and relay scan."""
+    """Single read-only native SQLite snapshot for zombie classification, Home safety checks, and relay scan."""
     odb, adb = orch_db_path or ORCHESTRATION_DB, session_db_path or AGENT_SESSION_DB
-    if not (os.path.isfile(odb) and os.path.isfile(adb)): return None
-    node_bin = os.environ.get("NODE_BIN") or shutil.which("node") or os.path.join(HOME, ".local", "lib", "node", "bin", "node")
-    if not node_bin or (os.path.sep in node_bin and not os.path.isfile(node_bin)): return None
-    js = (
-        "const {DatabaseSync}=require('node:sqlite'),fs=require('fs');"
-        "const adb=new DatabaseSync(process.argv[1],{readOnly:true}), odb=new DatabaseSync(process.argv[2],{readOnly:true});"
-        "try{adb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');odb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');"
-        "const liveSessions={}, launchDirs={}, openTurnSessions={}, globalOpenSessions={}, runToCoord={}, detachedRuns={}, sessions={};let ok=true,errs=[],resources={},contexts={},itemChatIds=[],itemLinks=[],textHashes=[],actorChatIds=[],relayMsgs=[],relayOnly=process.argv[4]==='1';"
-        "for(const r of adb.prepare('SELECT lower(session_id) s FROM agent_session_tabs UNION SELECT lower(session_id) s FROM agent_session_background').all()){"
-        "  if(r.s) globalOpenSessions[String(r.s)]=1;}"
-        "for(const r of odb.prepare('SELECT id, coordinator_orca_session_id c, coordinator_handle h FROM runs').all()){"
-        "  if(r.c){const id=String(r.id);runToCoord[id]=String(r.c).toLowerCase();runToCoord[id.toLowerCase()]=String(r.c).toLowerCase();}"
-        "  else if(!r.h) detachedRuns[String(r.id)]=1;}"
-        "if(!relayOnly){"
-        "for(const r of adb.prepare('SELECT r.session_id, r.record_json, c.last_activity_at la FROM agent_session_records r LEFT JOIN journal_chat_state c ON c.session_id=r.session_id').all()){"
-        "  const raw=String(r.session_id||''), id=raw.toLowerCase(); let rec={}; try{rec=JSON.parse(r.record_json||'{}');}catch{}"
-        "  const lt=rec.lastTurn&&typeof rec.lastTurn==='object'?rec.lastTurn:{}, loc=rec.location&&typeof rec.location==='object'?rec.location:{}; liveSessions[id]=1; if(rec.launchDirectory) launchDirs[id]=String(rec.launchDirectory);"
-        "  if(lt.state==='open') openTurnSessions[id]=1; sessions[raw]={at:lt.at??null, state:lt.state==null?null:String(lt.state), createdAt:rec.createdAt??null, leaseLive:Boolean(rec.lease&&(rec.lease.live===true||rec.lease.claimStatus==='live')), hasBotCtx:Boolean(rec.botContextKeys||rec.botContext), wsKind:loc.workspaceKind??null, wsPath:loc.workspacePath??loc.workspaceId??null, launchDir:rec.launchDirectory?String(rec.launchDirectory):'', conv:rec.conversationName?String(rec.conversationName):'', chatStateAt:r.la??null};}"
-        "try{for(const r of odb.prepare('SELECT owner_dispatch_id, ownership_state, release_state, retained_reason, auto_release_at, terminal_handle, updated_at FROM worker_terminal_resources').all()) resources[r.owner_dispatch_id]=r;for(const r of odb.prepare('SELECT id, status, assignee_orca_session_id, creator_orca_session_id, task_id, completed_at, progress_updated_at, last_heartbeat_at FROM dispatch_contexts').all()) contexts[r.id]=r;}catch(e){ok=false;errs.push('orchestration_ext:'+String(e&&e.message||e));}"
-        "var openReqs=odb.prepare('SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, m.read mread, br.to_bot_id tbi, br.record brec FROM open_bot_requests r LEFT JOIN messages m ON m.id=r.message_id LEFT JOIN bot_requests br ON br.message_id=r.message_id').all();"
-        "var openTasks=odb.prepare(\"SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c, r.coordinator_handle h FROM tasks t JOIN runs r ON r.id=t.run_id WHERE t.status IN ('pending','ready','dispatched','blocked')\").all();"
-        "var activeDc=odb.prepare(\"SELECT r.coordinator_orca_session_id c, count(*) n FROM dispatch_contexts d JOIN runs r ON r.id=d.run_id WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id\").all();"
-        "var unread=odb.prepare('SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle').all();try{const bpath=process.argv[3];if(!bpath||!fs.existsSync(bpath))throw Error('missing bot-items');const bdb=new DatabaseSync(bpath,{readOnly:true});try{bdb.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');itemChatIds=[...new Set(bdb.prepare(`SELECT DISTINCT chat_id c FROM items WHERE status NOT IN ('done','canceled') AND chat_id IS NOT NULL AND chat_id!=''`).all().map(r=>String(r.c)))];itemLinks=bdb.prepare(`SELECT l.kind k, l.ref ref FROM item_links l JOIN items i ON i.uid=l.item_uid WHERE i.status NOT IN ('done','canceled')`).all();const hs=new Set(),ac=new Set(),scan=t=>{if(!t)return;const re=new RegExp('chat-scratch/([0-9a-f]{32})','g');let m;while((m=re.exec(String(t))))hs.add(m[1]);};for(const r of bdb.prepare(`SELECT title, description FROM items WHERE status NOT IN ('done','canceled')`).all()){scan(r.title);scan(r.description);}for(const r of bdb.prepare(`SELECT e.data d, e.actor a FROM item_events e JOIN items i ON i.uid=e.item_uid WHERE i.status NOT IN ('done','canceled')`).all()){scan(r.d);try{const a=JSON.parse(r.a||'{}');if(a&&a.chatId)ac.add(String(a.chatId));}catch{}}textHashes=[...hs];actorChatIds=[...ac];}finally{try{bdb.close();}catch{}}}catch(e){ok=false;errs.push('bot_items:'+String(e&&e.message||e));}"
-        "}"
-        "try{relayMsgs=odb.prepare(\"SELECT m.id mid,m.sequence seq,m.from_handle fh,m.to_handle th,m.subject subj,m.body body,m.created_at ct,br.to_bot_id tbi,br.record brec FROM messages m JOIN bot_requests br ON br.message_id=m.id WHERE br.from_bot_id=br.to_bot_id AND br.from_bot_id IS NOT NULL AND br.from_bot_id!='' AND br.purpose='handoff' AND (m.body LIKE '%[rollover-relay%' OR m.subject LIKE '%[rollover-relay%') ORDER BY m.created_at DESC,m.sequence DESC\").all().map(r=>{let rec={};try{rec=JSON.parse(r.brec||'{}');}catch(e){}return {mid:r.mid,seq:r.seq,fh:r.fh,th:r.th,subj:r.subj,body:r.body,ct:r.ct,tbi:r.tbi,bname:String(rec.toBotName||rec.fromBotName||'')};});}catch(e){ok=false;errs.push('relay_msgs:'+String(e&&e.message||e));}"
-        "const out={ok,errors:errs,globalOpenSessions,runToCoord,relayMsgs};"
-        "if(!relayOnly)Object.assign(out,{liveSessions,launchDirs,openTurnSessions,detachedRuns,openReqs,openTasks,activeDc,unread,sessions,resources,contexts,itemChatIds,itemLinks,textHashes,actorChatIds});"
-        "process.stdout.write(JSON.stringify(out));}catch(e){process.stderr.write('snapshot:'+String(e&&e.message||e));process.exitCode=1;}finally{try{adb.close();}catch{}try{odb.close();}catch{}}"
-    )
+    if not (os.path.isfile(odb) and os.path.isfile(adb)):
+        return None
+    adb_con = None
     try:
-        proc = subprocess.run([node_bin, "-e", js, adb, odb, os.path.join(os.path.dirname(os.path.abspath(adb)), "bot-items.sqlite"), "1" if relay_scan_only else "0"], capture_output=True, text=True, timeout=15)
-        data = json.loads(proc.stdout) if proc.returncode == 0 and (proc.stdout or "").strip() else None
-        if isinstance(data, dict):
-            active_bots: dict[str, str] = {}
-            bots_root = os.path.join(os.path.dirname(os.path.abspath(adb)), "bots")
-            if os.path.isdir(bots_root):
-                for entry in os.listdir(bots_root):
-                    bj = os.path.join(bots_root, entry, "bot.json")
-                    if not os.path.isfile(bj): continue
-                    try:
-                        with open(bj, encoding="utf-8") as fh:
-                            bobj = json.load(fh)
-                        bid = str(bobj.get("id") or "").strip()
-                        if bid: active_bots[bid] = str(bobj.get("name") or entry)
-                    except Exception: pass
-            data["activeBotIds"] = active_bots
-            prof_db = profile_db_path or PROFILE_STATE_DB
-            if os.path.isfile(prof_db):
+        adb_con = _open_orca_sqlite_ro(adb)
+        odb_con = _open_orca_sqlite_ro(odb)
+    except Exception:
+        if adb_con is not None:
+            try:
+                adb_con.close()
+            except Exception:
+                pass
+        return None
+    try:
+        global_open_sessions: dict[str, int] = {}
+        live_sessions: dict[str, int] = {}
+        launch_dirs: dict[str, str] = {}
+        open_turn_sessions: dict[str, int] = {}
+        detached_runs: dict[str, int] = {}
+        sessions: dict[str, dict[str, Any]] = {}
+        run_to_coord: dict[str, str] = {}
+        errors: list[str] = []
+        ok = True
+        resources: dict[str, dict[str, Any]] = {}
+        contexts: dict[str, dict[str, Any]] = {}
+        item_chat_ids: list[str] = []
+        item_links: list[dict[str, Any]] = []
+        text_hashes: list[str] = []
+        actor_chat_ids: list[str] = []
+        relay_msgs: list[dict[str, Any]] = []
+        try:
+            for (sid_lower,) in adb_con.execute(
+                "SELECT lower(session_id) s FROM agent_session_tabs "
+                "UNION SELECT lower(session_id) s FROM agent_session_background"
+            ).fetchall():
+                if sid_lower:
+                    global_open_sessions[str(sid_lower)] = 1
+        except Exception:
+            adb_con.close()
+            odb_con.close()
+            return None
+        for rid, coord, handle in odb_con.execute(
+            "SELECT id, coordinator_orca_session_id, coordinator_handle FROM runs"
+        ).fetchall():
+            if coord:
+                rid_s = str(rid)
+                coord_s = str(coord).lower()
+                run_to_coord[rid_s] = coord_s
+                run_to_coord[rid_s.lower()] = coord_s
+            elif not handle:
+                detached_runs[str(rid)] = 1
+        if not relay_scan_only:
+            for sid_raw, record_json, la in adb_con.execute(
+                "SELECT r.session_id, r.record_json, c.last_activity_at la "
+                "FROM agent_session_records r "
+                "LEFT JOIN journal_chat_state c ON c.session_id = r.session_id"
+            ).fetchall():
+                raw = str(sid_raw or "")
+                sid_l = raw.lower()
                 try:
-                    prows = _sqlite_rows(prof_db, "SELECT payload FROM profile_state_documents WHERE domain='bots'")
-                    if prows:
-                        blist = json.loads(prows[0][0])
-                        if isinstance(blist, list):
-                            data["pausedBotIds"] = sorted(str(b.get("id") or "").strip() for b in blist if isinstance(b, dict) and b.get("paused") is True and b.get("id"))
+                    rec = json.loads(record_json or "{}")
+                except Exception:
+                    rec = {}
+                if not isinstance(rec, dict):
+                    rec = {}
+                lt = rec.get("lastTurn") if isinstance(rec.get("lastTurn"), dict) else {}
+                loc = rec.get("location") if isinstance(rec.get("location"), dict) else {}
+                live_sessions[sid_l] = 1
+                launch_dir_raw = rec.get("launchDirectory")
+                if launch_dir_raw:
+                    launch_dirs[sid_l] = str(launch_dir_raw)
+                if lt.get("state") == "open":
+                    open_turn_sessions[sid_l] = 1
+                lease = rec.get("lease") if isinstance(rec.get("lease"), dict) else {}
+                ws_path = loc.get("workspacePath")
+                if ws_path is None:
+                    ws_path = loc.get("workspaceId")
+                if ws_path is None:
+                    ws_path = None
+                sessions[raw] = {
+                    "at": _nullish(lt, "at"),
+                    "state": None if lt.get("state") is None else str(lt.get("state")),
+                    "createdAt": _nullish(rec, "createdAt"),
+                    "leaseLive": bool(lease.get("live") is True or lease.get("claimStatus") == "live"),
+                    "hasBotCtx": bool(rec.get("botContextKeys") or rec.get("botContext")),
+                    "wsKind": _nullish(loc, "workspaceKind"),
+                    "wsPath": ws_path,
+                    "launchDir": str(launch_dir_raw) if launch_dir_raw else "",
+                    "conv": str(rec.get("conversationName")) if rec.get("conversationName") else "",
+                    "chatStateAt": la if la is not None else None,
+                }
+            try:
+                for row in _query_dict_rows(
+                    odb_con,
+                    "SELECT owner_dispatch_id, ownership_state, release_state, retained_reason, "
+                    "auto_release_at, terminal_handle, updated_at FROM worker_terminal_resources",
+                ):
+                    resources[str(row.get("owner_dispatch_id"))] = row
+                for row in _query_dict_rows(
+                    odb_con,
+                    "SELECT id, status, assignee_orca_session_id, creator_orca_session_id, task_id, "
+                    "completed_at, progress_updated_at, last_heartbeat_at FROM dispatch_contexts",
+                ):
+                    contexts[str(row.get("id"))] = row
+            except Exception as exc:
+                ok = False
+                errors.append(f"orchestration_ext:{exc}")
+            open_reqs = _query_dict_rows(
+                odb_con,
+                "SELECT r.from_handle rf, r.message_id mid, m.from_handle mf, m.to_handle mt, "
+                "m.read mread, br.to_bot_id tbi, br.record brec "
+                "FROM open_bot_requests r LEFT JOIN messages m ON m.id = r.message_id "
+                "LEFT JOIN bot_requests br ON br.message_id = r.message_id",
+            )
+            open_tasks = _query_dict_rows(
+                odb_con,
+                "SELECT t.id, t.run_id, t.status, r.coordinator_orca_session_id c, r.coordinator_handle h "
+                "FROM tasks t JOIN runs r ON r.id = t.run_id "
+                "WHERE t.status IN ('pending','ready','dispatched','blocked')",
+            )
+            active_dc = _query_dict_rows(
+                odb_con,
+                "SELECT r.coordinator_orca_session_id c, count(*) n "
+                "FROM dispatch_contexts d JOIN runs r ON r.id = d.run_id "
+                "WHERE d.status IN ('pending','dispatched') GROUP BY r.coordinator_orca_session_id",
+            )
+            unread = _query_dict_rows(
+                odb_con, "SELECT to_handle th, count(*) n FROM messages WHERE read=0 GROUP BY to_handle"
+            )
+            try:
+                bpath = os.path.join(os.path.dirname(os.path.abspath(adb)), "bot-items.sqlite")
+                if not bpath or not os.path.isfile(bpath):
+                    raise RuntimeError("missing bot-items")
+                bcon = _open_orca_sqlite_ro(bpath)
+                try:
+                    item_chat_ids = list(dict.fromkeys(
+                        str(r[0]) for r in bcon.execute(
+                            "SELECT DISTINCT chat_id c FROM items WHERE status NOT IN ('done','canceled') "
+                            "AND chat_id IS NOT NULL AND chat_id != ''"
+                        ).fetchall()
+                    ))
+                    item_links = _query_dict_rows(
+                        bcon,
+                        "SELECT l.kind k, l.ref ref FROM item_links l JOIN items i ON i.uid = l.item_uid "
+                        "WHERE i.status NOT IN ('done','canceled')",
+                    )
+                    hash_order: list[str] = []
+                    hash_set: set[str] = set()
+                    def _scan_text(t: Any) -> None:
+                        if not t:
+                            return
+                        for h in re.findall(r"chat-scratch/([0-9a-f]{32})", str(t)):
+                            if h not in hash_set:
+                                hash_set.add(h)
+                                hash_order.append(h)
+                    for title, desc in bcon.execute(
+                        "SELECT title, description FROM items WHERE status NOT IN ('done','canceled')"
+                    ).fetchall():
+                        _scan_text(title)
+                        _scan_text(desc)
+                    actor_order: list[str] = []
+                    actor_set: set[str] = set()
+                    for data, actor in bcon.execute(
+                        "SELECT e.data d, e.actor a FROM item_events e JOIN items i ON i.uid = e.item_uid "
+                        "WHERE i.status NOT IN ('done','canceled')"
+                    ).fetchall():
+                        _scan_text(data)
+                        try:
+                            actor_obj = json.loads(actor or "{}")
+                        except Exception:
+                            actor_obj = {}
+                        if isinstance(actor_obj, dict) and actor_obj.get("chatId"):
+                            cid = str(actor_obj["chatId"])
+                            if cid not in actor_set:
+                                actor_set.add(cid)
+                                actor_order.append(cid)
+                    text_hashes = hash_order
+                    actor_chat_ids = actor_order
+                finally:
+                    bcon.close()
+            except Exception as exc:
+                ok = False
+                errors.append(f"bot_items:{exc}")
+        try:
+            for row in _query_dict_rows(
+                odb_con,
+                "SELECT m.id mid, m.sequence seq, m.from_handle fh, m.to_handle th, m.subject subj, "
+                "m.body body, m.created_at ct, br.to_bot_id tbi, br.record brec "
+                "FROM messages m JOIN bot_requests br ON br.message_id = m.id "
+                "WHERE br.from_bot_id = br.to_bot_id AND br.from_bot_id IS NOT NULL AND br.from_bot_id != '' "
+                "AND br.purpose = 'handoff' AND (m.body LIKE '%[rollover-relay%' OR m.subject LIKE '%[rollover-relay%') "
+                "ORDER BY m.created_at DESC, m.sequence DESC",
+            ):
+                rec = {}
+                try:
+                    rec = json.loads(row.get("brec") or "{}")
+                except Exception:
+                    rec = {}
+                if not isinstance(rec, dict):
+                    rec = {}
+                bname = rec.get("toBotName") or rec.get("fromBotName") or ""
+                relay_msgs.append({
+                    "mid": row.get("mid"),
+                    "seq": row.get("seq"),
+                    "fh": row.get("fh"),
+                    "th": row.get("th"),
+                    "subj": row.get("subj"),
+                    "body": row.get("body"),
+                    "ct": row.get("ct"),
+                    "tbi": row.get("tbi"),
+                    "bname": str(bname) if bname else "",
+                })
+        except Exception as exc:
+            ok = False
+            errors.append(f"relay_msgs:{exc}")
+        data: dict[str, Any] = {
+            "ok": ok,
+            "errors": errors,
+            "globalOpenSessions": global_open_sessions,
+            "runToCoord": run_to_coord,
+            "relayMsgs": relay_msgs,
+        }
+        if not relay_scan_only:
+            data.update({
+                "liveSessions": live_sessions,
+                "launchDirs": launch_dirs,
+                "openTurnSessions": open_turn_sessions,
+                "detachedRuns": detached_runs,
+                "openReqs": open_reqs,
+                "openTasks": open_tasks,
+                "activeDc": active_dc,
+                "unread": unread,
+                "sessions": sessions,
+                "resources": resources,
+                "contexts": contexts,
+                "itemChatIds": item_chat_ids,
+                "itemLinks": item_links,
+                "textHashes": text_hashes,
+                "actorChatIds": actor_chat_ids,
+            })
+        active_bots: dict[str, str] = {}
+        bots_root = os.path.join(os.path.dirname(os.path.abspath(adb)), "bots")
+        if os.path.isdir(bots_root):
+            for entry in os.listdir(bots_root):
+                bj = os.path.join(bots_root, entry, "bot.json")
+                if not os.path.isfile(bj):
+                    continue
+                try:
+                    with open(bj, encoding="utf-8") as fh:
+                        bobj = json.load(fh)
+                    bid = str(bobj.get("id") or "").strip()
+                    if bid:
+                        active_bots[bid] = str(bobj.get("name") or entry)
                 except Exception:
                     pass
-        return data if isinstance(data, dict) else None
+        data["activeBotIds"] = active_bots
+        prof_db = profile_db_path or PROFILE_STATE_DB
+        if os.path.isfile(prof_db):
+            try:
+                prows = _sqlite_rows(prof_db, "SELECT payload FROM profile_state_documents WHERE domain='bots'")
+                if prows:
+                    blist = json.loads(prows[0][0])
+                    if isinstance(blist, list):
+                        data["pausedBotIds"] = sorted(
+                            str(b.get("id") or "").strip() for b in blist
+                            if isinstance(b, dict) and b.get("paused") is True and b.get("id")
+                        )
+            except Exception:
+                pass
+        return data
     except Exception:
         return None
+    finally:
+        try:
+            adb_con.close()
+        except Exception:
+            pass
+        try:
+            odb_con.close()
+        except Exception:
+            pass
 
 
 def _handle_to_sid(handle: str, run_to_coord: dict[str, str]) -> str:
@@ -2184,12 +2565,283 @@ def _chat_meta_stats(bot: str, chat: dict[str, Any], resolver: Callable[[str, st
 # Item487 Req4: Home 换新前未读异步结论检测 + 兜底事项 (fail-closed)
 _HOME_SYSTEM_PREFIXES = ("[Orca:", "[Orca rules update]", "[Your memory", "[Your MEMORY.md", "[Your SOUL.md", "[The skills from", "[Since your last message:", "[自动换新", "This session is being continued", "Base directory for this skill:")
 _HOME_NO_REPLY_RE = re.compile(r"^[`*_]*NO_REPLY[`*_.!。\s]*$", re.IGNORECASE)
+_SYSTEM_FROM_HANDLES_FALLBACK = frozenset({
+    "orca:items", "orca:background-tasks", "chat-bridge", "ci-watcher", "orca:side-chat",
+    "cron-health-patrol", "cron-cleanup-gate", "cron-effectiveness-audit", "cron-canary-gate", "cron-daily-stage1",
+})
 
-def _detect_unread_async_home_conclusions(jsonl_path: str, bot: str, chat_id: str, items_db_path: str) -> dict[str, Any]:
+
+def _load_protocols_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("ORCA_PROTOCOLS_PATH"),
+        os.path.join(os.path.dirname(os.path.dirname(here)), "shared-rules", "common", "protocols.py"),
+        os.path.expanduser("~/.orca/bots/shared-rules/common/protocols.py"),
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("_item616_cleanup_protocols", path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "parse_headers") and hasattr(mod, "SYSTEM_FROM_HANDLES"):
+                return mod
+        except Exception:
+            continue
+    return None
+
+
+def _has_rollover_relay(*texts: Any) -> bool:
+    mod = _load_protocols_module()
+    if mod is None:
+        return False
+    for text in texts:
+        try:
+            if mod.parse_headers(str(text or "")).get("rollover_relays"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _system_from_handles() -> frozenset[str]:
+    mod = _load_protocols_module()
+    vals = getattr(mod, "SYSTEM_FROM_HANDLES", None) if mod is not None else None
+    return frozenset(vals) if vals else _SYSTEM_FROM_HANDLES_FALLBACK
+
+
+def classify_orchestration_message(from_handle: Any, msg_type: Any, record: Any) -> tuple[str, str, str]:
+    """Classify an orchestration message strictly from explicit structured fields."""
+    fh = str(from_handle or "").strip().lower()
+    typ = str(msg_type or "").strip().lower()
+    if fh == "chat-bridge":
+        kinds = _record_asker_kinds(record)
+        if "owner" in kinds:
+            return "owner", "", "chat-bridge"
+        if kinds & {"bot", "external_bot"}:
+            return "async", "cross_bot", "chat-bridge:bot"
+        return "other", "", "chat-bridge:unknown"
+    if fh in _system_from_handles():
+        return "system", "", fh[:160]
+    if fh.startswith("structworker_"):
+        trig = "worker_done" if typ == "worker_done" else "worker_completion"
+        return "async", trig, fh[:160]
+    if fh.startswith("dispatch:"):
+        return "async", "worker_dispatch", fh[:160]
+    if fh.startswith("orca_session_id:"):
+        return "async", "cross_bot", fh[:160]
+    if fh.startswith("orca:"):
+        return "system", "", fh[:160]
+    if fh:
+        return "async", "cross_bot", fh[:160]
+    return "other", "", ""
+
+
+def _load_home_orchestration_messages_by_ids(
+    message_ids: set[str], orch_db_path: str | None
+) -> dict[str, dict[str, Any]] | None:
+    """Read exact primary-key orchestration rows for journal-attributed messageIds."""
+    db_path = orch_db_path or ORCHESTRATION_DB
+    if not db_path or not os.path.isfile(db_path):
+        return None
+    ids = sorted({str(x).strip() for x in (message_ids or set()) if isinstance(x, str) and str(x).strip()})
+    try:
+        con = _open_orca_sqlite_ro(db_path)
+        try:
+            msg_cols = _orchestration_table_columns(con, "messages")
+            req_cols = _orchestration_table_columns(con, "bot_requests")
+            if any(c not in msg_cols for c in ("id", "from_handle", "type")):
+                return None
+            if any(c not in req_cols for c in ("message_id", "record")):
+                return None
+            if not ids:
+                con.execute("SELECT id FROM messages LIMIT 0").fetchall()
+                return {}
+            out: dict[str, dict[str, Any]] = {}
+            for i in range(0, len(ids), 400):
+                batch = ids[i:i + 400]
+                ph = ",".join("?" * len(batch))
+                rows = con.execute(
+                    f"SELECT m.id, m.from_handle, m.type, br.record "
+                    f"FROM messages m LEFT JOIN bot_requests br ON br.message_id = m.id "
+                    f"WHERE m.id IN ({ph})",
+                    tuple(batch),
+                ).fetchall()
+                for mid, from_handle, msg_type, record in rows:
+                    out[str(mid)] = {
+                        "id": str(mid),
+                        "from_handle": from_handle,
+                        "type": msg_type,
+                        "record": record,
+                    }
+            return out
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+def _load_home_journal_turn_bodies(chat_id: str, session_db_path: str | None) -> dict[str, Any]:
+    """Read exact user-message bodies mapped to journal turn ids (native sqlite3 mode=ro)."""
+    db_path = session_db_path or AGENT_SESSION_DB
+    if not chat_id or not db_path or not os.path.isfile(db_path):
+        raise RuntimeError(f"session_db_missing: {db_path}")
+    try:
+        con = _open_orca_sqlite_ro(db_path)
+        try:
+            actual_cols = _orchestration_table_columns(con, "journal_items")
+            required = (
+                "session_id", "hidden", "kind", "message_role", "sequence", "sequence_index",
+                "ordinal", "payload_json", "item_id", "turn_id", "provider_turn_id",
+            )
+            missing = [c for c in required if c not in actual_cols]
+            if missing:
+                raise RuntimeError(
+                    f"journal_schema_conflict: missing_columns={missing} actual_columns={actual_cols}"
+                )
+            msg_rows = con.execute(
+                "SELECT item_id, sequence, sequence_index, ordinal, turn_id, provider_turn_id, payload_json "
+                "FROM journal_items WHERE session_id = ? AND hidden = 0 AND kind = 'message' "
+                "AND message_role = 'user' ORDER BY sequence, sequence_index, ordinal",
+                (chat_id,),
+            ).fetchall()
+            turn_rows = con.execute(
+                "SELECT item_id, sequence, sequence_index, ordinal, turn_id, provider_turn_id "
+                "FROM journal_items WHERE session_id = ? AND hidden = 0 AND kind = 'turn' "
+                "ORDER BY sequence, sequence_index, ordinal",
+                (chat_id,),
+            ).fetchall()
+        finally:
+            con.close()
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"journal_query_failed: {type(exc).__name__}: {exc}") from exc
+
+    def _seq_int(v: Any) -> int:
+        try:
+            return int(v or 0)
+        except Exception:
+            return 0
+
+    events: list[tuple[tuple[int, int, int, int, str], str, Any, str]] = []
+    for item_id, seq, seq_idx, ordinal, turn_id, provider_turn_id, payload_json in msg_rows:
+        body: Any = None
+        try:
+            parsed = json.loads(payload_json)
+            if isinstance(parsed, dict):
+                body = parsed.get("body")
+        except Exception:
+            body = None
+        key = (_seq_int(seq), _seq_int(seq_idx), _seq_int(ordinal), 0, str(item_id or ""))
+        events.append((key, "message", (body, turn_id, provider_turn_id), str(item_id or "")))
+    for item_id, seq, seq_idx, ordinal, turn_id, provider_turn_id in turn_rows:
+        key = (_seq_int(seq), _seq_int(seq_idx), _seq_int(ordinal), 1, str(item_id or ""))
+        events.append((key, "turn", (turn_id, provider_turn_id), str(item_id or "")))
+    events.sort(key=lambda e: e[0])
+
+    by_turn_id: dict[str, Any] = {}
+    pending_body: Any = None
+    pending_present = False
+    for _key, ev_type, data, item_id in events:
+        if ev_type == "message":
+            body, own_tid, own_ptid = data
+            pending_body, pending_present = body, True
+            for candidate in (item_id, own_tid, own_ptid):
+                cid_key = str(candidate or "").strip()
+                if cid_key:
+                    by_turn_id.setdefault(cid_key, body)
+        elif ev_type == "turn" and pending_present:
+            tid, ptid = data
+            for candidate in (tid, ptid):
+                cid_key = str(candidate or "").strip()
+                if cid_key:
+                    by_turn_id.setdefault(cid_key, pending_body)
+            pending_present = False
+    return by_turn_id
+
+
+def _journal_orchestration_message_ids(body: Any) -> list[str]:
+    if not isinstance(body, dict):
+        return []
+    fr = body.get("from")
+    if not isinstance(fr, dict):
+        return []
+    orch = fr.get("orchestration")
+    if not isinstance(orch, dict):
+        return []
+    msgs = orch.get("messages")
+    if not isinstance(msgs, list):
+        return []
+    out: list[str] = []
+    for msg in msgs:
+        if isinstance(msg, dict):
+            mid = msg.get("messageId")
+            if isinstance(mid, str) and mid.strip():
+                out.append(mid.strip())
+    return out
+
+
+def _classify_home_journal_body(
+    body: Any, orch_by_id: dict[str, dict[str, Any]]
+) -> tuple[str, str, str]:
+    """Attribute one journal user message strictly from typedBy or exact messageId join."""
+    if not isinstance(body, dict):
+        return "unknown", "", "journal:invalid"
+    if "typedBy" in body and body.get("typedBy") is not None:
+        return "owner", "", "journal:typedBy"
+    fr = body.get("from")
+    if isinstance(fr, dict):
+        orch = fr.get("orchestration")
+        if isinstance(orch, dict):
+            msgs = orch.get("messages")
+            if isinstance(msgs, list) and msgs:
+                classes: list[tuple[str, str, str]] = []
+                for msg in msgs:
+                    if not isinstance(msg, dict):
+                        return "unknown", "", "journal:orchestration_invalid"
+                    mid = msg.get("messageId")
+                    if not isinstance(mid, str) or not mid.strip():
+                        return "unknown", "", "journal:orchestration_missing_id"
+                    rec = orch_by_id.get(mid.strip())
+                    if rec is None:
+                        return "unknown", "", "journal:orchestration_unmatched"
+                    classes.append(classify_orchestration_message(
+                        rec.get("from_handle"), rec.get("type"), rec.get("record")
+                    ))
+                if classes and all(c == classes[0] for c in classes):
+                    return classes[0]
+                return "unknown", "", "journal:orchestration_mixed"
+    return "unknown", "", "journal:unknown"
+
+
+def _detect_unread_async_home_conclusions(
+    jsonl_path: str, bot: str, chat_id: str, items_db_path: str,
+    orch_db_path: str | None = None, session_db_path: str | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {"ok": False, "error": "", "bot": bot, "chatId": chat_id, "jsonlPath": jsonl_path, "conclusions": [], "unlinked": [], "activeHomeItems": [], "activeDispatchRefs": [], "hit": False}
     mod = _load_handoff_card_module()
     if mod is None:
         out["error"] = "jsonl_unreadable: extract_handoff_card module unavailable"; return out
+    orch_db = orch_db_path or ORCHESTRATION_DB
+    if not orch_db or not os.path.isfile(orch_db):
+        out["error"] = "orchestration_db_unreadable: missing or query failed"
+        return out
+    try:
+        journal_turn_bodies = _load_home_journal_turn_bodies(chat_id, session_db_path)
+    except Exception as exc:
+        out["error"] = f"session_db_unreadable: {exc}"
+        return out
+    orch_ids: set[str] = set()
+    for body in journal_turn_bodies.values():
+        orch_ids.update(_journal_orchestration_message_ids(body))
+    orch_by_id = _load_home_orchestration_messages_by_ids(orch_ids, orch_db)
+    if orch_by_id is None:
+        out["error"] = "orchestration_db_unreadable: missing or query failed"
+        return out
     turns: list[dict[str, Any]] = []
     try:
         with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -2208,25 +2860,17 @@ def _detect_unread_async_home_conclusions(jsonl_path: str, bot: str, chat_id: st
                     else:
                         body = mod._strip_system_reminders(text)
                         body = mod._strip_orca_preambles(body) if body else ""
-                        if not body: kind, trig, src = "system", "", ""
+                        raw_first = text.splitlines()[0].strip() if text else ""
+                        first = body.splitlines()[0].strip() if body else ""
+                        if not body or raw_first.startswith(_HOME_SYSTEM_PREFIXES) or first.startswith(_HOME_SYSTEM_PREFIXES):
+                            kind, trig, src = "system", "", ""
                         else:
-                            first = body.splitlines()[0].strip(); m = re.match(r"^(?:────|----)\s*From:\s*(.+)$", first)
-                            if m:
-                                header = m.group(1).strip(); low = header.lower()
-                                if "chat-bridge" in low:
-                                    st = re.search(r"^\s*sender_type:\s*(\S+)", body, re.M | re.IGNORECASE); sr = re.search(r"^\s*sender_role:\s*(\S+)", body, re.M | re.IGNORECASE)
-                                    stype = st.group(1).strip().lower() if st else ""; srole = sr.group(1).strip().lower() if sr else ""
-                                    if stype in ("bot", "external_bot") or srole in ("bot", "external_bot"): kind, trig, src = "async", "cross_bot", "chat-bridge:" + stype
-                                    elif stype == "user" and srole in ("", "owner"): kind, trig, src = "owner", "", "chat-bridge"
-                                    else: kind, trig, src = "other", "", "chat-bridge"
-                                elif re.search(r"\borca:(?:items|background-tasks|side-chat)\b", low): kind, trig, src = "system", "", header[:160]
-                                elif low.startswith("orca:") and "orca_session_id" not in low: kind, trig, src = "system", "", header[:160]
-                                elif "structworker_" in low: kind, trig, src = "async", ("worker_done" if "worker_done" in body.lower() else "worker_completion"), header[:160]
-                                elif low.startswith("dispatch:") or "dispatch:ctx_" in low: kind, trig, src = "async", "worker_dispatch", header[:160]
-                                else: kind, trig, src = "async", "cross_bot", header[:160]
-                            elif first.startswith(_HOME_SYSTEM_PREFIXES): kind, trig, src = "system", "", ""
-                            elif ("[Agent mail" in body) or ("[Payload:" in body) or re.search(r"\borchestration\b[^\n]*\breply\b", body, re.IGNORECASE): kind, trig, src = "async", "cross_bot", ""
-                            else: kind, trig, src = "owner", "", ""
+                            turn_uuid = str(obj.get("uuid") or "").strip()
+                            journal_body = journal_turn_bodies.get(turn_uuid) if turn_uuid else None
+                            if journal_body is None:
+                                kind, trig, src = "unknown", "", "journal:no_exact_turn"
+                            else:
+                                kind, trig, src = _classify_home_journal_body(journal_body, orch_by_id)
                     turns.append({"line": lineno, "kind": kind, "trigger": trig, "source": src, "text": text, "assistant_texts": []})
                 else:
                     if not turns or not text: continue
@@ -2339,6 +2983,7 @@ def plan_and_execute_home_auto_resets(
     session_db_path: str | None = None,
     cmd_runner: Callable[..., tuple[int, str, str]] = run_cmd_default,
     items_db_path: str | None = None,
+    orch_db_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Auto-rollover idle over-limit Bot Home chats (>=4MB or >=1 compact, idle >=15m)."""
     resolver, results, errors = session_meta_resolver or _default_session_meta_resolver(session_db_path), [], []
@@ -2367,7 +3012,7 @@ def plan_and_execute_home_auto_resets(
         elif size_bytes < HOME_AUTO_RESET_BYTES and _is_home_carryover_only(HANDOFF_CARD_SCRIPT, path): entry["status"] = "skipped:carryover_only"; _tel("home_auto_reset_skip_carryover_only")
         elif not live:
             resolved_items_db = items_db_path or os.environ.get("ORCA_BOT_ITEMS_DB") or os.path.expanduser("~/.orca/bot-items.sqlite")
-            unread = _detect_unread_async_home_conclusions(path, bot, cid, resolved_items_db)
+            unread = _detect_unread_async_home_conclusions(path, bot, cid, resolved_items_db, orch_db_path=orch_db_path, session_db_path=session_db_path)
             if not unread.get("ok"):
                 entry["status"] = "blocked:unread_conclusion_fallback_failed"; entry["unreadDetectionError"] = str(unread.get("error") or ""); errors.append(f"home_auto_reset({bot}): unread_conclusion_detection_failed: {unread.get('error')}")
             elif unread.get("hit"):
@@ -2376,7 +3021,7 @@ def plan_and_execute_home_auto_resets(
             else: entry["status"] = "would_reset"
         else:
             resolved_items_db = items_db_path or os.environ.get("ORCA_BOT_ITEMS_DB") or os.path.expanduser("~/.orca/bot-items.sqlite")
-            unread = _detect_unread_async_home_conclusions(path, bot, cid, resolved_items_db)
+            unread = _detect_unread_async_home_conclusions(path, bot, cid, resolved_items_db, orch_db_path=orch_db_path, session_db_path=session_db_path)
             if not unread.get("ok"):
                 entry["status"] = "blocked:unread_conclusion_fallback_failed"; entry["unreadDetectionError"] = str(unread.get("error") or ""); errors.append(f"home_auto_reset({bot}): unread_conclusion_detection_failed: {unread.get('error')}"); results.append(entry); continue
             if unread.get("hit"):
@@ -2467,7 +3112,7 @@ def _relay_candidates(snapshot: dict[str, Any] | None, now_ms: int, allowed_chat
         created = _ts_ms(row.get("ct"))
         if not old or not new or old == new or old not in g_open: continue
         if created is None or int(now_ms) - created > RELAY_SCAN_WINDOW_MS: continue
-        if not RELAY_MARKER_RE.search(subj) and not RELAY_MARKER_RE.search(body): continue
+        if not _has_rollover_relay(subj, body): continue
         if (allowed is not None and old not in allowed) or (bfilter and bot not in bfilter): continue
         out.append({"bot": bot, "message_id": str(row.get("mid") or ""), "old_sid": old, "new_sid": new,
                     "subject": subj, "created_at": row.get("ct"), "sequence": int(row.get("seq") or 0),
@@ -3016,7 +3661,7 @@ def execute_cleanup(
     enabled_auto_sessions: set[str] = set(targeted_auto_chat_ids) | set(automation_ids)
     for auto in automations_for_cleanup or []:
         if isinstance(auto, dict) and auto.get("enabled") is True:
-            enabled_auto_sessions |= _iter_session_ids(auto)
+            enabled_auto_sessions |= extract_automation_session_ids(auto)
 
     # 3. Collect chats & items for all bots first (fail-safe per bot & global open item numbers)
     bot_chats_map: dict[str, list[dict[str, Any]]] = {}
@@ -3109,6 +3754,19 @@ def execute_cleanup(
         [c for cs in bot_chats_map.values() for c in (cs or []) if isinstance(c, dict)],
         session_db_path=session_db_path,
     )
+    human_participated_chat_ids |= load_orchestration_chat_participation(
+        [c for cs in bot_chats_map.values() for c in (cs or []) if isinstance(c, dict)],
+        orch_db_path=orch_db_path,
+    )
+    bot_status_only_chat_ids: set[str] = set()
+    try:
+        bot_status_only_chat_ids = load_bot_status_only_chat_ids(
+            [c for cs in bot_chats_map.values() for c in (cs or []) if isinstance(c, dict)],
+            orch_db_path=orch_db_path,
+            human_participated_chat_ids=human_participated_chat_ids,
+        )
+    except Exception as exc:
+        summary["warnings"].append(f"bot_status_only_chats: {exc}")
 
     # 4. Classify, settle replyable zombies, cancel orphan fenced tasks, and close in batches of <=100
     blocker_snapshot = load_orchestration_blocker_snapshot(
@@ -3188,6 +3846,7 @@ def execute_cleanup(
                 broadcast_state_chat_id=b_state_chat_id, broadcast_state_created_ms=b_state_created_ms, broadcast_meta=broadcast_meta, broadcast_guard_fail_closed=broadcast_fail_closed,
                 bot_initiated_chat_ids=bot_initiated_chat_ids,
                 human_participated_chat_ids=human_participated_chat_ids,
+                bot_status_only_chat_ids=bot_status_only_chat_ids,
                 long_wait_archive_blocked_ids=archive_blocked_ids,
                 long_wait_archive_gate_ok=archive_gate_ok,
                 time_scale=ts,
@@ -3544,6 +4203,7 @@ def execute_cleanup(
             needs_human_ids=needs_human_ids,
             session_meta_resolver=session_meta_resolver,
             session_db_path=session_db_path,
+            orch_db_path=orch_db_path,
             cmd_runner=cmd_runner,
         )
         summary["homeAutoResets"] = home_resets

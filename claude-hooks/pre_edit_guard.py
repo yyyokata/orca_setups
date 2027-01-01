@@ -5,6 +5,10 @@ import json, os, sys, time
 CODE_EXT = {".py",".pyw",".pyi",".js",".mjs",".cjs",".ts",".tsx",".jsx",".sh",".bash",".zsh",".cpp",".cc",".cxx",".h",".hpp",".hh",".hxx",".cu",".cuh",".c",".go",".rs",".java",".rb",".pl",".lua",".sql"}
 DEFAULT_MODE = "enforce"
 REASON = "禁止 Bot/Coordinator 直接编辑代码文件：请派 fast-model:max A2 Worker 执行代码改动（--model provider-primary/fast-model[1m] --effort max）；紧急止损可设 ORCA_ALLOW_BOT_EDIT=1。"
+VALID_ROLES = ("worker", "bot_coordinator", "unknown")
+_ROLE_CACHE = {}
+_CACHE_DEFAULT_TTL = 30.0
+_DB_DEFAULT_TIMEOUT = 0.2
 
 def _tel(action, **kw):
     try:
@@ -18,19 +22,84 @@ def _tel(action, **kw):
         with open(p, "a", encoding="utf-8") as f: f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception: pass
 
-def _is_worker(path):
+def _cache_clear():
+    _ROLE_CACHE.clear()
+
+def _cache_ttl():
     try:
-        with open(path, "rb") as f: head = f.read(32768).decode("utf-8", "replace")
-    except Exception: return None
-    for line in head.splitlines():
-        try: d = json.loads(line)
-        except Exception: continue
-        c = (d.get("message") or {}).get("content") if isinstance(d, dict) and d.get("type") == "user" else None
-        if isinstance(c, list): c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
-        if isinstance(c, str) and c.strip():
-            c = c[:1000]
-            return "dispatched worker" in c or ("Your coordinator's Orca session ID is:" in c and "Your task ID is:" in c)
-    return None
+        return max(0.0, float(os.environ.get("ORCA_EDIT_GUARD_CACHE_TTL", _CACHE_DEFAULT_TTL)))
+    except Exception:
+        return _CACHE_DEFAULT_TTL
+
+def _db_timeout():
+    try:
+        return max(0.01, min(2.0, float(os.environ.get("ORCA_EDIT_GUARD_DB_TIMEOUT", _DB_DEFAULT_TIMEOUT))))
+    except Exception:
+        return _DB_DEFAULT_TIMEOUT
+
+def _query_role(db_path, sid, timeout):
+    """Native read-only role lookup. Returns worker/bot_coordinator/unknown; raises on I/O errors."""
+    import sqlite3
+    uri = "file:" + os.path.abspath(db_path) + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        row = conn.execute(
+            "SELECT 1 FROM dispatch_contexts WHERE assignee_orca_session_id=? LIMIT 1", (sid,)
+        ).fetchone()
+        if row:
+            return "worker"
+        row = conn.execute(
+            "SELECT 1 FROM runs WHERE coordinator_orca_session_id=? LIMIT 1", (sid,)
+        ).fetchone()
+        if row:
+            return "bot_coordinator"
+        row = conn.execute(
+            "SELECT 1 FROM dispatch_contexts WHERE creator_orca_session_id=? LIMIT 1", (sid,)
+        ).fetchone()
+        if row:
+            return "bot_coordinator"
+        return "unknown"
+    finally:
+        conn.close()
+
+def _role_for_session(db_path, sid):
+    if not sid or not db_path:
+        return "unknown"
+    now = time.monotonic()
+    key = (os.path.abspath(db_path), sid)
+    ttl = _cache_ttl()
+    hit = _ROLE_CACHE.get(key)
+    if hit is not None and ttl > 0 and (now - hit[0]) < ttl:
+        return hit[1]
+    if not os.path.isfile(db_path):
+        return "unknown"
+    try:
+        role = _query_role(db_path, sid, _db_timeout())
+    except Exception:
+        return "unknown"
+    if role not in VALID_ROLES:
+        role = "unknown"
+    _ROLE_CACHE[key] = (now, role)
+    return role
+
+def _resolve_role(payload):
+    db_path = os.environ.get("ORCA_ORCHESTRATION_DB") or os.path.expanduser("~/.orca/orchestration.db")
+    candidates = []
+    for raw in (payload.get("session_id") if isinstance(payload, dict) else None,
+                os.environ.get("ORCA_AGENT_SESSION_ID")):
+        if isinstance(raw, str) and raw.strip():
+            sid = raw.strip()
+            if sid.startswith("orca_session_id:"):
+                sid = sid[len("orca_session_id:"):].strip()
+            if sid and sid not in candidates:
+                candidates.append(sid)
+    role = "unknown"
+    for sid in candidates:
+        role = _role_for_session(db_path, sid)
+        if role != "unknown":
+            break
+    return role
 
 def _decide(payload):
     ti = payload.get("tool_input"); tool = payload.get("tool_name"); fp = ti.get("file_path") if isinstance(ti, dict) else None
@@ -40,11 +109,11 @@ def _decide(payload):
     if ext not in CODE_EXT: _tel("pass", mode=mode, tool=tool, ext=ext); return None
     bots = os.path.realpath(os.path.expanduser("~/.orca/bots")); cwd = os.path.realpath(payload.get("cwd") or os.getcwd())
     if not (cwd == bots + "/bot" or cwd.startswith(bots + "/bot/") or cwd.startswith(bots + "/bot-")): _tel("pass", mode=mode, tool=tool, ext=ext); return None
-    tp = payload.get("transcript_path")
-    if (_is_worker(tp) if isinstance(tp, str) and tp else None) is not False: _tel("pass", mode=mode, tool=tool, ext=ext); return None
-    if os.environ.get("ORCA_ALLOW_BOT_EDIT") == "1": _tel("bypass", mode=mode, tool=tool, ext=ext); return None
-    if mode == "shadow": _tel("shadow_hit", mode="shadow", tool=tool, ext=ext); return None
-    _tel("deny", mode="enforce", tool=tool, ext=ext)
+    role = _resolve_role(payload)
+    if role == "worker": _tel("pass", mode=mode, tool=tool, ext=ext, role=role); return None
+    if os.environ.get("ORCA_ALLOW_BOT_EDIT") == "1": _tel("bypass", mode=mode, tool=tool, ext=ext, role=role); return None
+    if mode == "shadow": _tel("shadow_hit", mode="shadow", tool=tool, ext=ext, role=role); return None
+    _tel("deny", mode="enforce", tool=tool, ext=ext, role=role)
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": REASON}}
 
 def main():

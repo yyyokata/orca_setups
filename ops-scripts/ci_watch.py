@@ -1547,26 +1547,42 @@ def probe_checks(
     }
 
 
+CLOSED_OR_MISSING_CHAT_ERROR_CODES = frozenset({
+    "chat_not_found",
+    "chat_closed",
+    "session_closed",
+    "session_not_found",
+    "terminal_not_found",
+    "consumer_fenced",
+    "session_caller_unknown",
+    "session_caller_not_live",
+    "session_not_live",
+    "bot_chat_not_found",
+})
+
+
+def _extract_error_code(text: str) -> str | None:
+    """Return explicit JSON error.code only; human prose lines never participate."""
+    obj = _try_parse_json_obj(text)
+    if obj is None:
+        return None
+    err = obj.get("error")
+    if not isinstance(err, dict):
+        return None
+    code = err.get("code")
+    if not isinstance(code, str):
+        return None
+    code = code.strip()
+    return code or None
+
+
 def _is_closed_or_missing_chat_error(out: str, err: str) -> bool:
-    text = f"{err or ''}\n{out or ''}".lower()
-    markers = (
-        "session_caller_not_live",
-        "session_caller_unknown",
-        "session_not_live",
-        "chat was closed",
-        "its chat was closed",
-        "has ended",
-        "no orca agent session",
-        "does not exist on this host",
-        "has no chat",
-        "chat not found",
-        "chat_not_found",
-        "bot_chat_not_found",
-        "no such chat",
-        "target chat closed",
-        "closed chat",
-    )
-    return any(marker in text for marker in markers)
+    """Judge only the explicit CLI JSON error.code enum; prose markers never count."""
+    for text in (out, err):
+        code = _extract_error_code(text)
+        if code in CLOSED_OR_MISSING_CHAT_ERROR_CODES:
+            return True
+    return False
 
 
 def _try_parse_json_obj(text: str) -> dict[str, Any] | None:

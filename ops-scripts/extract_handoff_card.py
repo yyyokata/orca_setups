@@ -27,10 +27,21 @@ VERIFY_CMD_RE = re.compile(
     re.I,
 )
 COMMIT_SHA_RE = re.compile(r"\[([A-Za-z0-9_./-]+)\s+([0-9a-f]{7,40})\]")
-FAIL_HINT_RE = re.compile(r"(Exit code [1-9]|FAILED|AssertionError|Traceback|ERROR:|exit=[1-9])")
+EXIT_LINE_RE = re.compile(r"^exit=(-?\d+)\s*$")
 NOISE_PREFIXES = ("──── From:", "---- From:", "[Orca:", "[Orca sent ", "This session is being continued", "You are working inside Orca")
 PREAMBLE_PREFIXES = ("[Orca:", "[Orca rules update]", "[Your memory/", "[Your MEMORY.md", "[Your SOUL.md",
                      "[The skills from your linked projects", "[Since your last message:")
+
+
+def _first_line_exit_code(text: str) -> int | None:
+    """Parse the structured first-line ``exit=<int>`` contract only."""
+    lines = (text or "").splitlines()
+    if not lines:
+        return None
+    m = EXIT_LINE_RE.match(lines[0].strip())
+    if not m:
+        return None
+    return int(m.group(1))
 
 
 def _clean_one_line(text: str, limit: int = 110) -> str:
@@ -340,7 +351,8 @@ def parse_transcript(jsonl_path: Path) -> dict:
                                 if VERIFY_CMD_RE.search(cmd):
                                     seq += 1
                                     short_cmd = _clean_one_line(cmd, 68)
-                                    bad = is_err or bool(FAIL_HINT_RE.search(res_txt))
+                                    exit_code = _first_line_exit_code(res_txt)
+                                    bad = is_err or (exit_code is not None and exit_code != 0)
                                     snippet = _clean_one_line(
                                         (res_txt.strip().splitlines()[-1] if res_txt.strip() else ""),
                                         60,
@@ -463,6 +475,7 @@ def _db_home_identity(stem: str, db_path: str):
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
         try:
+            conn.execute("PRAGMA query_only=ON")
             sql = ("SELECT json_extract(record_json, '$.conversationName'), json_extract(record_json, '$.providerHandleChain') "
                    "FROM agent_session_records WHERE adopted_native_id = ? OR session_id = ?")
             try: rows = conn.execute(sql, (stem, stem)).fetchall()
