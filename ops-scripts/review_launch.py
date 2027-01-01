@@ -6,7 +6,6 @@ if _SCRIPT_DIR not in sys.path: sys.path.insert(0, _SCRIPT_DIR)
 import work_ledger as wl
 import prep_review_pack as prep
 from common import protocols
-
 ORCA_BIN = os.environ.get("ORCA_CLI_COMMAND", "orca")
 REASONING_MODEL = "provider-secondary/reasoning-model[1m]"
 FRONTIER_MODEL = "auto/frontier-model[1m]"
@@ -34,7 +33,6 @@ SPEC_GUARD = ("纯只读审查；严禁调用内置 Skill（code-review/enhance/
 REVIEW_STEP0_INSTRUCTION = ("第 0 步（测试首检）：审查代码前，先看 review_bundle.md 第 0 节已通过测试结论与改动测试文件，确认是否覆盖本模块真实核心场景端到端验证"
     "（接近真实业务的输入 + 下游真正依赖的输出内容断言，而非仅验证不报错、文件存在或纯假数据自证）。若核心场景端到端缺失，直接以 test_rejected 打回测试轮"
     "（不计入 3 轮代码审查封顶）；仅限主链路与核心能力缺口，严禁拿罕见边角或极端输入动用打回权。")
-
 def _level_arg(value):
     level = str(value).strip().upper()
     if level not in ("L1", "L2", "L3"): raise argparse.ArgumentTypeError(f"invalid level {value!r}; choose L1, L2, or L3")
@@ -206,7 +204,7 @@ def _worker_cmd(args, title, model, effort):
     if getattr(args, "item", None) is not None: cmd += ["--item", str(args.item)]
     from_handle = getattr(args, "from_handle", None) or os.environ.get("ORCA_WORKER_FROM")
     if from_handle: cmd += ["--from", str(from_handle)]
-    return cmd + ["--task-title", title, "--spec-file", "-"]
+    return cmd + ["--json", "--task-title", title, "--spec-file", "-"]
 def _spec_prompt(args, stage, role, level, scope, round_no, bundle_path, run_id, db_path, findings=None, wrong=False):
     pack_dir = os.path.dirname(bundle_path)
     wl_script = os.path.join(_SCRIPT_DIR, "work_ledger.py"); py = sys.executable or "python3"
@@ -254,7 +252,6 @@ def _prep(args, out_dir, mode, role, prev_head=None, single_if_light=False, syst
         triage_timeout=float(getattr(args, "triage_timeout", 60.0)), triage_model=getattr(args, "triage_model", None),
         skip_static=bool(getattr(args, "skip_static", False)), cpp_fact_card=getattr(args, "cpp_fact_card", None),
         prev_head=prev_head, system_context=system_context, single_if_light=single_if_light, test_deliverables=test_deliverables)
-
 def run_stage(args, stage, invoked=None):
     if stage not in STAGES: print(f"ERROR: unknown stage {stage!r}", file=sys.stderr); return 2
     if getattr(args, "scope", None) not in ("small", "medium", "large"):
@@ -382,44 +379,34 @@ def run_stage(args, stage, invoked=None):
             prompt = _spec_prompt(args, stage, seat_role, level, args.scope, args.round, pr.bundle_path, run_id, db_path,
                                   findings=getattr(args, "findings", None), wrong=bloat if bloat.get("triggered") else False)
             cmd = _worker_cmd(args, title, model, effort)
-            try:
-                p = subprocess.run(cmd, input=prompt, text=True, capture_output=True, timeout=180)
-            except Exception as exc:
-                print(f"ERROR: worker-start failed: {type(exc).__name__}: {exc}", file=sys.stderr); return 2
+            try: p = subprocess.run(cmd, input=prompt, text=True, capture_output=True, timeout=180)
+            except Exception as exc: print(f"ERROR: worker-start failed: {type(exc).__name__}: {exc}", file=sys.stderr); return 2
             if p.stdout: print(p.stdout, end="" if p.stdout.endswith("\n") else "\n")
             if p.stderr: print(p.stderr, end="", file=sys.stderr)
-            m = re.search(r"dispatchId=(\S+)", p.stdout or "")
-            dispatch_id = m.group(1) if m else None
-            if p.returncode == 0 and dispatch_id:
-                wl.bind_review_dispatch(conn, run_id, dispatch_id)
-                print(f"WORKER_LAUNCHED run_id={run_id} dispatch_id={dispatch_id} stage={stage} level={level} action={seat_role}")
-            else:
-                print(f"ERROR: worker-start rc={p.returncode} dispatch_id={dispatch_id} run_id={run_id}", file=sys.stderr); rc = p.returncode or 2
+            try: payload = json.loads(p.stdout); err = None
+            except Exception as exc: payload = None; err = f"non-JSON stdout: {type(exc).__name__}: {exc}"
+            result = payload.get("result") if isinstance(payload, dict) else None
+            if err is None and not isinstance(payload, dict): err = f"top-level {type(payload).__name__} is not object"
+            if err is None and (payload.get("ok") is not True or payload.get("error") is not None): err = f"ok={payload.get('ok')!r} error={json.dumps(payload.get('error'), ensure_ascii=False, sort_keys=True)}"
+            if err is None and not isinstance(result, dict): err = f"result {type(result).__name__} is not object"
+            ids = {k: (result.get(k) if isinstance(result, dict) else None) for k in ("dispatchId", "taskId", "runId")}
+            if err is None and not all(isinstance(v, str) and v.strip() for v in ids.values()): err = f"result dispatchId/taskId/runId must be non-empty strings; got {ids}"
+            if p.returncode == 0 and err is None: wl.bind_review_dispatch(conn, run_id, ids["dispatchId"]); print(f"WORKER_LAUNCHED run_id={run_id} dispatch_id={ids['dispatchId']} stage={stage} level={level} action={seat_role}")
+            else: print(f"ERROR: worker-start rc={p.returncode} dispatch_id={ids.get('dispatchId')} run_id={run_id} reason={err or 'non-zero return code'}", file=sys.stderr); rc = p.returncode or 2
         return rc
     finally:
         conn.close()
-
 def _add_args(sp, need_stage=False):
     if need_stage: sp.add_argument("--stage", required=True, choices=sorted(protocols.REVIEW_STAGES))
-    sp.add_argument("--repo", required=True); sp.add_argument("--base", required=True); sp.add_argument("--head", default="HEAD")
-    sp.add_argument("--out", default=None); sp.add_argument("--worktree", default=None); sp.add_argument("--repo-project", default=None)
-    sp.add_argument("--item", type=int, default=None); sp.add_argument("--issue", default=None); sp.add_argument("--round", type=int, default=1)
-    sp.add_argument("--prev-pack", default=None); sp.add_argument("--owner-override", default=None); sp.add_argument("--override-round-cap-reason", default=None)
-    sp.add_argument("--full-find", action="store_true"); sp.add_argument("--merge-check", action="store_true")
-    sp.add_argument("--scope", choices=["small", "medium", "large"], default=None)
-    sp.add_argument("--level", type=_level_arg, default=None); sp.add_argument("--min-level", type=_level_arg, default=None)
-    sp.add_argument("--max-net", type=int, default=None); sp.add_argument("--no-bloat-gate", action="store_true")
-    sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--smoke-cmd", default=None); sp.add_argument("--no-smoke-gate", action="store_true")
-    sp.add_argument("--exempt-reason", default=None); sp.add_argument("--cpp-fact-card", default=None); sp.add_argument("--a1-prep", default=None)
-    sp.add_argument("--db", default=None); sp.add_argument("--no-llm-triage", action="store_true"); sp.add_argument("--skip-static", action="store_true")
-    sp.add_argument("--triage-model", default=None); sp.add_argument("--triage-timeout", type=float, default=60.0)
-    sp.add_argument("--multi-round", action="store_true"); sp.add_argument("--force", action="store_true")
-    sp.add_argument("--findings", action="append", default=None); sp.add_argument("--escalate-from", type=_level_arg, default=None)
-    sp.add_argument("--pack", default=None); sp.add_argument("--no-auto-route", action="store_true"); sp.add_argument("--from", dest="from_handle", default=None)
-    sp.add_argument("--system-context", default=None)
+    sp.add_argument("--repo", required=True); sp.add_argument("--base", required=True); sp.add_argument("--head", default="HEAD"); sp.add_argument("--out", default=None); sp.add_argument("--worktree", default=None); sp.add_argument("--repo-project", default=None)
+    sp.add_argument("--item", type=int, default=None); sp.add_argument("--issue", default=None); sp.add_argument("--round", type=int, default=1); sp.add_argument("--prev-pack", default=None); sp.add_argument("--owner-override", default=None); sp.add_argument("--override-round-cap-reason", default=None)
+    sp.add_argument("--full-find", action="store_true"); sp.add_argument("--merge-check", action="store_true"); sp.add_argument("--scope", choices=["small", "medium", "large"], default=None); sp.add_argument("--level", type=_level_arg, default=None); sp.add_argument("--min-level", type=_level_arg, default=None)
+    sp.add_argument("--max-net", type=int, default=None); sp.add_argument("--no-bloat-gate", action="store_true"); sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--smoke-cmd", default=None); sp.add_argument("--no-smoke-gate", action="store_true")
+    sp.add_argument("--exempt-reason", default=None); sp.add_argument("--cpp-fact-card", default=None); sp.add_argument("--a1-prep", default=None); sp.add_argument("--db", default=None); sp.add_argument("--no-llm-triage", action="store_true"); sp.add_argument("--skip-static", action="store_true")
+    sp.add_argument("--triage-model", default=None); sp.add_argument("--triage-timeout", type=float, default=60.0); sp.add_argument("--multi-round", action="store_true"); sp.add_argument("--force", action="store_true"); sp.add_argument("--findings", action="append", default=None); sp.add_argument("--escalate-from", type=_level_arg, default=None)
+    sp.add_argument("--pack", default=None); sp.add_argument("--no-auto-route", action="store_true"); sp.add_argument("--from", dest="from_handle", default=None); sp.add_argument("--system-context", default=None)
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser = argparse.ArgumentParser(description=__doc__); sub = parser.add_subparsers(dest="cmd", required=True)
     _add_args(sub.add_parser("run"), need_stage=True)
     for name in ("start", "verify", "slim-final", "local-light"): _add_args(sub.add_parser(name))
     args = parser.parse_args(argv)
